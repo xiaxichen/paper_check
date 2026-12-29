@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>文档自查 · Windows 试装说明</title>
+<style>
+:root{background:#f1f5fa;color:#263954;font:16px/1.8 "Microsoft YaHei UI","PingFang SC","Segoe UI",sans-serif}
+*{box-sizing:border-box}body{margin:0}main{max-width:940px;margin:24px auto;background:white;padding:32px 48px;border-radius:18px}
+h1{margin:4px 0 14px;font-size:32px;line-height:1.4}h2{margin:24px 0 6px;font-size:21px}
+header,a,li::marker{color:#2458c1}a{text-underline-offset:4px}p{margin:5px 0}
+header{font-weight:600;font-size:13px}.steps{display:flex;gap:14px;margin:20px 0;flex-wrap:wrap}
+.steps div{flex:1 1 170px;border-top:3px solid #285bd9;padding:9px;background:#f1f6ff}
+b{color:#132847}ol{padding-left:1.4em}li{margin:8px 0}code{overflow-wrap:anywhere}
+.warning{border-left:3px solid #ca852b;background:#fff6e8;padding:12px 16px;font-size:14px;margin:15px 0}
+table{width:100%;border-collapse:collapse;font-size:14.5px}th,td{text-align:left;padding:9px;border-bottom:1px solid #dce5f0;vertical-align:top}th{background:#eff4fa}td:first-child{width:29%}
+@media(max-width:650px){main{margin:0;padding:20px 14px}h1{font-size:24px}td{overflow-wrap:anywhere}}
+</style></head><body><main>
+<header>文档自查　·　Windows 11 x64　/　内部试装 1020</header>
+<h1>先运行本机自检，再用合成稿试审</h1>
+<p>这是一份待 Windows 实机验证的内部试装版。首次试用请使用普通用户、本机固定磁盘和合成样稿。保留已安装的 Mac 版和原有资料。</p>
+<div class="steps">
+<div><b>01　核对系统</b><br>Windows 11 x64<br>建议预留 3 GB 以上空间</div>
+<div><b>02　安装与自检</b><br>从开始菜单打开「文档自查 - 本机自检」</div>
+<div><b>03　试用新手引导</b><br>选用模型，核对发送范围，提交一份 PDF 或 Word</div>
+</div>
+<h2>选择试装包</h2>
+<ul>
+<li><b>完整版 Offline</b>　包含 .NET、Python、PDF 和 Office 文档组件、本机 OCR 及微软 WebView2 x64 完整安装器。未检测到 WebView2 时会启动微软安装器。遇到单位策略限制请交给 IT 协助。</li>
+<li><b>精简版 Lite</b>　适合已具备 WebView2 的电脑，审查与自检能力相同。两种安装包任选其一即可。</li>
+<li>两款均需具备 Microsoft Visual C++ x64 运行库。有缺失时，请使用<a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">微软官方 VC++ x64 安装器</a>或请 IT 预装。<a href="https://developer.microsoft.com/microsoft-edge/webview2/">微软 WebView2 下载页</a>提供 Evergreen Standalone Installer 的 x64 版本。离线电脑请提前准备好所需前置组件。</li>
+</ul>
+<div class="warning">程序和自检器使用本次内部测试证书签名，未获得公开信任。安装前核对来源及随附的 SHA-256。若系统、SmartScreen 或单位策略拦截，请保留提示并联系 IT，保持当前安全设置。</div>
+<h2>如何运行自检</h2>
+<p>安装前可以双击单独提供的 <code>PapercheckCheck.exe</code> 做环境预检。安装后再运行一次，等待生成报告。建议优先运行开始菜单里的工具。操作期间请勿关闭检查窗口。</p>
+<table>
+<tr><th>看到的文件</th><th>用途</th></tr>
+<tr><td>Papercheck-check.txt</td><td>预检结果。若程序无法启动，先看系统、运行库和文件检查提示。</td></tr>
+<tr><td>Papercheck-check.html</td><td>可视化结果。逐项核对窗口、PDF、Word、表格、模拟审查和离线识别。</td></tr>
+<tr><td>Papercheck-check.json</td><td>便于定位问题的结构化结果。反馈前可用记事本查看。可在资源管理器地址栏打开 <code>%LOCALAPPDATA%\PapercheckChecks</code> 找到对应轮次。</td></tr>
+</table>
+<p>自检使用临时合成稿与两个随机本机回环端口，模拟答复仅验证程序链路。自检不要求输入 API 密钥。真实模型效果、通知到达和人工文件选择还需另行试用。</p>
+<h2>开始第一轮审查</h2>
+<ol>
+<li>双击「文档自查」。首次空闲进入首页可按新手引导逐步了解按钮。跳过后可在左侧重新查看。</li>
+<li>点「模型设置」，配置获准使用的兼容 API 或本机模型。可勾选记住模型，带密钥的配置由当前 Windows 账户加密保存。配置验证可能产生少量费用。</li>
+<li>选择一份 PDF 或 DOCX。先核对接收方、内容范围和请求上限，再点「开始审查」。使用外部模型会提交审查所需的内容，启用图文复核时可能发送整页或局部图。新审查需要另行提供可用模型，安装包只带本地文字识别模型。</li>
+<li>查看进度、阶段用时与回执。可最小化或收起进度，请保持电脑唤醒。系统通知关闭时，审查历史保留应用内未读入口。需要退出时可先暂停并等待进度保存。</li>
+<li>在清单里核对严格程度、原文和对照位置。选择导出 Excel 或 Word 时，请在本机 NTFS 或 ReFS 普通文件夹另选新文件名，避开安装、数据、网络共享和云盘占位目录。原稿保持只读。</li>
+</ol>
+<h2>数据和卸载</h2>
+<p>程序安装在 <code>%LOCALAPPDATA%\Programs\Papercheck</code>。项目历史和配置使用 <code>%LOCALAPPDATA%\Papercheck\Data</code>。两端分别保存资料。重装前建议退出并备份数据，不要把个人文档放进安装目录。</p>
+<p>需要删除已保存密钥时，请先在模型设置移除对应配置。之后可从 Windows「设置」的「已安装的应用」卸载。卸载保留项目数据、自检结果、导出和共享运行库。</p>
+<p>面向内部测试。随包的 <code>licenses</code> 和各依赖目录保留许可与组件信息。请使用随包的配套源码和发布记录核对构建来源。</p>
+</main></body></html>

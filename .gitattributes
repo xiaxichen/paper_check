@@ -1,0 +1,13 @@
+# Preserve the exact byte streams used in tests and platform packaging.
+*.pdf binary
+*.ico binary
+*.icns binary
+*.png binary
+*.docx binary
+*.xlsx binary
+tests/fixtures/lighting/*-extracted.txt -text whitespace=-blank-at-eol
+tests/fixtures/pdf-vision/*.json -text
+
+# Executable scripts must keep Unix line endings on all checkouts.
+*.sh text eol=lf
+*.command text eol=lf

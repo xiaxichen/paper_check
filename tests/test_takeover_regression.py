@@ -1,0 +1,115 @@
+"""Regression cases for evidence, history transactions and cross-checking."""
+from pathlib import Path
+import json
+import sys
+from threading import Event, Thread
+
+from docx import Document
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
+from server import adapters, snapshot
+from server.ai import CheckResult, aggregate_review
+from server.ai.findings import make_finding
+from server.models import ApiError
+from server.orchestrator import Orchestrator
+from server.results import ResultService
+from server.snapshot import SnapshotService
+from server.store import Store
+
+
+@pytest.fixture
+def setup(tmp_path):
+    doc = Document()
+    doc.add_paragraph("可判定的标点问题。。")
+    path = tmp_path / "synthetic.docx"
+    doc.save(path)
+    store = Store(tmp_path/"data")
+    service = SnapshotService(store)
+    service.create_project("demo")
+    return path, service, Orchestrator(store, ResultService(store))
+
+
+def test_project_append_during_review_preserves_previous_result(monkeypatch, setup):
+    path, service, orch = setup
+    row, _ = service.create_review("demo", "a", str(path))
+    gate, finished = Event(), Event()
+    original = snapshot._copy_snapshot
+
+    def pause(src, dst):
+        gate.set()
+        assert finished.wait(10)
+        return original(src, dst)
+
+    monkeypatch.setattr(snapshot, "_copy_snapshot", pause)
+    thread = Thread(target=service.create_review,args=("demo","b",str(path)))
+    thread.start()
+    try:
+        assert gate.wait(5)
+        done = orch.start_review("demo", row["taskId"])
+    finally:
+        finished.set()
+        thread.join(5)
+    a, b = service.load_tasks("demo")
+    assert a["resultId"] == done["resultId"] and a["status"] == "completed"
+    assert b["status"] == "queued"
+
+
+def test_changed_environment_binding_stops_before_disclosure(monkeypatch, setup):
+    path, service, orch = setup
+    monkeypatch.setenv("PAPERCHECK_BASE_URL", "http://127.0.0.1:50999")
+    monkeypatch.setenv("PAPERCHECK_MODEL", "synthetic")
+    monkeypatch.delenv("PAPERCHECK_API_KEY",raising=False)
+    row, _ = service.create_review("demo", "a", str(path),"server-env")
+    monkeypatch.setenv("PAPERCHECK_BASE_URL", "http://127.0.0.1:51000")
+    def block(*args, **kwargs):
+        pytest.fail("No calls should reach the new model endpoint.")
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete", block)
+    task = orch.start_review("demo", row["taskId"])
+    assert task["status"] == "partial"
+    assert task["coverage"]["modelReview"]["calls"] == 0
+    assert "变更" in task["restrictedNote"]
+    assert "50999" not in json.dumps(task)
+
+
+def test_commit_before_result_pointer_does_not_rewrite(tmp_path, setup, monkeypatch):
+    path, service, orch = setup
+    old_save = service.store.save_tasks
+    class Exited(BaseException):
+        pass
+    task, _ = service.create_review("demo", "a", str(path))
+    def stop_before_pointer(project, tasks):
+        if tasks[0].get("resultId"):
+            raise Exited
+        old_save(project,tasks)
+    monkeypatch.setattr(service.store, "save_tasks",stop_before_pointer)
+    with pytest.raises(Exited):
+        orch.start_review("demo",task["taskId"])
+    result_file, = list(service.store.results_dir("demo").glob("*.json"))
+    before = result_file.stat().st_ino, result_file.read_bytes()
+    fresh = Store(service.store.root)
+    results = ResultService(fresh)
+    def no_write(**kwargs):
+        pytest.fail("Recovered result already committed")
+    monkeypatch.setattr(results, "finalize", no_write)
+    task = Orchestrator(fresh, results).resume_review("demo", task["taskId"])
+    assert task["status"] == "completed" and task["resultId"] == result_file.stem
+    assert (result_file.stat().st_ino, result_file.read_bytes()) == before
+
+
+def test_merged_model_matches_rule_only_on_equivalent_evidence():
+    a = dict(page=1,line=1,unitId="a",excerpt="观察组以早餐前为准。")
+    b = dict(page=2,line=4,unitId="b",excerpt="观察组均在早餐后采集。")
+    c = dict(page=3,line=4,unitId="c",excerpt="晚间采集另一组样本。")
+    def row(direction, src, other, n):
+        return make_finding(direction=direction,local_id=str(n),rule_id=direction,
+                            category="前后矛盾",severity="Error" if direction=="AI06" else "Warning",
+                            min_tier="standard",source=src,related=[other],reason="核对采集时间")
+    out = aggregate_review([
+        CheckResult("AI06",findings=[row("AI06",a,b,1)]),
+        CheckResult("semantic",findings=[row("semantic",b,a,2),row("semantic",a,c,3)])
+    ])["findings"]
+    assert len(out)==2
+    combined, = [r for r in out if r["severity"] == "Error"]
+    assert combined["directions"] == ["AI06","semantic"]
+    assert len(combined["related"]) == 1

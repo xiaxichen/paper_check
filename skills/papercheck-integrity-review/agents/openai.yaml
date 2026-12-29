@@ -1,0 +1,4 @@
+interface:
+  display_name: "文档自查 · 科研诚信与论证复核"
+  short_description: "单篇临床试验、PPK 和 PBPK 报告的数据一致性、疏漏和论证核查"
+  default_prompt: "请用 $papercheck-integrity-review 审查这份报告，逐项列出原文证据和需要核实的疑点。"

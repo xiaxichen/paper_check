@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>文档自查 · Mac 试用说明</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #18273f;
+      --blue: #264fbf;
+      --line: #dce4f0;
+      --inset: clamp(20px, 5vw, 48px);
+    }
+    * { box-sizing: border-box }
+    body {
+      margin: 0;
+      color: #3d5069;
+      background: #f3f6fb;
+      font: 16px/1.72 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      overflow-wrap: anywhere;
+    }
+    main {
+      width: min(920px, 94%);
+      margin: 32px auto;
+      background: white;
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      box-shadow: 0 12px 40px #2542740b;
+      overflow: hidden;
+    }
+    header, .brand, h2, footer { display: flex; align-items: center }
+    header {
+      padding: 28px var(--inset);
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      background: linear-gradient(110deg, #eef4ff, #f8fbff);
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { gap: 16px }
+    .brand svg { flex: none; width: 54px; border-radius: 23%; background: linear-gradient(135deg, #5187fc, #244dcf) }
+    h1, h2, p, ol { margin: 0 }
+    h1, h2, strong { color: var(--ink); font-weight: 650 }
+    h1 { font-size: clamp(22px, 4vw, 29px); line-height: 1.35 }
+    .brand p { font-size: 14px; margin-top: 3px }
+    .version { color: var(--blue); font-size: 14px; font-weight: 550; font-variant-numeric: tabular-nums }
+    section { margin: 0 var(--inset); padding: 23px 0 }
+    section + section { border-top: 1px solid var(--line) }
+    h2 { gap: 12px; font-size: 21px; line-height: 1.4; margin-bottom: 12px }
+    h2 span { font: 600 15px/1.4 ui-monospace, monospace; color: var(--blue) }
+    p + p, li + li { margin-top: 7px }
+    ol { padding-left: 1.45em }
+    li { padding-left: 4px }
+    li::marker { font-weight: 650; color: var(--blue) }
+    aside { margin-top: 14px; padding: 11px 16px; background: #eff5ff; color: #294979; border-radius: 10px; font-size: 15px }
+    aside strong { color: #173b78 }
+    code { color: var(--blue); font: 0.91em/1.6 ui-monospace, Menlo, monospace; user-select: all; -webkit-user-select: all }
+    kbd { font: inherit; white-space: nowrap; color: var(--ink) }
+    footer { gap: 14px; padding: 16px var(--inset); border-top: 1px solid var(--line); background: #f8fafd; font-size: 14px }
+    footer strong { flex: none }
+    @media (max-width: 640px) {
+      main { width: 100%; border: 0; border-radius: 0; margin: 0 }
+      header, section { padding-block: 20px }
+      .brand { gap: 12px }
+      .brand svg { width: 44px }
+      .brand p, .version { font-size: 13px }
+      footer { display: block }
+      footer p { margin-top: 4px }
+    }
+    @page { size: A4; margin: 16mm }
+    @media print {
+      :root { --inset: 0 }
+      body { background: white; font-size: 11pt; line-height: 1.55 }
+      main { width: 100%; margin: 0; border: 0; box-shadow: none; overflow: visible }
+      header { padding: 0 0 12pt; background: white }
+      .brand svg { width: 36pt; print-color-adjust: exact; -webkit-print-color-adjust: exact }
+      h1 { font-size: 18pt }
+      h2 { font-size: 14pt; margin-bottom: 6pt }
+      section, footer { padding: 11pt 0; break-inside: avoid }
+      aside, footer, .version, .brand p { font-size: 10pt }
+      aside { margin-top: 8pt; padding: 3pt 9pt; border-left: 2pt solid var(--blue); border-radius: 0 }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 82 82" aria-hidden="true">
+          <rect x="19" y="13" width="42" height="55" rx="5" fill="white"/>
+          <path d="M29 25H50M29 35H42" stroke="#2e5cd6" stroke-width="4" stroke-linecap="round"/>
+          <circle cx="54.5" cy="55.5" r="17.5" fill="#1f40ad"/>
+          <path d="M46 56L52 62L63 49" stroke="white" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+        </svg>
+        <div>
+          <h1>文档自查 · 试用说明</h1>
+          <p>{{CHIP}}　·　macOS {{MIN_OS}} 或更新版本</p>
+        </div>
+      </div>
+      <p class="version">版本 {{VERSION}}　·　构建 {{BUILD}}</p>
+    </header>
+
+    <section>
+      <h2><span aria-hidden="true">01</span>安装与升级</h2>
+      <p>在苹果菜单的「关于本机」核对芯片和系统版本。<strong>升级前</strong>请先保存任务，按 <kbd>⌘Q</kbd> 退出旧版，备份旧版应用、下方列出的数据目录和项目文件。</p>
+      <p>将镜像中的<strong>「文档自查.app」拖到「应用程序」文件夹</strong>。复制完成后推出镜像，从「应用程序」打开文档自查，在「关于文档自查」核对版本和构建号。</p>
+      <aside><strong>本版仅供内部试用，采用临时签名，尚未通过 Apple 公证。</strong>请先向提供方核验安装包来源。若 macOS 拦截，请保留提示并联系提供方，保持系统安全设置。</aside>
+    </section>
+
+    <section>
+      <h2><span aria-hidden="true">02</span>第一次审查</h2>
+      <ol>
+        <li><strong>准备一份已脱敏的 PDF 或 DOCX。</strong>在首页点「选择文件」。想先熟悉操作，可打开左侧「新手引导」。</li>
+        <li><strong>配置模型。</strong>试用包未附模型或 API 密钥。打开「模型设置」，点「添加」，填写获准使用的 OpenAI 兼容 API 地址、所需密钥和模型名称，点「验证并使用」。验证和审查均可能产生费用。</li>
+        <li><strong>确认发送范围。</strong>审查会将稿件和所选佐证的相关内容发送至所选模型。PDF 图文复核还可能发送整页或局部图片。请核对服务地址、资料授权和脱敏情况，再点「开始审查」。</li>
+        <li><strong>回看原文。</strong>在清单中点证据位置，逐条复核意见。点「导出 Word」或「导出 Excel」另存清单。以后可从「审查历史」打开本轮结果。</li>
+      </ol>
+    </section>
+
+    <section>
+      <h2><span aria-hidden="true">03</span>复核有疑问的候选</h2>
+      <p>先看「正文复核」的有效返回批次，再看「AI 候选」的流向。能定位到原文、但专业判断仍有疑问的意见，会进入<strong>「人工核实清单」</strong>。引文缺少可靠位置或有安全风险的意见只保留过滤原因。</p>
+      <p>打开待核意见，核对模型理由、原文和对照位置。可采纳、忽略、标记误判或恢复待核实。判断保存在本机，可按状态单独导出。原稿、正式清单和原有导出保持原样。</p>
+      <p>遇到模型异常时请看页面上的原因及处理建议。查看详情和重开记录无需重新送审。手动重试将新建一轮，可能产生费用。</p>
+    </section>
+
+    <section>
+      <h2><span aria-hidden="true">04</span>数据与卸载</h2>
+      <p>审查历史、稿件快照和结果保存在本机。在访达按 <kbd>⇧⌘G</kbd>，粘贴以下路径即可查看。<br>
+        <code>~/Library/Application Support/Papercheck</code></p>
+      <p>请完整备份该目录，另存原稿、项目工作目录和导出清单。勾选「记住此模型」后，密钥由系统钥匙串保管。如需移除已保存的配置，请先在「模型设置」中操作。</p>
+      <p><strong>卸载时</strong>退出应用，将「应用程序」中的「文档自查.app」移到废纸篓。上述数据和文件会保留。</p>
+    </section>
+
+    <footer>
+      <strong>试用反馈</strong>
+      <p>请向提供方反馈版本、构建号、macOS 版本、操作步骤和脱敏后的提示。请勿附上原稿、个人信息或密钥。</p>
+    </footer>
+  </main>
+</body>
+</html>

@@ -1,0 +1,25 @@
+# 文档自查系统 V1 · 后端依赖（BUILD-0）
+#
+# 逐项登记并锁定版本，引入时核对 BE01-接入预研与实测清单 §1.2。
+#
+# BE02：仅 Python 3.12 标准库（venv 内零安装即可运行）。
+# BE03：PDF 解析与页图渲染。
+#   PyMuPDF —— AGPL/商业双许可；TL02 §3.2 裁决：V1 内部使用按 AGPL 自用，
+#   分发前须用户/PO 决策。版本 2.3（含 pymupdf-layout、pymupdf4llm 子包，
+#   及 onnxruntime、numpy 等传递依赖）。
+pymupdf==2.3
+# 图形复用与单系列趋势检查的直接依赖。
+numpy==2.5.5
+#
+# BE04：DOCX 深度解析与结构化预览。
+#   python-docx —— MIT 许可；结构提取（章节、段落、表格、图题）+ BE09 Word 导出一库两用。
+#   lxml         —— python-docx 的 XML 解析依赖（MIT），脚注需读底层 XML（TL02 RK5）。
+python-docx==1.2.0
+#
+# BE08：Excel 导出。
+#   openpyxl —— MIT 许可；XLSX 读写、筛选、文本格式防公式注入。版本 3.1.5。
+openpyxl==3.1.5
+#
+# 后续任务按需引入：
+#   Pillow       —— 图像处理辅助（PyMuPDF 已引入 numpy 等，不冲突）
+# 本机 HTTP 服务沿用标准库 http.server；如需 FastAPI/Flask，待 TL02 评审后登记。

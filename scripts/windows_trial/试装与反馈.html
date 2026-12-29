@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-rsnWuPWkopvjSOQt4jeOPheLg5g5t7XSn/GaMvjVDZg='; script-src 'sha256-qRFQQDEl+slzRTIPJ18CgZzsyUigiv6UrX7393Sobz4='">
+<title>试装与反馈 · 文档自查 1020</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink: #152f4c; --quiet: #516781; --line: #dce5ef; --blue: #2058c5; --pale: #edf4ff;
+  --good: #087056; --care: #945200; --bad: #a62d33;
+  background: #f2f6fb; color: var(--ink);
+  font: 15px/1.7 "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+}
+* { box-sizing: border-box }
+body { max-width: 1040px; margin: auto; padding: 26px 28px 48px }
+header, .brand, .bar, .actions, footer { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+header, .bar, footer { justify-content: space-between }
+header { font-size: 14px; color: var(--quiet) }
+.brand { gap: 10px }
+.brand b { font-size: 17px; color: var(--ink) }
+.brand span { border-left: 1px solid #cad6e5; padding-left: 12px }
+a, summary { color: var(--blue); text-underline-offset: 4px }
+summary, button, label { cursor: pointer }
+:focus-visible, label:has(input:focus-visible) { outline: 3px solid #5a8df2; outline-offset: 3px }
+main { margin-top: 26px }
+h1, h2, h3, p, ul, ol { margin: 0 }
+h1 { font-size: 34px; line-height: 1.35; letter-spacing: .035em }
+h2 { font-size: 20px; line-height: 1.5; display: flex; align-items: center; gap: 10px }
+h2 span { color: var(--blue); font-size: 14px; letter-spacing: .06em; font-variant-numeric: tabular-nums }
+h3 { font-size: 15px; margin-bottom: 4px }
+p, li, small { color: var(--quiet); overflow-wrap: anywhere; text-wrap: pretty }
+small, .note, .tips, summary, .status, #count { font-size: 14px }
+strong, b { color: var(--ink) }
+code { font: .96em/1.5 Consolas, "SFMono-Regular", monospace; color: #234e93; overflow-wrap: anywhere }
+section { margin-top: 18px; padding: 22px 26px; background: white; border-radius: 15px; border: 1px solid var(--line) }
+.intro { margin-top: 6px }
+.steps { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 24px; margin: 16px 0 14px }
+.steps div { min-width: 0 }
+.steps div + div { border-left: 1px solid var(--line); padding-left: 24px }
+.steps p { font-size: 14px }
+.note { background: #fff6e7; border-left: 3px solid #dd9735; padding: 10px 14px; color: #744314 }
+.actions { margin: 13px 0 9px }
+button { border: 1px solid var(--blue); font: inherit; font-weight: 600; padding: 8px 16px; background: var(--blue); color: white; border-radius: 8px }
+button:hover { background: #16469f }
+button:disabled { opacity: .6; cursor: progress }
+#choose { color: var(--blue); background: var(--pale); border-color: #bfd3f9 }
+#choose:hover { background: #dae8ff }
+#clear { background: none; color: var(--quiet); border-color: var(--line); font-weight: 400 }
+#clear:hover { background: #f5f8fc }
+.status { padding: 9px 0 3px; font-weight: 600 }
+.pass { color: var(--good) }
+.fail { color: var(--bad) }
+.warning, .missing { color: var(--care) }
+.skipped { color: var(--quiet) }
+#counts { display: flex; flex-wrap: wrap; gap: 6px 18px; font-variant-numeric: tabular-nums }
+#counts:empty, .status:empty { display: none }
+details { margin-top: 10px }
+summary { width: fit-content; font-weight: 600 }
+.tips { border-top: 1px solid var(--line); padding-top: 11px }
+.tips p { margin-top: 5px }
+#records { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; padding: 0; margin: 6px 0; list-style: none }
+#records li { display: grid; grid-template-columns: 3em 1fr auto; align-items: start; gap: 4px; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 14px }
+#records code { color: var(--quiet); padding-top: 2px }
+#count { font-weight: 600; color: var(--blue); font-variant-numeric: tabular-nums }
+progress { width: 100%; display: block; margin: 11px 0; height: 5px; border: none; background: #e6edf6; accent-color: var(--blue) }
+progress::-webkit-progress-bar { background: #e6edf6 }
+progress::-webkit-progress-value { background: var(--blue) }
+#manual { list-style: none; padding: 0; margin: 12px 0 0 }
+#manual li { display: grid; grid-template-columns: 34px 1fr auto; gap: 12px; align-items: center; padding: 13px 0; border-top: 1px solid var(--line) }
+#manual li:last-child { padding-bottom: 0 }
+#manual p { font-size: 14px; margin-top: 2px }
+#manual code { align-self: start; line-height: 1.8; font-size: 14px; color: #567192 }
+.switch { display: flex; gap: 2px; border-radius: 8px; padding: 3px; background: #f1f5fa; font-size: 14px }
+label { position: relative; flex: 1 0 auto; min-width: 60px; line-height: 34px; text-align: center; border-radius: 6px; padding: 0 9px }
+label:hover { color: var(--blue) }
+label input { position: absolute; opacity: 0; width: 1px; height: 1px }
+label:has(:checked) { color: var(--ink); background: white; font-weight: 600; box-shadow: 0 1px 3px #273c5729 }
+label:nth-child(2):has(:checked) { color: var(--good); background: #d9f4ea }
+label:nth-child(3):has(:checked) { color: var(--bad); background: #ffe6e6 }
+footer { margin-top: 18px; padding: 20px 26px; border-radius: 15px; background: #e3eefd }
+footer p { font-size: 14px; margin-top: 2px }
+@media (max-width: 840px) {
+  .steps { grid-template-columns: 1fr; gap: 10px }
+  .steps div + div { border: none; padding: 0 }
+  #manual li { grid-template-columns: 32px 1fr; gap: 6px 8px }
+  .switch { grid-column: 2; justify-self: start }
+  #records { grid-template-columns: 1fr }
+}
+@media (max-width: 580px) {
+  body { padding: 14px 12px 28px }
+  main { margin-top: 17px }
+  header, .brand { gap: 6px; font-size: 13px }
+  .brand span { padding-left: 6px }
+  h1 { font-size: 27px } h2 { font-size: 18px }
+  section, footer { padding: 16px; margin-top: 12px }
+  .switch { grid-column: 1 / -1; justify-self: stretch; margin-top: 3px }
+  label { line-height: 38px }
+  footer button { width: 100% }
+}
+@media (forced-colors: active) {
+  label:has(:checked) { outline: 2px solid Highlight }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="8" fill="#2058c5"/>
+      <path d="M10 6.5h8l5 5V25H10a1 1 0 0 1-1-1V7.5a1 1 0 0 1 1-1Z" fill="white"/>
+      <path d="M18 6.5v5h5" fill="#a4caff"/>
+      <path d="m12.5 18 2.4 2.4 5-5.3" fill="none" stroke="#2058c5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <b>文档自查</b><span>Windows 11 x64　·　内部试装 1020</span>
+  </div>
+  <a href="../windows/欢迎使用.html" target="_blank" rel="noopener noreferrer">查看完整使用说明 ↗</a>
+</header>
+<main>
+  <h1>试装与反馈</h1>
+  <p class="intro">请在 Windows 实机上完成试装，再用随包的合成稿试审。本页离线使用，关闭或刷新前请下载本轮记录。</p>
+  <section>
+    <h2><span>01</span>安装与自检</h2>
+    <div class="steps">
+      <div>
+        <h3>完整解压 ZIP</h3>
+        <p>用普通账户解压到本机，预留约 3 GB。安装前可双击 <code>PapercheckCheck.exe</code> 预检。若提示尚未安装，读完 TXT 后关闭自检窗口。</p>
+      </div>
+      <div>
+        <h3>双击一个安装包</h3>
+        <p><code>*-Offline.exe</code> 含 WebView2 安装器。已有 WebView2 可选 <code>*-Lite.exe</code>。任选其一，均需另备 <b>VC++ x64 运行库</b>。</p>
+      </div>
+      <div>
+        <h3>安装后运行完整自检</h3>
+        <p>从开始菜单打开「文档自查 - 本机自检」，等待报告生成。自检在本机模拟审查，无需 API 密钥。处理失败项后再试审。</p>
+      </div>
+    </div>
+    <p class="note">先核对来源和 SHA-256。内部证书尚未获公开信任。遇 SmartScreen 或单位策略拦截时，保持安全设置，保留提示并联系 IT。</p>
+  </section>
+  <section>
+    <h2><span>02</span>核对自检报告 <small>（可选）</small></h2>
+    <p class="intro">在资源管理器地址栏输入 <code>%LOCALAPPDATA%\PapercheckChecks</code>，打开本轮 <code>Run-…</code> 文件夹。</p>
+    <div class="actions">
+      <input type="file" id="file" accept=".json" hidden autocomplete="off">
+      <button type="button" id="choose" disabled>选择自检报告</button>
+      <button type="button" id="clear" hidden>移除</button>
+      <small>请选择本机刚生成的 <code>Papercheck-check.json</code>。本页只核对格式和记录一致性。</small>
+    </div>
+    <div role="status" aria-atomic="true">
+      <p class="status" id="message"></p>
+      <div id="counts"></div>
+    </div>
+    <details id="breakdown" hidden>
+      <summary>查看 15 项记录</summary>
+      <ul id="records"></ul>
+    </details>
+    <details class="tips" id="help">
+      <summary>只有 TXT 或 W01、W02、W03 失败时如何处理</summary>
+      <p><b>只有 TXT</b>　打开 <code>Papercheck-check.txt</code> 核对系统和运行库。安装完成后重跑完整自检。已有 <code>Papercheck-check.html</code> 时，可双击查看逐项建议。</p>
+      <p><b>W01 桌面显示与消息通信</b>　TXT 中返回 41 表示缺少可用的 WebView2，42 表示初始化失败。请安装、修复或升级微软 WebView2 x64 运行时，再运行完整自检。仍失败时请联系 IT 核对策略。</p>
+      <p><b>W02 文件完整性</b>　请核对原安装包的 SHA-256 后重装。</p>
+      <p><b>W03 运行库</b>　请安装或修复微软 VC++ x64 运行库。</p>
+    </details>
+  </section>
+  <section>
+    <div class="bar">
+      <h2><span>03</span>实机试用清单</h2>
+      <span id="count" role="status"></span>
+    </div>
+    <progress value="0" max="8" aria-label="已记录的实机试用项"></progress>
+    <p>从「试用材料」选稿。使用外部模型会发送审查所需内容，图文复核可能发送页面图像，调用可能产生费用。</p>
+    <ol id="manual">
+      <li><code>M01</code><div><b>首页与引导</b><p>打开「文档自查」，确认首页显示正常。跳过新手引导后，从侧栏再次打开。</p></div></li>
+      <li><code>M02</code><div><b>中文文件选择</b><p>分别选 02-临床分组与体重来源.docx、04-图文与数字.pdf，核对文件名。再试取消选稿。</p></div></li>
+      <li><code>M03</code><div><b>模型与审查</b><p>在「模型设置」配置获准使用的模型。核对接收方、发送范围和请求上限，再审查 02 和 04。</p></div></li>
+      <li><code>M04</code><div><b>进度与提醒</b><p>用 01-长稿分批与暂停.docx 试暂停、继续和最小化。核对进度和完成提醒，系统通知开启时点开通知，关闭时查看应用内未读。</p></div></li>
+      <li><code>M05</code><div><b>证据与定位</b><p>点开清单中的原文和对照位置，核对分组、体重来源及图中数字。可用 03-临床修正对照.docx 和 05-图文修正对照.pdf 复核。</p></div></li>
+      <li><code>M06</code><div><b>导出、重名与取消</b><p>在本机 NTFS 或 ReFS 普通文件夹另存 Word 和 Excel，打开核对内容。用测试文件试重名和取消，确认原件保留且无多余文件。</p></div></li>
+      <li><code>M07</code><div><b>退出与重启</b><p>退出应用再打开，从历史重看清单与证据。核对项目记录和引导偏好，确认没有重新发起审查。</p></div></li>
+      <li><code>M08</code><div><b>卸载（可选）</b><p>试用结束后如需卸载，先移除试用密钥并备份。退出应用，从 Windows「已安装的应用」卸载，核对快捷方式已移除，项目、自检报告与导出仍保留。</p></div></li>
+    </ol>
+  </section>
+  <footer>
+    <div><strong>保存本轮反馈</strong><p>仅含固定项目、编号和状态。页面不上传或保存记录，下载后可自行查看和转交。</p></div>
+    <button type="button" id="save" disabled>下载反馈 TXT</button>
+  </footer>
+  <noscript><p class="note">请在支持 JavaScript 的浏览器打开本页，使用报告核对和反馈下载功能。</p></noscript>
+</main>
+<script>
+'use strict';
+(() => {
+  const byId = id => document.getElementById(id);
+  const file = byId('file'), choose = byId('choose'), clear = byId('clear'), save = byId('save');
+  const message = byId('message'), records = byId('records'), counts = byId('counts');
+  const breakdown = byId('breakdown'), help = byId('help');
+  const labels = new Map([
+    ['fail', '失败'], ['missing', '缺失'], ['warning', '警告'], ['skipped', '跳过'], ['pass', '通过']
+  ]);
+  const tests = new Map([
+    ['W01', '桌面显示与消息通信'], ['W02', '安装文件完整性'], ['W03', 'Visual C++ 运行库'],
+    ['W04', 'Python 与文档组件'], ['W05', '凭据加密'], ['W06', '本地写入与重名保护'],
+    ['W07', 'PDF 表格与坐标'], ['W08', '原生保存与取消'],
+    ['S01', '本机服务和会话'], ['S02', 'Word 审查与证据'], ['S03', 'PDF 审查与双导出'],
+    ['S04', '本机模拟审查'], ['O01', '离线识别会话'], ['O02', '本机文字和数字重读'], ['O03', '数字表格定位']
+  ]);
+  const fields = ['schema', 'build', 'platform', 'timeUtc', 'osBuild', 'python', 'result', 'counts', 'tests'];
+  // Build 1020 has fixed success messages. A changed status alone must not turn
+  // a row with failure instructions into a success. Nothing here authenticates the producer.
+  const reviewSuccess = '合成稿审查、提醒、重开和七列 Word / Excel 导出一致。';
+  const success = new Map([
+    ['W01', '桌面程序已创建临时 WebView2 环境，并完成本地页面与窗口的消息往返。'],
+    ['W03', '已找到并加载 VC++ 运行库。'],
+    ['W04', '已加载 Windows x64 Python、TLS、PDF、Word、Excel 和数值运算组件。'],
+    ['W05', '当前 Windows 账户可加密并取回一次性测试值，错误标识被拒绝。'],
+    ['W06', '中文与标点文件名可读写。目标已存在时保留了原文件。'],
+    ['W07', 'PDF 原生表格已定位，指定行列读数与合成原稿一致。'],
+    ['W08', '已按桌面保存流程验证两种格式、新建、取消和已有文件保护。'],
+    ['S01', '已验证本机端口、窗口会话、拒绝无会话读写及引导偏好。'],
+    ['S02', reviewSuccess], ['S03', reviewSuccess],
+    ['S04', '两份合成稿各审查一次。模拟模型只监听本机随机端口。'],
+    ['O01', '本轮识别会话已结束。'],
+    ['O02', '中英混排、8 句英文及 83 和 833 的重叠数字回读通过。'],
+    ['O03', '67 个合成数字在 200 DPI 图中逐格复核通过，含小数点和所在行列。']
+  ]);
+  const countKeys = ['pass', 'fail', 'warning', 'skipped'];
+  const itemKeys = ['test', 'name', 'status', 'code', 'detail', 'ms'];
+  const states = ['未测', '通过', '待处理'];
+  const manual = [];
+  let report = null, generation = 0;
+
+  function exactKeys(object, keys) {
+    return object && typeof object === 'object' && !Array.isArray(object) &&
+      Object.keys(object).length === keys.length &&
+      keys.every(key => Object.prototype.hasOwnProperty.call(object, key));
+  }
+  function parse(text) {
+    const data = JSON.parse(text);
+    if (!exactKeys(data, fields) || data.schema !== 1 || data.build !== '1020' ||
+        data.platform !== 'win-x64' || data.python !== '3.12.16' ||
+        !Number.isSafeInteger(data.osBuild) || data.osBuild < 22000 ||
+        typeof data.timeUtc !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$/.test(data.timeUtc) ||
+        new Date(data.timeUtc).toISOString() !== data.timeUtc.slice(0, 19) + '.000Z' ||
+        !exactKeys(data.counts, countKeys) || !Array.isArray(data.tests) ||
+        data.tests.length > tests.size) return null;
+    // JSON.parse keeps only the last occurrence of each key. The flat 1020 schema
+    // has exactly one colon per field once string literals have been removed.
+    const totalKeys = fields.length + countKeys.length + data.tests.length * itemKeys.length;
+    if (text.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length !== totalKeys + 1) return null;
+    const rows = new Map();
+    const totals = {pass: 0, fail: 0, warning: 0, skipped: 0};
+    for (const row of data.tests) {
+      if (!exactKeys(row, itemKeys)) return null;
+      const {test, name, status, code, detail, ms} = row;
+      if (!tests.has(test) || rows.has(test) || !countKeys.includes(status) ||
+          !Number.isSafeInteger(ms) || ms < 0 || typeof detail !== 'string' || !detail ||
+          typeof code !== 'string') return null;
+      const skippedModule = test === 'W04' && status === 'skipped';
+      if (name !== (skippedModule ? '业务模块' : tests.get(test))) return null;
+      if (status === 'pass') {
+        const valid = test === 'W02' ? /^安装清单内 [1-9]\d* 个文件与 32 个 Python 组件版本已复核。$/.test(detail)
+                                     : detail === success.get(test);
+        if (code !== '' || !valid) return null;
+      } else if (status === 'skipped') {
+        if (code !== 'NOT_RUN' || ms !== 0 || !['W01', 'W04', 'W08'].includes(test)) return null;
+      } else if (!/^[-A-Za-z0-9_.]{1,54}$/.test(code) || code === 'NOT_RUN' ||
+                 (status === 'warning' && test !== 'O03')) return null;
+      rows.set(test, status);
+      totals[status] += 1;
+    }
+    const result = totals.fail ? 1 : totals.warning || totals.skipped ? 2 : 0;
+    if (data.result !== result || countKeys.some(k => data.counts[k] !== totals[k])) return null;
+    totals.missing = tests.size - rows.size;
+    return {rows, totals};
+  }
+
+  function element(tag, text, className = '') {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.className = className;
+    return node;
+  }
+  function show(text, state = '') {
+    message.textContent = text;
+    message.className = 'status ' + state;
+  }
+  function resetReport() {
+    generation++;
+    file.value = '';
+    report = null;
+    records.replaceChildren();
+    counts.replaceChildren();
+    breakdown.hidden = clear.hidden = true;
+    breakdown.open = help.open = false;
+    save.disabled = false;
+    show('');
+  }
+  function render({rows, totals}) {
+    if (totals.missing) show('报告缺项，请查看本轮详细报告并重新运行完整自检。', 'missing');
+    else if (totals.fail) show('报告含失败项，请按详细报告的建议处理。', 'fail');
+    else if (totals.warning || totals.skipped) show('报告含警告或跳过项，请核对后重新运行完整自检。', 'warning');
+    else show('所选报告记录了 15 项通过。请继续完成下方实机试用。', 'pass');
+    for (const [state, label] of labels) {
+      counts.append(element('span', label + ' ' + totals[state], state));
+      for (const [id, name] of tests) {
+        if ((rows.get(id) || 'missing') !== state) continue;
+        const li = document.createElement('li');
+        li.append(element('code', id), element('span', name), element('b', label, state));
+        records.append(li);
+      }
+    }
+    breakdown.hidden = false;
+    breakdown.open = totals.pass !== tests.size;
+    help.open = ['W01', 'W02', 'W03'].some(id => rows.get(id) === 'fail');
+  }
+  choose.addEventListener('click', () => file.click());
+  clear.addEventListener('click', () => { resetReport(); choose.focus(); });
+  file.addEventListener('change', async () => {
+    const selected = file.files[0];
+    if (!selected) return;
+    resetReport();
+    const ticket = generation;
+    clear.hidden = false;
+    save.disabled = true;
+    show('正在核对本机报告…');
+    try {
+      if (!/\.json$/i.test(selected.name) || !selected.size || selected.size > 64 * 1024) {
+        show('请选择 64 KB 以内的 Papercheck-check.json 原文件。', 'fail');
+        return;
+      }
+      const bytes = await selected.arrayBuffer();
+      if (ticket !== generation) return;
+      report = parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes));
+      if (report) render(report);
+      else show('未采纳报告。请检查版本、检查项编号和统计是否一致，再选择 1020 原始报告。', 'fail');
+    } catch {
+      if (ticket === generation) {
+        report = null;
+        show('读取失败。请重新选择本轮生成的 JSON 原文件。', 'fail');
+      }
+    } finally {
+      if (ticket === generation) save.disabled = false;
+    }
+  });
+
+  function update() {
+    const done = manual.filter(item => item.state !== 0).length;
+    const pending = manual.filter(item => item.state === 2).length;
+    byId('count').textContent = '已记录 ' + done + ' / ' + manual.length + '　待处理 ' + pending;
+    document.querySelector('progress').value = done;
+  }
+  for (const li of document.querySelectorAll('#manual li')) {
+    const item = {id: li.querySelector('code').textContent, name: li.querySelector('b').textContent, state: 0};
+    manual.push(item);
+    const group = element('div', '', 'switch');
+    group.setAttribute('role', 'radiogroup');
+    group.setAttribute('aria-label', item.id + ' ' + item.name);
+    states.forEach((text, index) => {
+      const label = element('label', text);
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = item.id;
+      radio.autocomplete = 'off';
+      radio.checked = index === 0;
+      radio.addEventListener('change', () => { item.state = index; update(); });
+      label.prepend(radio);
+      group.append(label);
+    });
+    li.append(group);
+  }
+  save.addEventListener('click', () => {
+    const lines = ['文档自查 · Windows 11 x64 · 内部试装 1020', '', '本机自检'];
+    if (!report) lines.push('未附有效报告');
+    else {
+      for (const [id, name] of tests) {
+        lines.push([id, name, labels.get(report.rows.get(id) || 'missing')].join('　'));
+      }
+    }
+    lines.push('', '实机试用');
+    for (const item of manual) lines.push([item.id, item.name, states[item.state]].join('　'));
+    const blob = new Blob(['\uFEFF', lines.join('\r\n'), '\r\n'], {type: 'text/plain;charset=utf-8'});
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = '文档自查-1020-试装反馈.txt';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 15000);
+  });
+  update();
+  choose.disabled = save.disabled = false;
+})();
+</script>
+</body>
+</html>

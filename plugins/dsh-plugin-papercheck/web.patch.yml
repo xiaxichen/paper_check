@@ -1,0 +1,3 @@
+# DSH loads the ./client browser half of the existing papercheck row via
+# package.json's dsh.client. Keep this layer empty to avoid double mounting.
+[]
