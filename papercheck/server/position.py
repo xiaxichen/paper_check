@@ -4,8 +4,13 @@ from __future__ import annotations
 
 def format_location(source: dict) -> str:
     """Use only coordinates reliably assigned by the parser for the current layout."""
+    label = ""
+    row = source.get("rowQuote")
+    if (isinstance(row,dict) and type(row.get("ordinal")) is int and type(row.get("total")) is int
+            and 1 <= row["ordinal"] <= row["total"]):
+        label = f" · 整行引文 {row['ordinal']}/{row['total']} 格"
     if source.get("materialPath") and source.get("materialPosition"):
-        return f"{source['materialPath']} · {source['materialPosition']}"
+        return f"{source['materialPath']} · {source['materialPosition']}" + label
     parts = []
     if source.get("reportPath"):
         parts.append(str(source["reportPath"]))
@@ -59,4 +64,4 @@ def format_location(source: dict) -> str:
         parts.append(source["locationId"])
     if not parts:
         parts.append("（无定位信息）")
-    return "、".join(parts)
+    return "、".join(parts) + label

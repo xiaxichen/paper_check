@@ -123,6 +123,9 @@ class TextUnit:
     # Local, end-exclusive offsets, prepared before any model call.
     fragment_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
     cell_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Only set for one complete, non-labelled physical row. It is a local
+    # address index, not a reason to report a discrepancy.
+    row_cells: dict[int, tuple[str,str]] = field(default_factory=dict,repr=False)
     source_page: int = 0
     source_section: int = 0
     table_caption_id: str = ""

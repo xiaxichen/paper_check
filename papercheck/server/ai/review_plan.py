@@ -91,6 +91,39 @@ def _cell_ranges(unit, cells, material=None):
     return spans
 
 
+def _verified_row(unit, cells):
+    """Authorize whole-row navigation only when every character is accounted for.
+
+    Blank physical cells in Word/PDF contribute their normal two-space
+    delimiter. A generated heading=value is never an original row quotation.
+    """
+    if not unit.table_key or len(cells)<2 or len(cells)!=len(unit.cells):
+        return {}
+    material=unit.kind=="material"
+    cursor=0
+    previous=0
+    physical_row=None
+    ordered={}
+    for col,(uid,value) in sorted(cells.items()):
+        address=unit.cell_positions.get(uid)
+        if (not address or not value.strip() or col<=previous or address[1]!=col-1 or
+                uid not in unit.cell_ranges or physical_row is not None and physical_row!=address[0]):
+            return {}
+        physical_row=address[0]
+        left,right=unit.cell_ranges[uid]
+        gap=(" | " if previous else "") if material else "  "*(col-previous if previous else col-1)
+        if (unit.text[cursor:left]!=gap or unit.text[left:right]!=value or
+                left<cursor or right-left!=len(value)):
+            return {}
+        cursor=right
+        previous=col
+        ordered[col]=(uid,value)
+    tail=unit.text[cursor:]
+    if tail and (material or tail.strip(" ") or len(tail)%2):
+        return {}
+    return ordered
+
+
 class Plan:
     def __init__(self, pipe, task, scope, capacity, output):
         from ..source_coverage import reconcile
@@ -186,6 +219,8 @@ class Plan:
             text = source.unit.text
             chunks = [text] if size(text) + 150 <= width else self._split(text, max(256, width-150))
             self.parts[key] = []
+            if len(chunks)==1 and source.cells:
+                source.unit.row_cells=_verified_row(source.unit,source.cells)
             source.unit.fragment_ranges = {}
             offset = 0
             for j, chunk in enumerate(chunks, 1):

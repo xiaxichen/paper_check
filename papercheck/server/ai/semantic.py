@@ -216,7 +216,11 @@ def _evidence(ref: dict, batch: _Batch, *, full=True) -> dict:
         if unit.text[a:b] != text:
             a += _quote_start(unit.text[a:b],text,{})
             span = (a,a+len(text))
-    for uid, value in unit.cells:
+    candidates=unit.cells
+    if column is not None and getattr(unit,"row_cells",{}):
+        pair=unit.row_cells.get(column)
+        candidates=(pair,) if pair else ()
+    for uid, value in candidates:
         if quote not in value or uid not in unit.cell_positions:
             continue
         if column is not None and unit.cell_positions[uid][1] + 1 != column:
@@ -294,11 +298,42 @@ def _question(row, evidence):
     return question
 
 
-def _candidate(row: dict, batch: _Batch, local_id: str, *, visual=None) -> dict:
+def _opinion_anchors(ref, batch):
+    """Project a literal complete row to each physical cell in source order.
+
+    Only an AI opinion can cite an entire row. Never choose a column for
+    an ambiguous short value, a partial row, a calculation or a receipt.
+    """
+    if isinstance(ref,dict) and isinstance(ref.get("id"),str) and ref["id"] in batch:
+        key=ref["id"]
+        unit,text=batch[key]
+        cells=getattr(unit,"row_cells",{})
+        if (cells and "column" not in ref and text==unit.text==ref.get("quote")
+                and unit.fragment_ranges.get(key)==(0,len(text))):
+            # Validate the model's own optional offset and ordinal before
+            # projecting the row. Metadata is assigned locally, never copied.
+            _quote_start(text,text,ref)
+            _check_safe_text(text)
+            anchors=[]
+            for ordinal,(column,(_,value)) in enumerate(cells.items(),1):
+                exact={**ref,"quote":value,"column":column,"offset":0,"occurrence":1}
+                anchor=_evidence(exact,batch)
+                anchor["rowQuote"]={"ordinal":ordinal,"total":len(cells)}
+                anchors.append(anchor)
+            return anchors
+    return [_evidence(ref,batch)]
+
+
+def _candidate(row: dict, batch: _Batch, local_id: str, *, visual=None, positions=None) -> dict:
     if not isinstance(row, dict) or not isinstance(row.get("related", []), list):
         raise EvidenceError("invalid")
     refs = [row.get("source"), *row.get("related", ())]
-    anchors = [_evidence(r, batch) for r in refs]
+    anchors = []
+    for ref in refs:
+        located = _opinion_anchors(ref,batch)
+        if positions is not None:
+            positions.extend((ref["id"],anchor) for anchor in located)
+        anchors.extend(located)
     category = safe_text(row.get("category"), limit=120)
     reason = safe_text(row.get("reason"))
     if (not isinstance(row.get("severity"), str) or row["severity"] not in VALID_SEVERITIES
@@ -460,7 +495,7 @@ def verify_candidates(findings, batch: _Batch, context: _Batch, *, number=1, rec
                 # A request for an expert opinion need not contain a formal
                 # severity or tier. Preserve any choices the model did make.
                 raise EvidenceError("uncertain")
-            finding = _candidate(row, evidence, identity, visual=vision)
+            finding = _candidate(row, evidence, identity, visual=vision, positions=positions)
             merge = row.get("mergeIds", [])
             if (not isinstance(merge, list) or any(not isinstance(k, str) or k not in prior_ids
                                                     or k in consumed for k in merge)
@@ -481,13 +516,11 @@ def verify_candidates(findings, batch: _Batch, context: _Batch, *, number=1, rec
                 raise EvidenceError("conflict")
             consumed.update(merge)
             accepted.append(finding)
-            positions = [(r["id"], a) for r, a in zip([row["source"], *row.get("related", [])],
-                                                       [finding["source"], *finding["related"]])]
             status, code = "accepted", "verified"
         except EvidenceError as exc:
             code = exc.code
             if code == "safety":
-                refs, question, status = [], {}, "unsafe"
+                refs, question, positions, status = [], {}, [], "unsafe"
             else:
                 positions = grounded_positions(question, evidence)
                 if vision is not None:
