@@ -88,7 +88,7 @@ export function parseBatch(content: string): Batch {
       ...pick(r,'targetId status ids more reason offset limit nextOffset total column position'),
       matches:Array.isArray(r.matches)?r.matches.map(m=>({
         ...pick(m,'id offset length column'),
-        segments:Array.isArray(m.segments)?m.segments.map(item=>pick(item,'id offset length column')):undefined
+        segments:Array.isArray(m.segments)?m.segments.map((item: Fields)=>pick(item,'id offset length column')):undefined
       })):undefined
     })),
     calculationResults:tools(data.calculationResults,r=>({

@@ -38,7 +38,9 @@ describe('batch input and verified subagent receipts',()=>{
       priorFacts:[{id:'U1',topic:'统计',quote:'正文表目录',occurrence:1,raw:'PRIVATE'}],
       skillResults:[{...answer,cards:[{id:'ppk',checks:['核实单位'],sourceNotes:['核实来源'],url:'PRIVATE'}]}],
       lookupResults:[{...answer,column:3,total:4,nextOffset:3,
-        matches:[{id:'U1',offset:1,length:3,column:3,path:'PRIVATE'}]}],
+        matches:[{id:'U1',offset:1,length:3,column:3,path:'PRIVATE'},
+          {id:'U1',offset:2,length:2,segments:[{id:'U1',offset:2,length:1,path:'PRIVATE'},
+            {id:'U2',offset:0,length:1,endpoint:'PRIVATE'}]}]}],
       calculationResults:[{...answer,id:'x',operation:'ratio',formula:'4 ÷ 5',value:'0.8',rounding:'保留1位',
         operands:[{id:'U1',valueOffset:1,offset:3,position:'第 3 段',locationId:'PRIVATE'}]}]
     }))
@@ -47,7 +49,8 @@ describe('batch input and verified subagent receipts',()=>{
     expect(out.outline[0]).toMatchObject({id:'U1',heading:'安全性'})
     expect(out.priorFacts[0]).toMatchObject({occurrence:1})
     expect(out.skillResults[0].cards).toEqual([{id:'ppk',checks:['核实单位'],sourceNotes:['核实来源']}])
-    expect(out.lookupResults[0].matches).toEqual([{id:'U1',offset:1,length:3,column:3}])
+    expect(out.lookupResults[0].matches).toEqual([{id:'U1',offset:1,length:3,column:3},
+      {id:'U1',offset:2,length:2,segments:[{id:'U1',offset:2,length:1},{id:'U2',offset:0,length:1}]}])
     expect(out.calculationResults[0]).toMatchObject({rounding:'保留1位',operands:[{valueOffset:1,offset:3}]})
     expect(packet.review).not.toContain('PRIVATE')
     expect(()=>parseBatch(JSON.stringify({...request,skillResults:[{...answer,targetId:'U999'}]}))).toThrow()
