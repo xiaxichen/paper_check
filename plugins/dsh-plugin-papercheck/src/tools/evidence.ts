@@ -37,7 +37,14 @@ export function parseBatch(content: string): Batch {
         || !/^(?:U[1-9]\d*|M[1-9]\d*R[1-9]\d*)(?:P\d+)*$/.test(row.id)
         || seen.has(row.id) || !row.text.trim()) throw Error('invalid evidence')
       seen.add(row.id)
-      descriptors.push(pick(row,'id kind terms columns cellQuotes cellSpans cellAddresses headerId table part parts file position page source lineNumberReliable confidence figureLabel figureBlock axis origin offset length parent excerpt'))
+      const descriptor:Fields=pick(row,'id kind terms columns cellQuotes cellSpans cellAddresses headerId table part parts file position page source lineNumberReliable confidence figureLabel figureBlock axis origin offset length parent excerpt')
+      if (Array.isArray(row.numberInputs)) {
+        descriptor.numberInputs=row.numberInputs.map((operand:Fields)=>{
+          if (operand.id!==row.id) throw Error('unassigned numeric source')
+          return pick(operand,'id quote value offset column')
+        })
+      }
+      descriptors.push(descriptor)
       return { id: row.id, text: row.text }
     })
   }
@@ -71,6 +78,7 @@ export function parseBatch(content: string): Batch {
   return {units,context,review:JSON.stringify({
     ...pick(data,'batch finalSynthesis priorOmitted responseReminder expectedQuoteKeys'),
     targets,descriptors,
+    remainingToolRounds:perTarget(data.remainingToolRounds,v=>Number.isSafeInteger(v)&&v>=0?v:undefined),
     candidateQuestions:perTarget(data.candidateQuestions,question),
     receiptQuestions:perTarget(data.receiptQuestions,v=>v.map(question)),
     validationFeedback:perTarget(data.validationFeedback,v=>typeof v==='string'?v:undefined),

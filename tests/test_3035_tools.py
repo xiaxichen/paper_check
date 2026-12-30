@@ -178,6 +178,112 @@ def test_exact_numeric_occurrence_and_quote_disambiguation():
     assert literal(repeated,repeated,"8",valueOffset=True)["status"]=="unavailable"
 
 
+def test_number_inputs_are_exact_copyable_and_leave_role_selection_to_model():
+    text="重采样 1,000 次，成功 930 次。成功率写作 98%。另记 930 次。"
+    unit=TextUnit("test",1,1,1,"paragraph",text)
+    values=review_tools.operand_hints("U1",(unit,text))
+    assert [r["value"] for r in values]==["1,000","930","98%","930"]
+    assert [r["offset"] for r in values]==[text.index("1,000"),text.index("930"),text.index("98%"),text.rindex("930")]
+    for x in values:
+        assert x=={"id":"U1","quote":x["value"],"value":x["value"],"offset":x["offset"]}
+    assert review_tools.operand_hints("U1",(unit,text),limit=1)==values[:1]
+    assert not review_tools.operand_hints("U1",(unit,text),limit=0)
+    assert "units[].numberInputs" in review_tools.instructions()
+    result=review_tools.calculate({"id":"a","operation":"percent","operands":[values[3],values[0]]},
+                                  {"U1":(unit,text)})
+    assert result["formula"]=="930 ÷ 1,000 × 100" and result["value"]=="93"
+    assert result["operands"]==[values[3],values[0]]
+
+
+def test_number_inputs_skip_partial_source_tokens_and_unverified_positions():
+    text="数量为 1,000，浓度<8，编号 ID45、ID_8、A-9。另有 10^3 与 1.2e-3 及 -5.2%。"
+    unit=TextUnit("test",1,1,1,"paragraph",text)
+    hints=review_tools.operand_hints("U1",(unit,text))
+    assert [r["value"] for r in hints]==["1,000","1.2e-3","-5.2%"]
+    assert not review_tools.operand_hints("U1",(unit,"000，浓度"))
+    assert not review_tools.operand_hints("U1",(unit,"数量为 1,0"))
+    assert not review_tools.operand_hints("U1",(unit,"不存在 49"))
+    repeated="甲 7 人。甲 7 人。"
+    other=TextUnit("test",1,1,1,"paragraph",repeated)
+    assert not review_tools.operand_hints("U1",(other,"甲 7 人。"))
+    other.fragment_ranges["U1P2"]=(6,12)
+    assert review_tools.operand_hints("U1P2",(other,"甲 7 人。"))==[
+        {"id":"U1P2","offset":2,"quote":"7","value":"7"}]
+
+
+def test_input_hints_for_partial_table_keep_cell_offsets_and_exclude_read_labels():
+    plan=_split_plan(["甲 123 | 分组=1,0","00 与 930 和"," 77"],workbook=True)
+    first,second,last=(review_tools.operand_hints(k,v) for k,v in plan.fragments.items())
+    assert first==[{"id":"M1R2P1","column":1,"offset":2,"quote":"123","value":"123"}]
+    assert second==[{"id":"M1R2P2","column":2,"offset":8,"quote":"930","value":"930"}]
+    assert last==[{"id":"M1R2P3","column":2,"offset":14,"quote":"77","value":"77"}]
+    compact=(plan.fragments["M1R2P2"][0],"与 930 和")
+    assert review_tools.operand_hints("M1R2P2",compact)==second
+    result=review_tools.calculate({"id":"ac","operation":"subtract","operands":second+first+last},
+                                  plan.fragments,plan)
+    assert result["value"]=="730" and result["formula"]=="930 − 123 − 77"
+    assert [x["position"] for x in result["operands"]]==["佐证 1 · 统计!B2","佐证 1 · 统计!A2","佐证 1 · 统计!B2"]
+    unit=TextUnit("test",1,1,1,"material","第 41 项=930",cells=(("cell","930"),),
+                  cell_positions={"cell":(0,2)},cell_ranges={"cell":(7,10)})
+    assert review_tools.operand_hints("M1R2",(unit,unit.text))==[
+        {"id":"M1R2","column":3,"offset":0,"quote":"930","value":"930"}]
+
+
+@pytest.mark.parametrize("value",["1000",1000,"1,000"])
+def test_unique_grouped_value_can_only_restore_original_literal_after_exact_quote(value):
+    text="重采样 1,000 次，成功 930 次。"
+    args=[{"id":"U1","quote":930,"value":930},{"id":"U1","quote":text,"value":value}]
+    result=review_tools.calculate({"id":"rate","operation":"percent","operands":args},
+                                  {"U1":(TextUnit("test",1,1,1,"paragraph",text),text)})
+    assert [i["value"] for i in result["operands"]]==["930","1,000"]
+    assert result["value"]=="93" and result["formula"]=="930 ÷ 1,000 × 100"
+    assert args[0]["quote"]==930 and args[1]["value"]==value
+
+
+@pytest.mark.parametrize("text,quote,value",[
+    ("重采样 1,000 次","1000",1000),("总量 1,000 次","总量 1,000 次","000"),
+    ("总量 1,000 与 1,000","总量 1,000 与 1,000",1000),
+    ("总量 1,000 与 1000","总量 1,000 与 1000",1000),
+    ("总计 11,000","1,000",1000),("计 1,000.50","1,000.50","1000.5"),
+    ("总计 1,000%","1,000%","1000"),("上限 < 1,000","上限 < 1,000","1000"),
+    ("总量 −1,000","总量 −1,000",1000),("样本 1","样本 1",True),
+    ("总量 1,000","总量 1,000",1000.0),("总量 1,000","总量 1,000","1e3"),
+])
+def test_grouping_never_fabricates_or_repairs_a_nonliteral_quote(text,quote,value):
+    result=literal(text,quote,value)
+    assert result["status"]=="unavailable" and "value" not in result
+
+
+@pytest.mark.parametrize("argument,detail",[
+    ({"id":"U998","quote":"936"},"原文编号"),
+    ({"id":"U1","value":"936"},"缺少"),
+    ({"id":"U1","quote":"秘密组值 936"},"逐字"),
+    ({"id":"U1","quote":"36"},"数字边界"),
+    ({"id":"U1","quote":"936","offset":12},"起点"),
+    ({"id":"U1","quote":"936","column":3},"列"),
+    ({"id":"U1","quote":"936","value":"871"},"缺少"),
+])
+def test_unavailable_input_explains_ordinal_without_internal_ids_or_document_text(argument,detail):
+    text="私有记录 936 人。"
+    args=[{"id":"U1","quote":"936"},argument]
+    response=review_tools.calculate({"id":"ac","operation":"ratio","operands":args},
+                                    {"U1":(TextUnit("test",1,1,1,"paragraph",text),text)})
+    assert response["status"]=="unavailable" and "第 2 个操作数" in response["reason"]
+    assert detail in response["reason"]
+    assert all(token not in response["reason"] for token in ("U1","U998","私有","秘密","936","871"))
+    assert not {"formula","operands","value"} & response.keys()
+
+
+def test_subtract_keeps_explicit_order_and_difference_stays_binary():
+    result=packet(["99","2","8"],"subtract")
+    assert result["value"]=="89" and result["formula"]=="99 − 2 − 8"
+    result=packet(["2","7","−5"],"subtract")
+    assert result["value"]=="0" and result["formula"]=="2 − 7 − (−5)"
+    assert packet(["1"],"subtract")["status"]=="unavailable"
+    assert packet(["99","2","8"],"difference")["status"]=="unavailable"
+    assert packet(["99%","2","8"],"subtract")["status"]=="unavailable"
+
+
 def test_calculation_ids_are_scoped_per_target_and_conflicts_are_rejected():
     first=dict(packet(["6","3"],"ratio"),targetId="U1")
     second=dict(packet(["1","2"],"ratio"),targetId="U2")

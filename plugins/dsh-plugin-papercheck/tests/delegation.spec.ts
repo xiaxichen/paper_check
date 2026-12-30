@@ -33,7 +33,9 @@ describe('batch input and verified subagent receipts',()=>{
   it('forwards scoped clinical, position and arithmetic evidence without local metadata',()=>{
     const answer={targetId:'C1_1',status:'completed'}
     const packet=parseBatch(JSON.stringify({...request,
-      context:[{id:'U2',text:'安全性',source:'ocr',figureBlock:3,confidence:.9,imagePath:'PRIVATE'}],
+      context:[{id:'U2',text:'安全性 1,000',source:'ocr',figureBlock:3,confidence:.9,imagePath:'PRIVATE',
+        numberInputs:[{id:'U2',value:'1,000',quote:'1,000',offset:4,credentials:'PRIVATE'}]}],
+      remainingToolRounds:{C1_1:0},
       outline:[{id:'U1',heading:'安全性',position:'第 3 段',snapshotPath:'PRIVATE'}],
       priorFacts:[{id:'U1',topic:'统计',quote:'正文表目录',occurrence:1,raw:'PRIVATE'}],
       skillResults:[{...answer,cards:[{id:'ppk',checks:['核实单位'],sourceNotes:['核实来源'],url:'PRIVATE'}]}],
@@ -46,6 +48,9 @@ describe('batch input and verified subagent receipts',()=>{
     }))
     const out=JSON.parse(packet.review)
     expect(out.descriptors[1]).toMatchObject({figureBlock:3,confidence:.9})
+    expect(out.descriptors[1].numberInputs).toEqual([{id:'U2',value:'1,000',quote:'1,000',offset:4}])
+    expect(out.remainingToolRounds).toEqual({C1_1:0})
+    expect(()=>parseBatch(JSON.stringify({...request,remainingToolRounds:{notSent:3}}))).toThrow()
     expect(out.outline[0]).toMatchObject({id:'U1',heading:'安全性'})
     expect(out.priorFacts[0]).toMatchObject({occurrence:1})
     expect(out.skillResults[0].cards).toEqual([{id:'ppk',checks:['核实单位'],sourceNotes:['核实来源']}])

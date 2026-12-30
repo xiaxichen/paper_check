@@ -198,3 +198,104 @@ def test_only_explicit_skill_ids_are_carried_across_model_merges():
     review_decisions.apply(active,dict(merges=[dict(keepId="one",mergeIds=["two"])],findings=[]))
     assert list(active)==["one"] and active["one"]["skillIds"]==["er","ppk"]
     assert active["one"]["reviewBasis"]=={"criterion":"同一人群\n同一时点"}
+
+
+def test_failed_operand_can_be_corrected_from_the_same_approved_passage(tmp_path,model):
+    # The denominator and numerator are in distant paragraphs of one
+    # batch. The second call receives only the relevant target and context.
+    lines=["本轮完成率为 98.0%。","逐项说明。","访视记录。","分层说明。","本次重采样 1,000 次。","实际成功 930 次。"]
+    service,task,_=prepare(tmp_path,{MAIN:word("核对报告",lines)})
+    packets=[]
+    def review(body):
+        out=answer(body)
+        if body["targets"][0]["kind"]!="main":
+            return out
+        packets.append(body)
+        def inputs(key):
+            row=next(r for r in body["units"]+body["context"] if r["id"]==key)
+            return row["numberInputs"]
+        if len(packets)==1:
+            assert inputs("U6")==[{"id":"U6","quote":"1,000","value":"1,000","offset":6}]
+            out["calculations"]=[dict(targetId="U2",id="rate",operation="percent",digits=1,
+                operands=[inputs("U7")[0],ref("U6","一千",value="1000")])]
+        elif len(packets)==2:
+            assert len(body["targets"])==1 and body["remainingToolRounds"]=={"U2":2}
+            failed,=body["calculationResults"]
+            assert failed["status"]=="unavailable" and "第 2" in failed["reason"]
+            assert "一千" not in str(body)
+            assert "1,000"==inputs("U6")[0]["quote"]
+            out["calculations"]=[dict(targetId="U2",id="corrected",operation="percent",digits=1,
+                operands=[inputs("U7")[0],inputs("U6")[0]])]
+        else:
+            assert body["remainingToolRounds"]=={"U2":1}
+            assert body["calculationResults"][-1]["value"]=="93.0"
+            issue(out,"U2",ref("U2","98.0%"),"应核对成功次数及分母。",calculationIds=["corrected"])
+        return out
+    model.respond=review
+    actual=start(service,task)
+    assert len(packets)==3 and actual["status"]=="completed"
+    finding,=actual["findings"]
+    formula,=finding["calculations"]
+    assert formula["formula"]=="930 ÷ 1,000 × 100" and formula["value"]=="93.0"
+    seen=actual["coverage"]["investigation"]
+    assert seen["calculations"]==seen["unavailable"]==1 and seen["pending"]==0
+    assert all(item["feedback"]=="sent" for item in seen["records"])
+
+
+def test_final_tool_round_explicitly_requests_a_decision_and_preserves_uncertainty(tmp_path,model):
+    service,task,_=prepare(tmp_path,{MAIN:word("试验",["记录有待核对。"])})
+    left=[]
+    def review(body):
+        out=answer(body)
+        if body["targets"][0]["kind"]!="main":
+            return out
+        count=body.get("remainingToolRounds",{}).get("U2",3)
+        left.append(count)
+        if count:
+            out["lookups"]=[dict(targetId="U2",query=f"缺失说明{count}")]
+        else:
+            out["receipts"][0].update(verdict="uncertain",reason="当前资料未记录相关说明。")
+        return out
+    model.respond=review
+    actual=start(service,task)
+    assert left==[3,2,1,0]
+    assert actual["status"]=="partial" and not actual["findings"]
+    assert actual["coverage"]["fullReview"]["groups"]["main"]["confirmed"]==1
+    assert actual["coverage"]["investigation"]["unavailable"]==3
+
+
+def test_prelabelled_numbers_fit_their_own_budget_and_exclude_partial_context():
+    a=TextUnit("p",1,1,1,"paragraph","完成 7 人。"*250)
+    sources={"U1":(a,a.text),"U2":(a,"完成 7 人。")}
+    for budget in (90,220,440,750):
+        body={"units":[dict(id="U1",text=a.text)],"context":[dict(id="U2",text="完成 7 人。",excerpt=True)]}
+        def size():
+            return len(json.dumps(json.dumps(body,ensure_ascii=False,separators=(",",":")),ensure_ascii=False).encode())
+        before=size()
+        review_guide.number_inputs(body,sources,budget,True)
+        assert size()-before<=budget
+        assert "numberInputs" not in body["context"][0]
+        for argument in body["units"][0].get("numberInputs",[]):
+            assert a.text[argument["offset"]]=="7"
+        if budget==750:
+            assert len(body["units"][0]["numberInputs"])>1
+
+
+def test_one_unassigned_tool_request_does_not_repeat_the_whole_unbound_batch(tmp_path,model):
+    service,task,_=prepare(tmp_path,{MAIN:word("检查",["一组。","二组。","三组。"])})
+    groups=[]
+    def review(body):
+        out=answer(body)
+        if body["targets"][0]["kind"]=="main":
+            groups.append([r["id"] for r in body["targets"]])
+            if len(groups)==1:
+                out["lookups"]=[dict(targetId="U9999",query="一组")]
+            else:
+                assert not body.get("lookupResults")
+                assert all("targets.id" in text for text in body["validationFeedback"].values())
+        return out
+    model.respond=review
+    actual=start(service,task)
+    assert groups==[["U1","U2","U3","U4"],["U1","U2"],["U3","U4"]]
+    assert actual["status"]=="completed" and not actual["findings"]
+    assert not actual["coverage"]["investigation"]["lookups"]

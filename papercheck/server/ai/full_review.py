@@ -403,10 +403,25 @@ class FullReview:
             if prior and target.key not in corrections:
                 code = prior[-1].get("issues", {}).get(target.key)
                 corrections[target.key] = contract.PROBLEMS.get(code, "此前未确认，请按原编号逐项重新核对")
-            for round_ in self.state["tools"].get(target.key, ()):
+                if code=="target":
+                    corrections[target.key] += "。每条工具或意见的 targetId 取本次 targets.id，原文 id 只用于引文或操作数。"
+                elif code=="toolLimit":
+                    corrections[target.key] = "上轮已达查证次数上限。请按本次原文重新核实，按需查证。"
+            rounds = self.state["tools"].get(target.key, ())
+            if rounds:
+                body.setdefault("remainingToolRounds", {})[target.key] = max(0, review_tools.MAX_ROUNDS-len(rounds))
+            for round_ in rounds:
+                # Even a failed calculation can refer to another authorized
+                # row in the previous model call. Include it on correction
+                # rather than silently replacing that context by neighbours.
+                requested.extend(r for r in round_.get("inputRefs", ()) if r in plan.fragments)
                 for lookup in round_.get("lookups", []):
                     reads.append(dict(lookup))
                     requested.extend(lookup["ids"])
+        if "remainingToolRounds" in body:
+            system += ("\nremainingToolRounds 给出每个目标还可以请求几轮工具。先据本批原文与工具结果复核，"
+                       "同一项请勿重复发起失败的请求。余量为 0 的目标本轮必须给出最终回执，"
+                       "证据不足时保留实际疑点和缺口，判断用 uncertain。")
         if "receiptQuestions" in body:
             system += ("\nreceiptQuestions 是此前因本目标回执不完整而暂存的原疑点。请逐一复核。"
                        "保留时用 issue 并给出完整意见，明确撤回用 clear，尚需专家核实用 uncertain 并写明原因。")
@@ -569,6 +584,19 @@ class FullReview:
                     budget -= cost
             if group == "relation" and not any(k.startswith("U") for k in context):
                 raise ReviewFormatError("input_capacity" if plan.main else "no_text")
+        # Optional pre-addressed inputs never displace source rows, prior
+        # opinions, tool replies or requested context. They contain only
+        # exact, validated numbers from this specific outbound fragment.
+        if not supplemental and space() > 450:
+            if group in ("main","material") and not self.task.get("repairOf") and space()>3000:
+                navigation = review_guide.selected_rows(
+                    self.navigation,min(space()//10,1600),len(self.state["history"]),max_rows=16)
+                if navigation:
+                    body["outline"]=navigation
+            retry_math = any(r.get("status")!="completed" for r in calculations)
+            allowance = min(space()//2, 6200 if retry_math else 3500 if group in ("main","material") else 1700)
+            if allowance>160:
+                review_guide.number_inputs(body, {**context,**batch}, allowance, retry_math)
         data = envelope()
         if size(data) + self.output > self.total:
             raise ReviewFormatError("input_capacity")
@@ -777,6 +805,10 @@ class FullReview:
                         if len(rounds) >= review_tools.MAX_ROUNDS:
                             issues[key] = "toolLimit"
                         else:
+                            if any(r.get("status")!="completed" for r in result.get("calculations",())):
+                                sources = review_guide.requested_inputs(parsed,key,targets,{**context,**batch})
+                                if sources:
+                                    result["inputRefs"] = sources
                             rounds.append(dict(result, requestBatch=number))
                             issues[key] = "tool"
                     resolved = set()
@@ -863,7 +895,8 @@ class FullReview:
                 missing = [t for t in missing if issues.get(t.key) not in ("tool", "toolLimit")]
                 if not missing:
                     pass
-                elif (code in _RESIZE or code in {"invalid_json", "missing_findings", "findings_type"}) \
+                elif (code in _RESIZE or code in {"invalid_json", "missing_findings", "findings_type"}
+                      or (code=="receipt" and all(issues.get(t.key)=="target" for t in missing))) \
                         and len(missing) > 1 and retry < 2:
                     half = len(missing)//2
                     if code == "truncated" and self.thinking:

@@ -20,12 +20,13 @@ OPERATIONS = {
     "mean": "平均值", "weighted_mean": "加权均值", "geometric_mean": "几何均值",
     "median": "中位数", "sd": "样本标准差", "cv": "样本变异系数",
 }
-_PAIR = {"subtract", "difference", "divide", "ratio", "percent", "percent_change"}
+_PAIR = {"difference", "divide", "ratio", "percent", "percent_change"}
 _NUMBER = re.compile(
     r"[+\-−]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
     r"(?:[eE][+\-−]?[0-9]{1,2})?[％%]?"
 )
-_MISSING = "原始数值或位置未通过核验，请补充对应的逐字引文和列号。"
+_MISSING = "原始数值格式无效，请按原文完整保留正负号、千分位、小数和百分号。"
+_BOUNDARY = "原始数值的数字边界不完整，请核对正负号、千分位、小数、指数和百分号。"
 
 
 class InvalidCalculation(ValueError):
@@ -48,16 +49,41 @@ def _intact(raw, text, start):
     if start and (text[start-1].isdigit() or text[start-1] in ".,_"
                   and start>1 and text[start-2].isdigit()):
         return False
-    if start and text[start-1].isascii() and text[start-1].isalpha():
+    if start and (text[start-1]=="_" or text[start-1].isascii() and text[start-1].isalpha()):
         # An attached ASCII identifier, e.g. ID20 or 1E-20.
         return False
     if raw[:1] in {"+","-","−"} and text[:start].rstrip().endswith(("<",">","<=",">=","≤","≥","±","−","+","-")):
         return False
-    if end<len(text) and (text[end].isdigit() or text[end] in "_‰%％"):
+    if end<len(text) and (text[end].isdigit() or text[end] in "_‰%％⁺⁻"):
+        return False
+    if text[max(0,start-16):start].rstrip().endswith("^") or text[end:end+16].lstrip().startswith("^"):
         return False
     if text[end:end+1] in ("-","_") and re.match(r"[a-zA-Z][a-zA-Z0-9]*\d",text[end+1:end+32]):
         return False
     return True
+
+
+def number_literals(text, start=0, end=None):
+    """Yield actual, fully visible numeric tokens and offsets, never a cut edge."""
+    for match in _NUMBER.finditer(text,start,len(text) if end is None else end):
+        if match.end()-match.start()<=48 and _intact(match[0],text,match.start()):
+            yield match.start(),match[0]
+
+
+def source_literal(text, start, quote, raw, offset=None):
+    """Preserve the original spelling. Only a uniquely proved comma may be restored."""
+    if type(raw) is int and abs(raw)<10**48:
+        raw=str(raw)
+    number(raw)
+    if "," in quote and "," not in raw:
+        equivalents=[literal for _,literal in number_literals(text,start,start+len(quote))
+                     if literal.replace(",","")==raw]
+        if len(equivalents)==1:
+            raw=equivalents[0]
+        elif any("," in value for value in equivalents) and not (
+                type(offset) is int and offset>=0 and quote.startswith(raw,offset)):
+            raise InvalidCalculation("引文内有多处同值，须逐字保留原始数值并指定起点。")
+    return raw,locate_value(text,start,quote,raw,offset)
 
 
 def locate_value(text, start, quote, raw, offset=None):
@@ -65,11 +91,13 @@ def locate_value(text, start, quote, raw, offset=None):
     number(raw)
     if (not isinstance(quote,str) or not quote.strip() or start<0 or not text.startswith(quote,start)
             or offset is not None and (type(offset) is not int or offset<0)):
-        raise InvalidCalculation(_MISSING)
+        raise InvalidCalculation("原始数值的引文或起点与原文位置不符。")
     if offset is not None:
-        if quote.startswith(raw,offset) and _intact(raw,text,start+offset):
-            return offset
-        raise InvalidCalculation(_MISSING)
+        if not quote.startswith(raw,offset):
+            raise InvalidCalculation("原始数值与引文内指定的起点不符，请核对数值起点。")
+        if not _intact(raw,text,start+offset):
+            raise InvalidCalculation(_BOUNDARY)
+        return offset
     found=None
     i=quote.find(raw)
     while i>=0:
@@ -79,7 +107,9 @@ def locate_value(text, start, quote, raw, offset=None):
             found=i
         i=quote.find(raw,i+1)
     if found is None:
-        raise InvalidCalculation(_MISSING)
+        if raw in quote:
+            raise InvalidCalculation(_BOUNDARY)
+        raise InvalidCalculation("引文中缺少逐字吻合的原始数值，请按原文抄录完整数字。")
     return found
 
 
@@ -96,9 +126,12 @@ def _check_dimensions(op, values):
     n=len(values)
     if n<1 or n>32:
         raise InvalidCalculation("需要 1 至 32 个带出处的输入值。")
+    if op=="subtract" and n<2:
+        raise InvalidCalculation("连续相减至少需要两个操作数，按第一个数依次减去后续各数。")
     if op in _PAIR and n!=2:
-        raise InvalidCalculation("需要两个操作数。" if op in {"subtract","difference"}
-                                 else "缺少分子或分母，请提供两个输入值。")
+        if op=="difference" or n>2:
+            raise InvalidCalculation("这项运算需要恰好两个操作数。")
+        raise InvalidCalculation("缺少分子或分母，请提供两个输入值。")
     if op in ("sd","cv") and n<2:
         raise InvalidCalculation("样本统计需要至少两个观测值。")
     if op=="weighted_mean" and n%2:
@@ -120,7 +153,8 @@ def _expression(op, nums, values):
     if op=="sum":
         return sum(nums), 1, " + ".join(values)
     if op in ("subtract","difference"):
-        return nums[0]-nums[1], 1, " − ".join(values)
+        terms=[values[0],*(f"({v})" if v.startswith(("+","-","−")) else v for v in values[1:])]
+        return nums[0]-sum(nums[1:]), 1, " − ".join(terms)
     if op=="multiply":
         return prod(nums), 1, " × ".join(values)
     if op in ("divide","ratio","percent"):

@@ -9,14 +9,14 @@ from __future__ import annotations
 from collections import defaultdict
 import json
 
-from . import clinical_review, semantic
+from . import clinical_review, review_tools, semantic
 from .review_plan import size
 
 
 _METHOD = """
 先核对报告用途、定义、分析集、时点、单位和版本。对数值差异，检查分母、舍入、缺失、例次与去重；怀疑计算有误时调取对应记录再复算。对结论查支持证据和可能推翻它的原文，留意方向、条件和外推范围。对缺项查附录和佐证中的同义说明，材料未读或依据不足请标 uncertain，避免把未读取写成确实遗漏。
 position 为本机预标位置，cellAddresses 是表格各实际列的格址。不要推算坐标。同一段或同一格内重复的引文，可延长逐字引文或给 occurrence（从 1 起），也可用 offset（片段内或指定格内的起始字符，从 0 起）。〔公式 …〕和〔文本框 …〕为线性转录标记，OCR 识别可能有误，排版、符号或图形存疑时说明局限。
-可在 assessment.facts 中指出后续要跨章核对的关键原文，每批最多 8 处。如 {"topic":"分析集人数","id":"U3","quote":"连续原文"}，表格指定 column。topic 仅作查找线索。outline 是本轮位置目录，priorFacts 是已核对的原文索引；实际引文仍须来自本批 units 或 context，其他原文用 lookups 调阅。
+可在 assessment.facts 中指出后续要跨章核对的关键原文，每批最多 8 处。如 {"topic":"分析集人数","id":"U3","quote":"连续原文"}，表格指定 column。topic 仅作查找线索。outline 是本轮位置目录，priorFacts 是已核对的原文索引；实际引文仍须来自本批 units 或 context，其他原文用 lookups 调阅。query 每次指定一个短的原样词组；多项条件分别查，找不到时可换同义表述，或按目录编号调取前后段落。
 """
 _REASONING = """
 给专家的判断要可复核，避免空泛提醒。文内同口径的明确矛盾、可确定的数值错误可列 Error。适用条件、推断范围、未排除的替代解释等需专业判断时，通常列标准档 Warning。涉及数据复用的线索须查共用来源、模拟和预测说明，未证实的完整性线索列为标准档 Warning。不得宣称造假。相同事实合并，独立问题分别列出。对实质性矛盾、数字和专业判断请在对应意见附 reviewBasis 对象，含 criterion（比较口径或承诺）、alternative（查过的合理解释或反证）、limitation（尚缺的信息）。每项限简短可验证说明，不要描述内部思考过程。缺少具体差异或仅猜测时，先查原文。
@@ -139,11 +139,14 @@ def outline(plan):
 
 def selected_rows(rows, budget, number, *, max_rows=32):
     """Sample the front, end and intervening entries, with a rotating start."""
-    if not rows or budget<60:
+    if not rows or budget<60 or max_rows<=0:
         return []
     count=min(len(rows),max_rows)
-    keys=range(len(rows)) if len(rows)<=count else dict.fromkeys(
-        [0,len(rows)-1]+[((number+i*len(rows)//(count-2))%len(rows)) for i in range(count-2)])
+    if len(rows)<=count or count<=2:
+        keys = (0,len(rows)-1) if count==2 else range(count)
+    else:
+        keys = dict.fromkeys(
+            [0,len(rows)-1]+[((number+i*len(rows)//(count-2))%len(rows)) for i in range(count-2)])
     out=[]
     for n in keys:
         record=rows[n]
@@ -166,6 +169,59 @@ def prior_facts(rows,plan):
                 continue
             known.add(ident)
             yield fact
+
+
+def requested_inputs(parsed, target, targets, evidence):
+    """Only retry references that actually occurred in this target's packet."""
+    available = {t.key for t in targets}
+    selected = {}
+    for row in parsed.get("calculations", ()):
+        values = row.get("operands")
+        if not isinstance(values, list) or len(values)>32:
+            continue
+        refs = [r["id"] for r in values if isinstance(r,dict) and isinstance(r.get("id"),str)
+                and r["id"] in evidence]
+        key = row.get("targetId")
+        if key is None:
+            key = next(iter(available)) if len(available)==1 else next((k for k in refs if k in available),None)
+        if key==target:
+            selected.update(dict.fromkeys(refs))
+    return list(selected)[:32]
+
+
+def number_inputs(body, evidence, budget, retry_math=False):
+    """Supply copyable arguments from the exact transmitted text within budget.
+
+    Make a round-robin pass to avoid spending the whole allowance on the
+    first long numeric table. Additional anchors are optional and never
+    change the original row, its address or its coverage status.
+    """
+    if budget<100:
+        return
+    rows = list(body["units"])
+    if retry_math or body.get("lookupResults"):
+        rows.extend(body["context"])
+    def cost(value):
+        return size(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    overhead = cost({"numberInputs":[]})
+    candidates = []
+    # Cap both the number of rows inspected and the work for a huge input.
+    for row in rows[:96]:
+        if row.get("excerpt") or row["id"] not in evidence:
+            continue
+        values = review_tools.operand_hints(row["id"],evidence[row["id"]],limit=32 if retry_math else 16)
+        if values:
+            candidates.append((row,values))
+    for i in range(max((len(v) for _,v in candidates),default=0)):
+        for row,values in candidates:
+            if i>=len(values):
+                continue
+            n=cost(values[i]) + (overhead if "numberInputs" not in row else 1)
+            if n<=budget:
+                row.setdefault("numberInputs",[]).append(values[i])
+                budget-=n
+            if budget<75:
+                return
 
 
 def dispatch(data):
