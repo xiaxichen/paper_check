@@ -1,21 +1,22 @@
-# 文档自查　Mac 双架构发布
+# 文档自查　Apple 芯片 Mac 发布
 
 ## 3035 独立试用
 
-本工程使用 `coverage_trial.py` 构建「文档自查·覆盖引导试用」，沿用 3034 的独立应用标识、试用资料库与钥匙串服务。请准备 Python 3.12 及锁定的离线依赖。以下命令分别在全新输出路径生成两种应用，并校验实际随包脚本。
+默认交付范围为 Apple 芯片 Mac（arm64）。提供 DMG 安装包和含本机演练的 ZIP。Intel Mac 和 Windows 仅在用户明确要求时单独安排构建与验收。
+
+本工程使用 `coverage_trial.py` 构建「文档自查·覆盖引导试用」，沿用 3034 的独立应用标识、试用资料库与钥匙串服务。请准备 Python 3.12 及锁定的离线依赖。以下命令在新的输出目录生成 arm64 应用并核对随包脚本。
 
 ```sh
 python3.12 -EB scripts/release/coverage_trial.py --require-git --arch arm64 --cache "$CACHE" --output "$OUT/arm64"
-python3.12 -EB scripts/release/coverage_trial.py --require-git --arch x86_64 --cache "$CACHE" --output "$OUT/x86_64"
 ```
 
-版本由 Git 管理。发布时在当前提交的干净工作树内运行上述命令，将 OUT 设为仓库 outputs 下的新目录。构建器会核对当前提交包含的每一份构建输入。任一构建文件未提交或内容变更时，发布检查会停止。可从应用的 Contents/Resources/build.json 读取 gitCommit，或在 Contents/Info.plist 查看 PapercheckCommit。两份包必须指向同一提交。个人项目、模型设置、安装包和本机验收输出均由 .gitignore 隔离。
+版本由 Git 管理。发布时在当前提交的干净工作树内运行上述命令，将 OUT 设为仓库 outputs 下的新目录。构建器会核对当前提交包含的每一份构建输入。任一构建文件未提交或内容变更时，发布检查会停止。可从应用的 Contents/Resources/build.json 读取 gitCommit，或在 Contents/Info.plist 查看 PapercheckCommit。DMG 和 ZIP 应来自同一个已核验的应用。个人项目、模型设置、安装包和本机验收输出均由 .gitignore 隔离。
 
 本机在请求前标记原文位置，AI 负责审查判断与合并。问题清单与两种导出附带短上下文。旧结果按原来源回看。操作与迁移请看[安装说明](安装与回退.txt)。下文记录常用版独立发布通道及历史专属脚本，涉及历史版的断言按其对应工程执行。
 
-## 常用版渠道参考
+## 历史常用版渠道参考
 
-从 1025 开始，默认发布入口固定生成 `arm64` 与 `x86_64` 两份独立应用和安装 ZIP。每份都有自己的构建清单和 SHA-256。只有两份的版本号、构建号、审查能力、源码与依赖校验一致，才会出现正式输出目录。发布区仅保留当前版本。进行跨版本复验时，按需临时准备旧安装包。
+从 1025 开始的历史发布入口会生成 `arm64` 与 `x86_64` 两份独立应用和安装 ZIP。每份都有自己的构建清单和 SHA-256。只有两份的版本号、构建号、审查能力、源码与依赖校验一致，才会出现正式输出目录。发布区仅保留当前版本。进行跨版本复验时，按需临时准备旧安装包。
 
 ## 1. 在构建机准备缓存
 

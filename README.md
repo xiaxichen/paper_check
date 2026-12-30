@@ -10,9 +10,9 @@ Papercheck 是一款用大语言模型审查中文科研报告和技术报告的
 
 ## 代码与版本
 
-仓库根目录直接运行 **Papercheck 3035**。构建号见 [Info.plist](scripts/macos/Info.plist)，本机服务版本为 [`1.0.0-rc.31`](papercheck/server/__init__.py)，配套 [DSH 插件](plugins/dsh-plugin-papercheck/README.md)为 `0.4.0`。开发版本以 Git 提交为准。发布时核验构建输入，双架构应用的 build.json 记录同一个提交号。
+仓库根目录直接运行 **Papercheck 3035**。构建号见 [Info.plist](scripts/macos/Info.plist)，本机服务版本为 [`1.0.0-rc.31`](papercheck/server/__init__.py)，配套 [DSH 插件](plugins/dsh-plugin-papercheck/README.md)为 `0.4.0`。开发版本以 Git 提交为准。发布时逐份核验构建输入，应用的 build.json 记录 Git 提交号。当前优先交付 Apple 芯片 Mac（arm64），Intel 和 Windows 按明确需求单独打包。
 
-从[启动脚本](启动文档自查.command)或 macOS 工作区窗口进入同一套工作台。[使用手册](papercheck/README.md)介绍选稿、送审和查证，[安装与验收说明](docs/v1/3035临床审稿与查证.md)提供双架构安装包及验证记录。
+从[启动脚本](启动文档自查.command)或 macOS 工作区窗口进入同一套工作台。[使用手册](papercheck/README.md)介绍选稿、送审和查证，[安装与验收说明](docs/v1/3035临床审稿与查证.md)介绍 arm64 安装包及验证方法。
 
 ## 目录结构
 
