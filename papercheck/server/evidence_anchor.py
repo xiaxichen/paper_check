@@ -98,6 +98,7 @@ class Anchors:
         self.ordinal = {}
         self.visual = {}
         self.vision_blocks = {}
+        self.word_visuals = {}
         self.vision_hashes = {d["page"]: d["recordHash"] for d in
                               (task.get("coverage",{}).get("pdfVision") or {}).get("details",[])
                               if d.get("page") and d.get("recordHash")}
@@ -118,6 +119,20 @@ class Anchors:
         if valid and unit.kind == "table_cell":
             self.cells[unit.pageNo,unit.tableNo,unit.row][unit.col] = unit.excerpt
         return valid
+
+    def _word_visual(self, unit):
+        from .word_images import line_matches, placed_image, verified
+        fig = placed_image(self.data, unit)
+        key = (unit.figureNo, unit.paragraphNo)
+        if key not in self.word_visuals:
+            self.word_visuals[key] = verified(self.data, fig, self.task)
+        visual = self.word_visuals[key]
+        require(line_matches(visual, unit))
+        return visual
+
+    def word_image(self, unit):
+        from .word_images import read_preview
+        return read_preview(self.folder, unit.figureNo, self._word_visual(unit))
 
     def _word(self, u, loc):
         if u.kind in ("section_para","table_cell"):
@@ -153,9 +168,15 @@ class Anchors:
                     ref["appendixNo"] == u.appendixNo and ref["title"] == u.excerpt and
                     ref["paragraphRange"][0] == u.paragraphNo)
         elif u.kind == "figure":
+            if u.zone == "figure" and (u.figureBlock or self.task.get("wordImageText")):
+                self._word_visual(u)
+                self.ordinal[u.locationId] = u.paragraphNo
+                self.visual[u.locationId] = (u.paragraphNo, u.figureNo, u.figureBlock, "word")
+                return True
             ref = self.data["figures"][u.figureNo-1]
             require(u.figureNo > 0 and ref["figureNo"] == u.figureNo)
             if u.zone == "figure":
+                require("textLines" not in (ref.get("visual") or {}))
                 return any(x.get("locationId")==u.locationId and x.get("text")==u.excerpt
                            for x in (ref.get("visual") or {}).get("axisLabels",[]))
             require(u.locationId==f"loc-docx-fig-{u.figureNo}" and ref["caption"]==u.excerpt

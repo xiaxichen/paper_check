@@ -158,7 +158,9 @@ def test_real_dialogue_and_evidence(tmp_path, local):
     original = chat.handle("source", {**ids, "requestId": "", "citationId": 1})
     assert original["source"]["found"], original
     assert original["source"]["excerpt"] == "正文表目录：" and not local.calls
+    # Both numerical inputs must already have been read in this turn.
     local.replies.extend(["所引文字是一处标题 [1]。", '@tool {"op":"read","file":1,"position":"入组统计!B2"}',
+                          '@tool {"op":"search","file":0,"query":"21"}',
                           '@tool {"op":"calculate","operation":"subtract","numbers":[21,19]}',
                           "附件记录 19 例 [2]，两处差 2 例。"])
     current = adapters._resolve(PROFILE)
@@ -170,8 +172,10 @@ def test_real_dialogue_and_evidence(tmp_path, local):
     assert complete(chat, first) == result and len(local.calls) == 1
     chat = ChatService(Store(store.root), RLock())
     second = complete(chat, ask(chat, ids, "ask-two", "再对照附件，差几人？"))
-    assert second["status"] == "completed" and second["calls"] == 3, second
-    assert second["usage"]["total_tokens"] == 48
+    assert second["status"] == "completed" and second["calls"] == 4, second
+    assert second["usage"]["total_tokens"] == 64
+    assert second["calculations"][0]["result"]=="2"
+    assert [r["citationId"] for r in second["citations"]]==[2,3]
     assert "已计算相减" in second["actions"][-1]["text"]
     assert all(c["thinking"]["type"] == "disabled" and c["stream"] for c in local.calls)
     packet = json.loads(local.calls[1]["messages"][1]["content"])
@@ -181,9 +185,9 @@ def test_real_dialogue_and_evidence(tmp_path, local):
     target = chat.handle("source", {**ids, "requestId": "ask-two", "citationId": 2})["source"]
     assert (target["fileName"], target["position"], target["excerpt"]) == ("佐证.xlsx", "入组统计!B2", "19")
     assert any(c["focused"] for r in target["context"] for c in r["cells"])
-    assert len(local.calls) == 4
+    assert len(local.calls) == 5
     assert all(p.read_bytes() == val for p, val in originals.items())
-    assert history(chat, ids)["plan"]["chatCalls"] == 4
+    assert history(chat, ids)["plan"]["chatCalls"] == 5
     assert not history(chat, dict(ids, findingId="02"))["turns"]
 
 

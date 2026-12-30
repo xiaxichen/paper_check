@@ -2,6 +2,44 @@
 const ReviewChat = (() => {
   const el = name => document.getElementById("inspect-" + name);
   const node = (...args) => reviewNode(...args);
+  function passage(tag,text,scope) {
+    const value = Array.from(text || "");
+    const start=scope.focusStart, end=scope.focusEnd;
+    if (!Number.isInteger(start) || !Number.isInteger(end) ||
+        start<0 || end<=start || end>value.length) return node(tag,text);
+    const focus = node("mark",value.slice(start,end).join(""));
+    const block = node(tag,"");
+    block.append(value.slice(0,start).join(""),focus,value.slice(end).join(""));
+    return block;
+  }
+
+  // Keep both axes local to the evidence reader. scrollIntoView() would
+  // also move the conversation, the checklist or the surrounding document.
+  function revealPassage(body,lines) {
+    const cell = lines.querySelector(".chat-cells > .is-target");
+    const mark = lines.querySelector(".is-target mark");
+    if (!cell && !mark) return;
+    function reveal() {
+      if (!body.contains(lines) || !body.clientHeight) return;
+      if (cell) {
+        const cells = cell.parentElement;
+        const box = cells.getBoundingClientRect(), hit = cell.getBoundingClientRect();
+        if (box.width && cells.scrollWidth > cells.clientWidth)
+          cells.scrollLeft += ((hit.left+hit.right)-(box.left+box.right))/2 * cells.offsetWidth/box.width;
+      }
+      if (!mark) return;
+      const box = body.getBoundingClientRect(), hit = mark.getBoundingClientRect();
+      if (!box.height) return;
+      const scale = body.offsetHeight/box.height;
+      const top = (hit.top-box.top)*scale-body.clientTop, height = hit.height*scale;
+      if (top<0 || top+height>body.clientHeight)
+        body.scrollTop += top - Math.max(8,(body.clientHeight-height)/2);
+    }
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(body);
+    return observer;
+  }
   const label = parts => parts.filter(Boolean).join(" · ");
   const mode = key => thinkingLabel({thinkingMode:key});
   const modelId = () => /^session-[a-f0-9]{32}$/.test(state.modelConfigId) ? state.modelConfigId : "";
@@ -110,6 +148,8 @@ const ReviewChat = (() => {
       const list = node("ul");
       files.forEach((name,i) => list.append(node("li",label([i ? "佐证" : "主稿",name]))));
       holder.append(list);
+      if (view.coverage.wordImageRecords?.some(r=>r.blocks>0) || view.coverage.materials?.files?.some(f=>f.ocr?.blocks>0))
+        holder.append(node("p","本轮材料含本机识别的图中文字。图形、曲线及数值请核对原图。"));
       if (plan.includeHidden) holder.append(node("p","本轮范围包含已授权的 Excel 隐藏内容。","chat-caution"));
       if (plan.legacy) holder.append(node("p","历史审查的原设置可能未记录。请核对本次查证的模型和材料。"));
       holder.append(node("p",label([(plan.repair ? "本轮补查 " : "本轮审查 ") + plan.reviewCalls + " 次",
@@ -191,14 +231,14 @@ const ReviewChat = (() => {
         const actions = node("ol");
         progress.append(summary,actions);
         const body = node("div","","chat-answer");
-        const refs = node("div","","chat-sources"), footer = node("div","","chat-info");
+        const math = node("div"), refs = node("div","","chat-sources"), footer = node("div","","chat-info");
         if (turn.retryOf) article.append(node("p","重新提问","chat-retried"));
-        article.append(ask,title,progress,body,refs,footer);
+        article.append(ask,title,progress,body,math,refs,footer);
         log.append(article);
-        entry = {article,progress,summary,actions,body,refs,footer};
+        entry = {article,progress,summary,actions,body,math,refs,footer};
         entries.set(turn.requestId,entry);
       }
-      const {article,progress,summary,actions,body,refs,footer} = entry;
+      const {article,progress,summary,actions,body,math,refs,footer} = entry;
       const working = turn.status === "running";
       article.dataset.status = turn.status;
       progress.hidden = !turn.actions.length && !working;
@@ -210,6 +250,17 @@ const ReviewChat = (() => {
         actions.replaceChildren(...turn.actions.map(s => node("li",s.text)));
       if (turn.answer !== entry.turn?.answer || turn.citations.length !== entry.turn?.citations.length)
         renderAnswer(body,turn);
+      if (turn.calculations?.length !== entry.turn?.calculations?.length ||
+          turn.citations.length !== entry.turn?.citations.length) {
+        const anchor = input => {
+          const records = turn.citations.filter(ref => ref.citationId === input.citationId);
+          if (records.length !== 1 || records[0].reason || !Number.isSafeInteger(input.citationId)) return null;
+          const ref = records[0];
+          return {id:ref.citationId,position:label([ref.fileName,ref.position]),
+            open:button=>source(turn.requestId,ref.citationId,button)};
+        };
+        math.replaceChildren(...(turn.calculations || []).map(calc=>calculationCard(calc,anchor)));
+      }
       if (turn.citations.length !== entry.turn?.citations.length) {
         refs.replaceChildren();
         for (const ref of turn.citations) {
@@ -372,6 +423,7 @@ const ReviewChat = (() => {
       const old = reader;
       reader = null;
       old.controller.abort();
+      old.observer?.disconnect();
       OfficePreview.link(el("reader-office"),null);
       el("reader").close();
       el("reader-body").replaceChildren();
@@ -411,23 +463,20 @@ const ReviewChat = (() => {
           const cells = node("div","","chat-cells");
           for (const cell of row.cells) {
             const cellBody = node("div","",cell.focused ? "is-target" : "");
-            cellBody.append(node("small",cell.position),node("span",cell.text));
+            cellBody.append(node("small",cell.position),passage("span",cell.text,cell));
             cells.append(cellBody);
           }
           line.append(cells);
-        } else line.append(node("p",row.excerpt));
+          if (row.focused && Number.isInteger(row.focusStart) &&
+              !row.cells.some(cell=>Number.isInteger(cell.focusStart)))
+            line.append(passage("p",row.excerpt,row));
+        } else line.append(passage("p",row.excerpt,row));
         lines.append(line);
       }
       body.append(lines);
-      const focus = lines.querySelector(".chat-cells > .is-target");
-      if (focus) {
-        const cells = focus.parentElement;
-        cells.scrollLeft = Math.max(0,cells.scrollLeft + focus.getBoundingClientRect().left -
-          cells.getBoundingClientRect().left - (cells.clientWidth - focus.clientWidth)/2);
-      }
       if (ref.image) {
         const image = node("img");
-        image.alt = "本轮 PDF 原页 · " + ref.position;
+        image.alt = (/\.pdf$/i.test(ref.fileName) ? "本轮 PDF 原页 · " : "本轮 Word 原图 · ") + ref.position;
         image.src = "data:image/png;base64," + ref.image;
         body.append(image);
       }
@@ -436,6 +485,7 @@ const ReviewChat = (() => {
           ref.fileName,ref.position,"查证引文",view.task,ref.file);
       }
       body.scrollTop = 0;
+      reader.observer = revealPassage(body,lines);
     }
 
     function close() {

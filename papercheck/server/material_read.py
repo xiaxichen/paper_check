@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
@@ -112,7 +113,8 @@ class _Reader:
             raise _Limit("解析结果达到本机内存保护上限，后续内容待核。", f"从 {position} 起至材料末尾")
         self.remaining -= size
 
-    def put(self, text: str, location: str, fields=None, *, cells=None, headers=None, header_location=""):
+    def put(self, text: str, location: str, fields=None, *, cells=None, headers=None,
+            header_location="", scan_page=0, confidence=None):
         if not text:
             return
         if len(self.rows) >= self.max_rows:
@@ -126,6 +128,8 @@ class _Reader:
         row = {"text": text, "location": location, "fields": fields or [],
                "cells": cells or [], "headers": headers or {},
                "headerLocation": header_location if headers else ""}
+        if scan_page:
+            row.update(source="ocr", pageNo=scan_page, confidence=confidence, lineNumberReliable=False)
         self.reserve(row_bytes(row), location)
         self.rows.append(row)
 
@@ -135,13 +139,34 @@ _UNIT = re.compile(r"(?:例|人|名|个|次|条|份|天|周|岁|%|％|小时|分
 _ID_COLUMN = re.compile(r"编号|编码|标识|序号|\b(?:id|usubjid|subjid)\b", re.I)
 
 
+def rendered_cell_ranges(text, cells, headers):
+    """Match one *whole* approved row, excluding generated labels from values.
+
+    Both plain heading rows and labelled data rows occur in the reader.
+    A text-only detail row can have headers and no numeric fields.
+    """
+    for labelled in (False, True):
+        cursor, spans, pieces = 0, {}, []
+        for address, value in cells:
+            name = headers.get(address, "") if labelled else ""
+            prefix = name + "=" if name else ""
+            pieces.append(prefix + value)
+            begin = cursor + len(prefix)
+            spans[address] = (begin,begin+len(value))
+            cursor = begin + len(value) + 3
+        if " | ".join(pieces) == text:
+            return spans
+    return {}
+
+
 class _Table:
     """Share row/column semantics across Word tables, PDF grids and spreadsheets."""
 
-    def __init__(self, reader: _Reader, name: str, *, excel=False):
+    def __init__(self, reader: _Reader, name: str, *, excel=False, paragraphs=False):
         self.reader = reader
         self.name = name
         self.excel = excel
+        self.paragraphs = paragraphs
         self.header_location = ""
         self.headers = {}
 
@@ -168,7 +193,9 @@ class _Table:
                 self.reader.note("整行展开后超过本机内存保护上限，已跳过此行。", row_position)
                 self.headers = {}
                 return
-            value = _clean(value)
+            # For current Word tables each paragraph is cleaned separately;
+            # keep its boundary in the quoted cell, including empty paragraphs.
+            value = value.strip() if self.paragraphs else _clean(value)
             if value:
                 values[col] = value
         if not values:
@@ -271,10 +298,13 @@ def _word_text(paragraph):
                           if n.text is not None or n.tag != _W + "t"))
 
 
-def _docx(package: ZipFile, reader: _Reader):
+def _docx(package: ZipFile, reader: _Reader, *, word_tables_version=2):
     from .word_scope import WordScope, word_extras
+    from .word_tables import WordTables
 
-    visibility = WordScope(package)
+    visibility = WordScope(package, word_tables_version=word_tables_version)
+    nested = WordTables(visibility) if word_tables_version == 2 else None
+    parts = {}
 
     # Count empty paragraphs as well so the location follows Word's body order.
     para = table_no = 0
@@ -282,6 +312,7 @@ def _docx(package: ZipFile, reader: _Reader):
     reader.position = "Word 正文"
     for node in _xml(package, "word/document.xml", (_W + "p", _W + "tr", _W + "tbl")):
         if node.tag == _W + "tbl":
+            parts.clear()
             row = 0
             table_no += 1
             continue
@@ -289,6 +320,20 @@ def _docx(package: ZipFile, reader: _Reader):
             para += 1
             reader.position = f"第 {para} 段"
         else:
+            if nested is not None:
+                row += 1
+                for entry in nested.rows(node, table_no+1, row):
+                    reader.position = entry.location
+                    if not reader.preview:
+                        for reason in entry.gaps:
+                            reader.note(reason, reader.position)
+                    part = entry.address
+                    if entry.number == 1:
+                        parts[part.token] = _Table(reader, part.path, paragraphs=True)
+                    cells = {col:"\n".join(_word_text(p) for p in cell.iterchildren(_W+"p"))
+                             for col,cell in entry.cells}
+                    parts[part.token].add(entry.number, cells)
+                continue
             if not row:
                 table = _Table(reader, f"表 {table_no+1}")
             row += 1
@@ -491,13 +536,19 @@ def _spreadsheet(package: ZipFile, reader: _Reader):
             reader.note("工作表数据损坏，后续行未提取。", reader.position)
 
 
-def _pdf(source, reader: _Reader):
+def _pdf(source, reader: _Reader, path="", pdf_ocr=None):
+    from .ai.chapters import ReviewPaused
+    from .material_ocr import eligible_image
+    from .ocr import document_session
     from .pdfparse import PDFParseEngine, PageIndex
 
-    # Only the native text and table passes are used. No rendering, OCR, model,
-    # project directory or page cache is needed for a material snapshot.
+    # Suggestions, previews and older scopes use only the native text layer.
+    data = source.read()
+    if pdf_ocr is not None:
+        pdf_ocr.verify(path, data)
     engine = PDFParseEngine(None)
-    with _RENDER_LOCK, pymupdf.open(stream=source.read(), filetype="pdf") as doc:
+    session = document_session() if pdf_ocr is not None else nullcontext()
+    with _RENDER_LOCK, session, pymupdf.open(stream=data, filetype="pdf") as doc:
         if not doc.is_pdf or doc.needs_pass:
             raise _Limit("PDF 加密或格式异常，无法提取。")
         pages = range(doc.page_count)
@@ -515,6 +566,14 @@ def _pdf(source, reader: _Reader):
                 index = PageIndex(pageNo=i + 1, width=page.rect.width, height=page.rect.height)
                 index.textLines = engine._extract_page_text(page, i + 1)
                 if not index.textLines:
+                    if pdf_ocr is not None and eligible_image(page):
+                        blocks, issue = pdf_ocr.scan(engine, page, index)
+                        if issue:
+                            reader.note(issue, prefix)
+                        for number, (text, confidence) in enumerate(blocks, 1):
+                            reader.put(text, f"{prefix} OCR 文字块 {number}",
+                                       scan_page=i + 1, confidence=confidence)
+                        continue
                     reader.note("未提取到可读文本层，需核对空白页或扫描页。", prefix)
                     continue
                 if not reader.preview:
@@ -527,15 +586,17 @@ def _pdf(source, reader: _Reader):
                     table = _Table(reader, f"{prefix} 表 {tab.tableNo}")
                     for n, values in enumerate(tab.data, 1):
                         table.add(n, dict(enumerate(values, 1)))
-            except _Limit:
+            except (_Limit, ReviewPaused):
                 raise
             except Exception:
                 reader.note("页面提取异常，需核对原页。", prefix)
 
 
 def read_material(file: Path, path: str, *, preview: bool = False,
-                  include_hidden: bool = False, legacy: bool = False) -> dict:
+                  include_hidden: bool = False, legacy: bool = False,
+                  word_tables_version: int = 2, pdf_ocr=None) -> dict:
     """Extract from the supplied snapshot, even when its name has no extension."""
+    from .ai.chapters import ReviewPaused
     reader = _Reader(preview, legacy, include_hidden)
     suffix = PurePosixPath(path).suffix.lower()
     try:
@@ -543,7 +604,7 @@ def read_material(file: Path, path: str, *, preview: bool = False,
             raise _Limit(f"材料超过 {MAX_FILE_BYTES // _MIB} MiB，已跳过。")
         with reading(file) as source:
             if suffix == ".pdf":
-                _pdf(source, reader)
+                _pdf(source, reader, path, None if preview or legacy or word_tables_version != 2 else pdf_ocr)
             elif suffix in (".xlsx", ".docx"):
                 with ZipFile(source) as package:
                     parts = package.infolist()
@@ -553,9 +614,16 @@ def read_material(file: Path, path: str, *, preview: bool = False,
                         raise _Limit("Office 文件含重复部件，已跳过。")
                     if any(p.flag_bits & 1 for p in parts):
                         raise _Limit("Office 文件已加密，已跳过。")
-                    (_docx if suffix == ".docx" else _spreadsheet)(package, reader)
+                    if suffix == ".docx":
+                        # The optional file-role suggestion uses a short sample
+                        # before review consent. Keep its pre-3035 scope.
+                        _docx(package, reader, word_tables_version=1 if legacy or preview else word_tables_version)
+                    else:
+                        _spreadsheet(package, reader)
             else:
                 raise _Limit("仅提取 DOCX、PDF、XLSX 材料。")
+    except ReviewPaused:
+        raise
     except _Limit as exc:
         reader.stop(str(exc), exc.position)
     except etree.XMLSyntaxError:

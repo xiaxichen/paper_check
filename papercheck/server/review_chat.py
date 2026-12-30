@@ -468,6 +468,16 @@ class _Generation:
             self.turn["actions"].append({"at": utc_now_iso(), "text": text})
             self._event("action", text=text)
 
+    def calculation(self, result, sources):
+        """Store verified inputs and a reproducible formula before the next call."""
+        from .chat_agent import citations
+        with _GATE:
+            self.check()
+            calculations=self.turn.setdefault("calculations",[])
+            calculations.append(deepcopy(result))
+            self.turn["citations"]=citations(self.turn["answer"],sources,calculations)
+            self._event("calculation",count=len(calculations))
+
     def delta(self, fragment, sources):
         from .chat_agent import citations
         from .chat_evidence import Unavailable
@@ -478,7 +488,7 @@ class _Generation:
             self.turn["answer"] += fragment
             self._event("delta", text=fragment)
             if "]" in fragment:
-                refs = citations(self.turn["answer"], sources)
+                refs = citations(self.turn["answer"], sources, self.turn.get("calculations",()))
                 if refs != self.turn["citations"]:
                     self.turn["citations"] = refs
                     self._event("citation", ids=[s["citationId"] for s in refs])

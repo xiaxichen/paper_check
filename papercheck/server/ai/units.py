@@ -120,6 +120,11 @@ class TextUnit:
     # headings. A DOCX table number is global; a PDF table belongs to a page.
     table_key: tuple[int, int] | None = None
     cell_positions: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Local, end-exclusive offsets, prepared before any model call.
+    fragment_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
+    cell_ranges: dict[str, tuple[int, int]] = field(default_factory=dict)
+    source_page: int = 0
+    source_section: int = 0
     table_caption_id: str = ""
     material_header_id: str = ""
     # Character offsets are local metadata. The original text and evidence IDs stay unchanged.

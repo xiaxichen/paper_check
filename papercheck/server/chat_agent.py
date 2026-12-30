@@ -23,9 +23,13 @@ _SYSTEM = """你是与审稿专家一起查证一条意见的 AI。直接回答�
 @tool {"op":"read","file":0,"section":1}
 @tool {"op":"search","file":1,"query":"指标"}
 @tool {"op":"read","file":1,"position":"工作表!B2"}
-@tool {"op":"calculate","operation":"percent","numbers":[1,2]}
+@tool {"op":"search","file":1,"sheet":"入组统计","query":"完成","offset":0}
+@tool {"op":"clinical","skills":["ppk"]}
+@tool {"op":"calculate","operation":"percent","digits":1,"operands":[{"citationId":1,"quote":"完成 7 人","value":"7"},{"citationId":2,"quote":"8","value":"8"}]}
 read 可省略条件从文件开头读，search 作文字检索，offset 按 nextOffset 翻页，长段可用 character 从指定字符起读。
-表格行的 cells 给出单元格位置，可再精确读取。calculate 支持 sum、mean、multiply、subtract、divide、percent。
+search 按每处命中翻页，matches 中 offset 是命中在该引文中的字符起点。可设置 limit（1–20）、near 的 radius（1–6）。表格行的 cells 给出格址，查数值时优先按格址读取。clinical 可调阅 clinical、ppk、pbpk、er 方法卡，须先判断适用性。
+计算只能使用本次已读引文的完整原数，按顺序指定 citationId、逐字引文、数值。offset 取该引文内 0 起字符，valueOffset 为数值在 quote 中的 0 起字符。相同数字须指明位置。复算结论要引用输入来源并解释算法和口径，失败请先更正或说明缺口。
+支持 sum、mean、multiply、subtract、divide、ratio、percent（分子、分母）、percent_change（基线、末次）、weighted_mean（值、权重交替）、geometric_mean（正数）、median、sd（样本标准差）、cv（样本变异系数）。可给 digits 指定保留 0 到 12 位小数。
 每次操作消耗一次再次请求的机会。toolsLeft 为零时直接回答并说明尚缺的内容。"""
 
 
@@ -47,7 +51,9 @@ def _history(previous):
 
 def _request(gateway, model, packet, job, evidence):
     """Distinguish a tool sentinel split across SSE chunks from actual answer text."""
-    payload = {"messages": [{"role": "system", "content": _SYSTEM},
+    from .ai.clinical_review import prompt_for
+    methods=prompt_for("chat",budget=1500,selected=packet.get("applicableSkills",[]))
+    payload = {"messages": [{"role": "system", "content": _SYSTEM+("\n"+methods if methods else "")},
                            {"role": "user", "content": json.dumps(packet, ensure_ascii=False,
                                                                    separators=(",", ":"))}]}
     buffer, tool, answering = "", False, False
@@ -116,6 +122,11 @@ def run(job, store, task, finding, previous, model, budget):
             "opinion": {key: finding[key] for key in ("category", "severity", "reason", "suggestion",
                                                         "checkReason", "checkedScope") if key in finding},
             **initial, "history": _history(previous), "question": job.turn["question"], "tools": []}
+    from .ai.clinical_review import selected_skills
+    used=selected_skills(task.get("coverage",{}).get("clinicalSkills"))
+    if used:
+        focused=[k for k in selected_skills(finding.get("skillIds")) if k in used]
+        data.update(applicableSkills=focused or used, skillScope="本条意见" if focused else "本轮报告")
     gateway = LocalModelGateway(model)
     for i in range(budget):
         data["toolsLeft"] = budget - i - 1
@@ -129,13 +140,22 @@ def run(job, store, task, finding, previous, model, budget):
         job.check_scope(task,model)
         result, activity = evidence.tool(command)
         job.check()
+        if command.get("op")=="calculate" and result.get("status")=="completed":
+            job.calculation(result,evidence.sources)
         job.action(activity)
-        data["tools"].append({"request": command, "result": result})
+        # Rejected paths, user-controlled unknown fields and unverified raw
+        # numbers are never echoed to the model as trusted evidence.
+        data["tools"].append({"request": {} if "gap" in result else command, "result": result})
     raise Unavailable("本次查证请求次数已用完。")
 
 
-def citations(answer, sources):
-    """Never link a guessed reference, even if a file or page of that name exists."""
+def citations(answer, sources, calculations=()):
+    """Replay model citations and preserve the independent calculation sources."""
     numbers = dict.fromkeys(int(n) for n in re.findall(r"\[([0-9]{1,6})\]", answer))
+    for calculation in calculations:
+        for operand in calculation["operands"]:
+            cid=operand["citationId"]
+            if cid in sources:
+                numbers.setdefault(cid,None)
     return [sources.get(n, {"citationId": n, "reason": "这处引用没有对应的本轮引文，请核实原文。"})
             for n in numbers]

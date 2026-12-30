@@ -77,11 +77,13 @@ def _verify_word_anchor(data, loc):
         _require(paragraph["text"] == loc.excerpt)
         detail["paragraphNo"] = para
     elif loc.kind == LOCATOR_TABLE_CELL:
+        from .word_tables import verified_path
         number, row, col = detail["tableNo"], detail["row"], detail["col"]
-        _require(number > 0 and row >= 0 and col >= 0
+        _require(all(type(v) is int for v in (number,row,col)) and number > 0 and row >= 0 and col >= 0
                  and loc.locationId == f"loc-docx-cell-{number}-{row}-{col}")
         table = data["tables"][number - 1]
-        _require(table["tableNo"] == number and table["data"][row][col].strip() == loc.excerpt)
+        _require(table["tableNo"] == number and table["data"][row][col].strip() == loc.excerpt and
+                 verified_path(data["tables"],number)==detail.get("tablePath",""))
     return True
 
 
@@ -102,6 +104,11 @@ def _selection(store, task, body, files):
     if loc.kind != LOCATOR_MATERIAL:
         _require(key.startswith("loc-" + task["format"] + "-"))
         if task["format"] == "docx":
+            if loc.detail.get("figureBlock"):
+                from .evidence_anchor import Anchors
+                unit = index.get_unit(key)
+                folder = store.resolve_project_dir(task["projectId"]) / CACHE_DIR / version
+                _require(Anchors(task, data, folder).verify(unit, loc))
             _require(_verify_word_anchor(data, loc), "该标题是目录导航标记，请选择有文字的原段落")
         return 0, loc
     # Archived display names can differ between revisions. The evidence key
@@ -117,7 +124,7 @@ def _selection(store, task, body, files):
     raise ApiError(ErrorCode.REQUEST_CONFLICT, "本轮佐证位置已变化，请使用原文回看。", 409)
 
 
-def resolve_snapshot(store, body: dict) -> dict:
+def resolve_snapshot(store, body: dict, *, include_layout=False) -> dict:
     """Return original bytes and server-owned coordinates for one finalized review.
 
     fileIndex is the real index in materials.files (0 for the main manuscript).
@@ -128,12 +135,13 @@ def resolve_snapshot(store, body: dict) -> dict:
             or "fileIndex" in body and "locationId" in body):
         raise ApiError(ErrorCode.INVALID_REQUEST, "请从本轮清单或证据位置打开一份文件。")
     try:
-        return _source(store, body)
+        return _source(store, body, include_layout=include_layout)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError):
         raise ApiError(ErrorCode.REQUEST_CONFLICT, "本轮快照或定位索引缺失、已变化，请使用原文回看。", 409) from None
 
 
-def _source(store, body):
+def _source(store, body, *, include_layout=False):
+    from .word_tables import bound_version
     project, task_id, version, result_id = (check_id(body.get(k), k) for k in _IDS)
     root = store.resolve_project_dir(project)
     _require(root and (root / TASKS_FILE).resolve(strict=True) == root / TASKS_FILE)
@@ -172,6 +180,7 @@ def _source(store, body):
         content = _verify_file(folder / _reference_name(entry), entry)
     return {
         "content": content, "fileName": name, "fileType": kind,
+        **({"wordTablesVersion":bound_version(task)} if include_layout else {}),
         "fileIndex": number, "sha256": entry["sha256"],
         "positionText": loc.displayText if loc else "",
         "detail": loc.detail if loc else {},

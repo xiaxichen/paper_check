@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+import sys
 from pathlib import Path
 
 from .adapters import model_binding
@@ -18,13 +19,45 @@ def _require(ok, message="本轮审查范围或版本已变化，请重新核对
         raise ApiError(ErrorCode.INVALID_REQUEST, message, 409)
 
 
+def prepare_readers(task, *, inherit=None):
+    """Set the reader version only at intake, never when opening a saved task."""
+    if inherit is not None:
+        for field in ("wordTablesVersion", "materialOcr", "wordImageText"):
+            if field in inherit:
+                task[field]=inherit[field]
+        return
+    task["wordTablesVersion"]=2
+    if sys.platform=="darwin" and task.get("modelCallLimit")=="all" and task.get("format")=="docx":
+        task["wordImageText"]=True
+    refs=(task.get("materials") or {}).get("files",[])[1:]
+    if (sys.platform=="darwin" and task.get("modelCallLimit")=="all" and
+            any(entry["path"].lower().endswith(".pdf") for entry in refs)):
+        task["materialOcr"]=True
+
+
+def _reader_grant(task):
+    version = task.get("wordTablesVersion", 1)
+    _require(type(version) is int and version in (1, 2), "该轮读取范围无法核实，请重新选择材料。")
+    # Preserve the exact grant of versions up to and including 3034.
+    parts = ["word-tables", version] if version == 2 else []
+    if "wordImageText" in task:
+        _require(version==2 and task["wordImageText"] is True and task.get("format")=="docx"
+                 and task.get("modelCallLimit")=="all", "图中文字的识别范围已变化，请重新清点。")
+        parts.append("visible-word-figure-text-v1")
+    if "materialOcr" in task:
+        _require(version==2 and task["materialOcr"] is True and task.get("modelCallLimit")=="all",
+                 "扫描附件的识别范围已变化，请重新清点。")
+        parts.append("visible-pdf-reference-text")
+    return parts
+
+
 def comparison_grant(task):
     # The membership is hidden while any peer is in trash. Pin a separate
     # receipt so a missing peer cannot invalidate an individual review grant.
     return fingerprint(["ai-comparison/1", task["projectId"],task["taskId"],
                         task["documentVersion"],task["sourceSha256"],task["modelBinding"],
                         task.get("thinkingMode"),task.get("comparisonMode"),
-                        task.get("comparisonId"),task.get("comparisonMembers")])
+                        task.get("comparisonId"),task.get("comparisonMembers"),*_reader_grant(task)])
 
 
 def require_comparison(task):
@@ -37,7 +70,7 @@ def _grant(task, hidden):
     return fingerprint(["ai-review/v2", task["projectId"], task["taskId"], task["documentVersion"],
                         task["sourceSha256"], task["originalName"], task.get("materials"),
                         task.get("modelBinding"), task.get("thinkingMode"), bool(task.get("pdfVision")),
-                        task.get("modelCallLimit"), task.get("comparisonGrant"), hidden])
+                        task.get("modelCallLimit"), task.get("comparisonGrant"), hidden,*_reader_grant(task)])
 
 
 def bind_limited(task):
@@ -69,7 +102,10 @@ def inventory(store, task, hidden):
     sources = [(path, (task.get("materials") or {}).get("main") or task["originalName"])]
     if task.get("materials"):
         sources.extend(reference_sources(store, task))
-    return preflight(sources, include_hidden=hidden)
+    _reader_grant(task)
+    return preflight(sources, include_hidden=hidden, word_tables_version=task.get("wordTablesVersion", 1),
+                     **({"material_ocr": True} if task.get("materialOcr") else {}),
+                     **({"word_image_text": True} if task.get("wordImageText") else {}))
 
 
 def selected_profile(task, selected):
@@ -97,6 +133,10 @@ def scope(service, body, *, authorize=False):
              first.get("batchRequest") and t.get("batchRequest") == first["batchRequest"])]
     view = {"files": [], "gaps": [], "excluded": [], "warnings": [], "known": True, "includeHidden": hidden}
     view["sendPdfImages"] = any(t.get("pdfVision") for t in group)
+    if any(t.get("wordImageText") for t in group):
+        view["wordImageText"]=True
+    if any(t.get("materialOcr") for t in group):
+        view["materialOcr"]=True
     view["comparisonMembers"] = sorted(t["materials"]["main"] for t in group
                                        if t.get("comparisonMode")=="ai")
     grants, sessions = {}, {}
@@ -188,6 +228,7 @@ def disposition(service, body):
             return full
     _require(body.get("action") == "repair")
     _require(old.get("reviewMode") == "ai-only", "旧轮结果已保留。请使用原稿另开 AI 审查。")
+    _require(old.get("scopeGrant")==_grant(old, old.get("includeHidden")), "原轮次的授权范围已变化，请重新选稿。")
     model = body.get("modelConfigId") or old["modelConfigId"]
     _require(isinstance(model, str) and old.get("modelBinding") and model_binding(model) == old["modelBinding"],
              "补查需选择同一模型与服务地址。")

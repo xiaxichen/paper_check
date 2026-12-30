@@ -510,7 +510,10 @@ class Orchestrator:
                 project_id=project_id,
                 document_version=document_version,
                 task_id=task_id,
-                **({"on_pages": pages_read} if fmt == "pdf" else ({"full_review": True} if task.get("fullReview") else {})),
+                **({"on_pages": pages_read} if fmt == "pdf" else
+                   {"full_review": bool(task.get("fullReview")),
+                    "word_tables_version": task.get("wordTablesVersion", 1),
+                    **({"word_image_text": True} if task.get("wordImageText") and task.get("fullReview") else {})}),
             )
             task["coverage"] = index.coverage
             if (not index.coverage.get("readablePageCount", index.coverage.get("okPageCount"))

@@ -10,9 +10,9 @@ Papercheck 是一款用大语言模型审查中文科研报告和技术报告的
 
 ## 代码与版本
 
-仓库根目录直接运行 **Papercheck 3034**。构建号见 [Info.plist](scripts/macos/Info.plist)，本机服务版本为 [`1.0.0-rc.30`](papercheck/server/__init__.py)，配套 [DSH 插件](plugins/dsh-plugin-papercheck/README.md)为 `0.3.1`。开发、测试和构建都从本仓库的当前源码开始。
+仓库根目录直接运行 **Papercheck 3035**。构建号见 [Info.plist](scripts/macos/Info.plist)，本机服务版本为 [`1.0.0-rc.31`](papercheck/server/__init__.py)，配套 [DSH 插件](plugins/dsh-plugin-papercheck/README.md)为 `0.4.0`。开发版本以 Git 提交为准。发布时核验构建输入，双架构应用的 build.json 记录同一个提交号。
 
-从[启动脚本](启动文档自查.command)或 macOS 工作区窗口进入同一套工作台。[使用手册](papercheck/README.md)介绍选稿、送审和查证，[安装与验收说明](docs/v1/3034送审前定位与原文上下文.md)提供双架构安装包及验证记录。
+从[启动脚本](启动文档自查.command)或 macOS 工作区窗口进入同一套工作台。[使用手册](papercheck/README.md)介绍选稿、送审和查证，[安装与验收说明](docs/v1/3035临床审稿与查证.md)提供双架构安装包及验证记录。
 
 ## 目录结构
 
@@ -43,6 +43,8 @@ paper_check/
 
 ## 审查流程
 
+遇到临床药理报告，模型可选择临床通用、PPK、PBPK 和暴露与效应方法，按需调阅专业资料及比较条件。详见[审查方法和适用范围](docs/v1/3035临床药理审查依据.md)。查证记录区分用户提交的材料、模型请求查阅的内容、已完成的计算，以及随请求交回模型的结果。
+
 浏览器和桌面窗口共用原生 HTML、CSS 和 JavaScript 工作台。[`frontend/app.js`](papercheck/frontend/app.js) 管理页面状态，[`frontend/api.js`](papercheck/frontend/api.js) 通过同源 HTTP 请求访问 [`server/app.py`](papercheck/server/app.py)。Python 服务使用 `ThreadingHTTPServer` 在本机提供静态页面和 API。
 
 | 阶段 | 关键入口 | 处理过程 |
@@ -58,6 +60,10 @@ paper_check/
 任务状态依次为 `queued` → `indexing` → `reviewing` → `aggregating` → `completed`。部分完成时返回 `partial`，清单保留未核实范围。任务暂停或中断后进入 `interrupted`，恢复时核对快照和模型配置，复用本轮有效回执。执行失败时进入 `failed`。
 
 ## 模块索引
+
+- 主稿和佐证共用 [Word 可见范围](papercheck/server/word_scope.py)、[嵌套表格](papercheck/server/word_tables.py)及[原生公式与文本框](papercheck/server/word_inline.py)。新任务分别登记 [Word 图中文字](papercheck/server/word_images.py)和 [PDF 佐证扫描页](papercheck/server/material_ocr.py)的范围。
+- [跨批查阅](papercheck/server/ai/review_guide.py)保留模型选中的原文，按[原文索引查找](papercheck/server/ai/review_lookup.py)。[计算器](papercheck/server/ai/verified_math.py)使用经核对的数字，处理临界舍入后返回算式与结果。
+- [临床方法](papercheck/server/ai/clinical_review.py)与[依据索引](papercheck/server/ai/guidance.py)按模型实际选用和明确引用分别记录。打开历史意见时使用原轮资料。
 
 下表的 Python 路径相对于 `papercheck/server/`。前端文件位于 `papercheck/frontend/`。
 
@@ -90,7 +96,7 @@ papercheck/.venv/bin/python -m pip install -r papercheck/requirements.txt pytest
 ./启动文档自查.command
 ```
 
-在另一终端执行 `curl -fsS http://127.0.0.1:8765/api/health`，正常时返回 `{"status": "ok", "version": "1.0.0-rc.30"}`。
+在另一终端执行 `curl -fsS http://127.0.0.1:8765/api/health`，正常时返回 `{"status": "ok", "version": "1.0.0-rc.31"}`。
 
 **macOS 工作区窗口**使用同一套代码、端口和数据目录。先退出浏览器工作台的服务，再双击根目录的 `文档自查.app`。在新工作区，安装 Xcode Command Line Tools 后运行 `scripts/macos/build.sh` 即可生成启动器。独立试用包使用[单独的打包流程](scripts/release/README.md)。
 
@@ -102,6 +108,7 @@ papercheck/.venv/bin/python -m pip install -r papercheck/requirements.txt pytest
 
 ```sh
 # 送审前定位、原文上下文和模型审稿
+papercheck/.venv/bin/python -IB -m pytest -q tests/test_3035*.py
 papercheck/.venv/bin/python -IB -m pytest -q tests/test_3034_preindex.py tests/test_context_anchor34.py tests/test_3033_ai_engine.py
 
 # 全量 Python 回归，pytest.ini 将默认收集范围设为 tests/
@@ -117,7 +124,7 @@ scripts/macos/smoke.sh
 
 ## 数据存储
 
-[Store](papercheck/server/store.py) 按项目管理原稿快照、索引和结果。浏览器工作台和 macOS 工作区窗口使用 `papercheck/data-user/`。3034 独立试用包使用 `~/Library/Application Support/PapercheckCoverageGuideTrial/`。
+[Store](papercheck/server/store.py) 按项目管理原稿快照、索引和结果。浏览器工作台和 macOS 工作区窗口使用 `papercheck/data-user/`。3035 独立试用包使用 `~/Library/Application Support/PapercheckCoverageGuideTrial/`。
 
 ```text
 <root>/
@@ -135,4 +142,4 @@ scripts/macos/smoke.sh
 
 macOS 桌面端还可绑定项目工作目录。材料保存在 `项目资料/`，版本索引保存在 `.papercheck/`，自动导出的清单保存在 `审查结果/`。
 
-[工作台操作](papercheck/README.md) · [安装与复验](docs/v1/3034送审前定位与原文上下文.md) · [研发索引](docs/v1/README.md) · [版本与试用记录](docs/v1/版本与试用记录.md) · [早期选型与样稿试验](docs/v1/早期选型与样稿试验.md)
+[工作台操作](papercheck/README.md) · [安装与复验](docs/v1/3035临床审稿与查证.md) · [研发索引](docs/v1/README.md) · [版本与试用记录](docs/v1/版本与试用记录.md) · [早期选型与样稿试验](docs/v1/早期选型与样稿试验.md)

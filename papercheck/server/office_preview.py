@@ -87,6 +87,11 @@ def _split_row(element,previous,main):
 
 def _word_blocks(archive,is_reference,flags):
     """Use the same one-based body and table numbering as the review index."""
+    from .word_tables import WordTables
+    from .word_scope import WordScope
+    version = flags.get("wordTablesVersion", 1)
+    visible = WordScope(archive,word_tables_version=version)
+    walker = WordTables(visible) if version == 2 else None
     para = table_no = row_number = 0
     previous = []
     for item in _xml(archive,"word/document.xml",(_W+"p",_W+"tr",_W+"tbl")):
@@ -100,6 +105,7 @@ def _word_blocks(archive,is_reference,flags):
             flags["revision"] = True
         if item.tag==_W+"p":
             para += 1
+            visible.filter(item)
             style = item.find(_W+"pPr/"+_W+"pStyle")
             label = style.get(_W+"val","") if style is not None else ""
             kind = "heading" if re.match(r"(?:title|heading|标题|[1-9]$)",label,re.I) else "paragraph"
@@ -108,16 +114,36 @@ def _word_blocks(archive,is_reference,flags):
                 raise _Limit("原稿含超长段落，请先按已保存的文字位置核对。")
             yield {"paragraphNo":para,"kind":kind,"text":text}
         elif item.tag==_W+"tbl":
-            if not is_reference and not row_number:
+            if (not is_reference or visible) and not row_number:
                 table_no += 1
             previous,row_number = [],0
         else:
             if not row_number:
                 table_no += 1
             row_number += 1
+            if walker:
+                for entry in walker.rows(item,table_no,row_number):
+                    if entry.width>512:
+                        raise _Limit("表格列数过多，请在 WPS 中核对原表。")
+                    if entry.gaps:
+                        flags["limited"]=True
+                    cells=[""]*entry.width
+                    for c,tc in entry.cells:
+                        cells[c-1]="\n".join(_word_content(p,not is_reference)
+                                            for p in tc.iterchildren(_W+"p")).strip()
+                    if sum(len(s) for s in cells)>_LONG_TEXT:
+                        raise _Limit("个别表行内容过长，请从原文摘录或 WPS 核对。")
+                    yield {"kind":"table","tableNo": entry.address.token,
+                           **({"tablePath":entry.address.path} if entry.address.parent else {}),
+                           "row":entry.number,"cells":cells,"text":"  ".join(cells)}
+                continue
+            # Historical grants retain their old geometry and exclusions.
+            # A nested table must never leak through a parent cell's preview.
+            visible.filter(item)
             previous = _split_row(item,previous,not is_reference)
             yield {"kind":"table","tableNo":table_no,"row":row_number,
                    "cells":previous,"text":"  ".join(previous)}
+    flags["bodyTableCount"] = table_no
     if not is_reference and "word/footnotes.xml" in archive.NameToInfo:
         count = 0
         for note in _xml(archive,"word/footnotes.xml",_W+"footnote"):
@@ -125,6 +151,7 @@ def _word_blocks(archive,is_reference,flags):
                 continue
             # Match DocxParseEngine's numbering. Standalone drawings in a
             # note do not consume text footnote numbers.
+            visible.filter(note)
             if not "".join(t.text or "" for t in note.iter(_W+"t")).strip():
                 continue
             text = _word_content(note)
@@ -147,12 +174,14 @@ def _word_target(snapshot,options):
             return ("paragraph",int(m[1]),0,0)
         if m:=re.fullmatch(r"表 (\d+) 第 (\d+) 行(?: 第 (\d+) 列)?",where):
             return ("table",int(m[1]),int(m[2]),int(m[3] or 0))
+        if m:=re.fullmatch(r"(表 \d+(?: 第 \d+ 行第 \d+ 列内表 \d+)+) 第 (\d+) 行(?: 第 (\d+) 列)?",where):
+            return ("table",m[1],int(m[2]),int(m[3] or 0))
         _invalid("无法确认附件原位置，请先回看原文。")
     if detail.get("footnoteNo"):
         return ("footnote",detail["footnoteNo"],0,0)
     if detail.get("tableNo"):
         r,c = detail.get("row"),detail.get("col")
-        return ("table",detail["tableNo"],1 if r is None else r+1,0 if c is None else c+1)
+        return ("table",detail.get("tablePath") or detail["tableNo"],1 if r is None else r+1,0 if c is None else c+1)
     if detail.get("paragraphNo"):
         return ("paragraph",detail["paragraphNo"],0,0)
     if detail.get("sectionHeading"):
@@ -168,7 +197,7 @@ def _word_view(archive,snapshot,options):
     window,selected = [],None
     target_no = no if kind=="page" else None
     label,focused = "",""
-    flags = {"revision":False}
+    flags = {"revision":False,"wordTablesVersion":snapshot.get("wordTablesVersion",1)}
     for block in _word_blocks(archive,bool(snapshot["fileIndex"]),flags):
         cost = max(80,len(block["text"])+24)
         total_blocks += 1
@@ -178,7 +207,7 @@ def _word_view(archive,snapshot,options):
             window,used,page = [],0,page+1
         paragraphs = max(paragraphs,block.get("paragraphNo",0))
         hit = (kind=="paragraph" and block.get("paragraphNo")==no
-               or kind=="table" and block.get("tableNo")==no and block.get("row")==tr
+               or kind=="table" and (block.get("tablePath") or block.get("tableNo"))==no and block.get("row")==tr
                or kind=="footnote" and block.get("footnoteNo")==no
                or kind=="heading" and block["text"]==no)
         if hit:
@@ -187,7 +216,7 @@ def _word_view(archive,snapshot,options):
             target_no = page
             focused = block["text"]
             if kind=="table":
-                label = f"表 {no} 第 {tr} 行"
+                label = (no if isinstance(no,str) else f"表 {no}") + f" 第 {tr} 行"
                 if tc:
                     if tc<1 or tc>len(block["cells"]):
                         _invalid("表格列号与已保存证据不一致。")
@@ -208,7 +237,19 @@ def _word_view(archive,snapshot,options):
         if kind=="paragraph":
             _invalid(f"未找到原段落，本稿共 {paragraphs} 个正文段落。")
         _invalid("已保存的表格或标题未能对应原文，请返回证据回看。")
+    # Nested tokens are private negative offsets while streaming. Physical
+    # numbers become final once the last top-level table is known.
+    for block in selected:
+        if block.get("tablePath"):
+            block["tableNo"] = flags["bodyTableCount"] - block["tableNo"]
+            if (block.get("focus") and not snapshot["fileIndex"]
+                    and block["tableNo"] != snapshot["detail"].get("tableNo")):
+                _invalid("内表位置与本轮索引不一致，请回看原文摘录。")
     notice = "阅读页按正文顺序编排，段号包含空段。表格合并区域显示原值，插图仅标记位置。"
+    if flags["wordTablesVersion"] == 2:
+        notice = "阅读页按正文顺序编排。合并值只在起始格显示，内表按所在单元格标注，插图仅标记位置。"
+        if flags.get("limited"):
+            notice += "部分表格内容未展开，请核对原件。"
     if flags["revision"]:
         notice = "文件包含修订标记。此处沿用审查提取口径，请用 WPS 核对增删内容。" + notice
     if not options and snapshot.get("locationId") and not snapshot.get("fileIndex") and snapshot.get("excerpt"):
@@ -231,7 +272,7 @@ def preview(store,body):
     try:
         identity = {k:v for k,v in body.items() if k not in _CONTROLS}
         options = {k:v for k,v in body.items() if k in _CONTROLS}
-        item = resolve_snapshot(store,identity)
+        item = resolve_snapshot(store,identity,include_layout=True)
         with ZipFile(BytesIO(item["content"])) as archive:
             parts = archive.infolist()
             if (len(parts)>MAX_PARTS or len(archive.NameToInfo)!=len(parts)

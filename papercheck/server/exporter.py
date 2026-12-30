@@ -42,6 +42,7 @@ TIER_LABELS: dict[str, str] = {
 REFERENCE_KIND_LABELS: dict[str, str] = {
     "domestic": "国内依据",
     "international": "国际补充依据",
+    "model": "模型提及，出处待核",
 }
 
 SEVERITY_LABELS: dict[str, str] = {
@@ -158,7 +159,9 @@ def _format_references(references: list[dict] | None) -> str:
     parts = []
     for ref in references:
         kind = ref.get("kind", "")
-        kind_label = REFERENCE_KIND_LABELS.get(kind, kind)
+        kind_label = REFERENCE_KIND_LABELS.get(kind, "出处待核")
+        if not ref.get("referenceId") and kind != "model":
+            kind_label = "出处待核"
         title = ref.get("title", "")
         version = ref.get("version", "")
         section = ref.get("section", "")
@@ -176,9 +179,13 @@ def _format_references(references: list[dict] | None) -> str:
     return "\n".join(parts)
 
 
-def _format_reason_with_refs(reason: str, references: list[dict] | None) -> str:
+def _format_reason_with_refs(reason: str, references: list[dict] | None, basis: dict | None = None) -> str:
     """组合判断依据列：reason + references 标注。"""
     parts = [reason] if reason else []
+    if isinstance(basis, dict):
+        for key, label in (("criterion", "比较口径"), ("alternative", "已核对的其他解释"), ("limitation", "仍需核实")):
+            if basis.get(key):
+                parts.append(f"{label}　{basis[key]}")
     refs_text = _format_references(references)
     if refs_text:
         parts.append(refs_text)
@@ -548,7 +555,7 @@ def _build_xlsx(query_result):
         # 列6：对照位置与内容（保留全部 related 与 checkedScope）
         _write_cell(ws, row, 6, _format_related(related, checked_scope))
         # 列7：判断依据（reason + references 标注）
-        _write_cell(ws, row, 7, _format_reason_with_refs(reason, references))
+        _write_cell(ws, row, 7, _format_reason_with_refs(reason, references, finding.get("reviewBasis")))
         error = finding.get("severity") == "Error"
         ws.cell(row, 2).font = Font(bold=True, color="A62623" if error else "804200")
         ws.cell(row, 2).fill = PatternFill(fill_type="solid", fgColor="FDECEA" if error else "FFF2D8")
@@ -784,7 +791,7 @@ def _build_docx(
         _add_cell_text(
             cells[6],
             _format_reason_with_refs(
-                finding.get("reason", ""), finding.get("references", [])
+                finding.get("reason", ""), finding.get("references", []), finding.get("reviewBasis")
             ),
         )
 

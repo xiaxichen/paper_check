@@ -87,6 +87,30 @@ def prepare(data):
     data["findings"]=findings
 
 
+def _number_in_part(key, unit, text, quote):
+    """Match only this transmitted part, while checking the full adjacent digits."""
+    if text == unit.text:
+        base = 0
+    else:
+        span = getattr(unit, "fragment_ranges", {}).get(key)
+        if not span or unit.text[span[0]:span[1]] != text:
+            # A legacy exact fragment must still identify one interval.
+            base = unit.text.find(text)
+            if base < 0 or unit.text.find(text, base+1) >= 0:
+                return False
+        else:
+            base = span[0]
+    trimmed = quote.strip()
+    flags = semantic._number_flags(trimmed)
+    leading = len(quote) - len(quote.lstrip())
+    hit = text.find(quote)
+    while hit >= 0:
+        if semantic._intact_occurrence(trimmed, unit.text, base+hit+leading, flags=flags):
+            return True
+        hit = text.find(quote, hit+len(quote))
+    return False
+
+
 def inspect_receipt(row, target, fragments):
     if set(row) - {"reason"} != {"id", "verdict", "evidence"}:
         return "schema"
@@ -119,7 +143,7 @@ def inspect_receipt(row, target, fragments):
             return "empty"
         if q not in text:
             return "quote"
-        if q != text and any(c.isdigit() for c in q) and not semantic._intact_number(q.strip(),unit.text):
+        if q != text and any(c.isdigit() for c in q) and not _number_in_part(k,unit,text,q):
             return "number"
         if q.strip()!=text.strip() and (not any(c.isalnum() for c in q)
                 or len(q.strip())<min(2,len(text.strip()))):

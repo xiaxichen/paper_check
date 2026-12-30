@@ -79,7 +79,10 @@ def test_computation_does_not_silently_replace_the_model_statement():
     f["calculationIds"]=["ratio"]
     hit,=sem.verify_candidates([f],evidence,{},calculation_ids={"ratio"})["findings"]
     review_decisions.attach_calculations(hit,{"ratio":result},evidence)
-    assert hit["reason"]==f["reason"] and hit["calculations"][0]["operands"]==request["operands"]
+    saved=hit["calculations"][0]["operands"]
+    assert hit["reason"]==f["reason"] and result["operands"]==request["operands"]
+    assert [{k:v for k,v in r.items() if k not in ("locationId","quoteOffset")} for r in saved] == request["operands"]
+    assert [(r["locationId"],r["quoteOffset"]) for r in saved]==[("a",3),("b",3)]
     assert "75%" in hit["checkedScope"][-1]
     assert not sem.verify_candidates([f],evidence,{})["findings"]
 

@@ -13,7 +13,7 @@ from ..adapters import LocalModelGateway, ModelRequestError, full_request
 from ..review_diagnostics import ReviewFormatError, diagnostic, parse_review
 from ..review_scope import inventory, require_permission
 from ..store import atomic_write_json, read_json
-from . import review_decisions, review_tools, semantic, vision_checks
+from . import clinical_review, review_decisions, review_guide, review_tools, semantic, vision_checks
 from .guidance import guide_prompt
 from .chapters import ReviewPaused, fingerprint, pause_before_request
 from .findings import CheckResult
@@ -141,8 +141,9 @@ def _restore(state, plan):
     lookup = {uid: now[key] for key, uid in state["anchors"].items()}
     for reply in state["replies"]:
         for f in [*reply["findings"], *reply["candidateReview"].get("pending", [])]:
-            for ref in [f["source"], *f["related"]]:
-                ref["unitId"] = lookup[ref["unitId"]]
+            with review_decisions.rebind_calculation_anchors(f, state["anchors"]):
+                for ref in [f["source"], *f["related"]]:
+                    ref["unitId"] = lookup[ref["unitId"]]
         for c in reply["candidates"]:
             c["anchors"] = [lookup[k] for k in c["anchors"]]
     state["anchors"] = now
@@ -167,6 +168,7 @@ class FullReview:
         overhead = size(semantic._FULL_SYSTEM + _PROTOCOL) + 1700
         capacity = max(1024, self.total-self.output-overhead)
         self.plan = plan = Plan(pipe, task, scope, min(30000, capacity) if self.thinking else capacity, self.output)
+        self.navigation = review_guide.outline(plan)
         self.path = pipe.path.parent / "full-receipts.json"
         self.signature = fingerprint(["items/3033", task.get("termRevision"), task["sourceSha256"],
                                       task.get("materials"), task["modelBinding"], task.get("thinkingMode"),
@@ -187,6 +189,19 @@ class FullReview:
             self._subdivide(self.targets[key], save=False)
         self.state.setdefault("priorTargets", [])
         self._restore_prior_targets()
+        if task.get("repairOf") and self.state.get("toolRound") != task["taskId"]:
+            # A new, expressly requested repair may investigate its chosen
+            # gaps again. Pause/resume within the same round retains its cap.
+            # Keep the old delivery ledger separate from the new evidence.
+            requested = set(task.get("repairIds", ()))
+            tools = self.state["tools"]
+            retrying = {k:tools.pop(k) for k in list(tools)
+                        if _origin(k) in requested and k not in self.state["checked"]}
+            if retrying:
+                previous = review_guide.action_rows(
+                    {"tools":retrying, "history":self.state["history"]},self.plan)
+                self.state.setdefault("pastActions",[]).extend(previous)
+            self.state["toolRound"]=task["taskId"]
         self.history_by_origin = defaultdict(list)
         for entry in self.state["history"]:
             for key in entry["ids"]:
@@ -274,6 +289,8 @@ class FullReview:
             number += 1
         for index, key in enumerate(outstanding, 1):
             ref, cost = review_decisions.opinion_target(self.active[key], self.plan, self.key_for_anchor)
+            if ref is None:
+                continue
             state["priorTargets"].append({"key": f"S{number}P{index}", "id": key,
                                           "ref": ref, "size": cost})
         state["priorCreated"] = self.task["taskId"]
@@ -348,7 +365,11 @@ class FullReview:
         batch = {k: plan.fragments[k] for k in ids}
         body = {"batch": stamp, "targets": [t.wire() for t in targets],
                 "units": [plan.row(k) for k in ids], "context": []}
+        # The original protocol remains the sizing basis of previously sealed
+        # work. Expanded stage instructions consume only available space.
         system = semantic.full_instructions() + _PROTOCOL
+        chosen_skills = review_guide.selection(self.state["assessments"])
+
         if images:
             body["imagePages"] = images
             system += vision_checks.IMAGE_PROTOCOL
@@ -364,9 +385,6 @@ class FullReview:
                 system += contract.CONSOLIDATION
             if not supplemental:
                 system += "\n请根据全文及前批证据综合判断，报告领域与实际方法写入 assessment。"
-            guide = "" if supplemental else guide_prompt()
-            if size(system + guide) + size(body) + self.output + 1024 <= self.total:
-                system += guide
         if group == "relation":
             system += ("\n在主稿中主动检索各份材料的对应位置与适用范围，并依据材料内容说明归属。"
                        "当本批上下文不足时使用 lookups，判断仍有疑义可答 uncertain 并注明原因。")
@@ -405,11 +423,45 @@ class FullReview:
         if len(targets) == 1:
             body["expectedQuoteKeys"] = list(targets[0].refs)
 
-        context = {}
+        context = {}  # Every tool excerpt must enter this bound dictionary.
         def envelope():
             return {"messages": [{"role": "system", "content": system},
                                  {"role": "user", "content": json.dumps(body, ensure_ascii=False,
                                                                        separators=(",", ":"))}]}
+        def space():
+            return max(0,self.total - self.output - size(envelope()) - 300)
+        # Prioritize the current target, tool evidence and previously issued
+        # decisions over optional prompts. Never clip an operand or reference.
+        available = space()
+        reserve = min(14000, max(750,available//3))
+        enhanced = _PROTOCOL.rsplit("需原文时可用根层",1)
+        if len(enhanced)==2:
+            expansion=review_tools.instructions()
+            if size(expansion) < max(0, available-reserve):
+                # Resolve the apparent conflict between "one receipt per
+                # target" and a tool request which intentionally defers it.
+                initial = enhanced[0].replace(
+                    "每个 targets.id 恰好一个回执。",
+                    "每个 targets.id 本轮必须选择以下一项。可直接判断的给一个回执；需调阅、取方法卡或复算的先给工具请求，暂缓该目标的回执和意见。")
+                system=system.replace(_PROTOCOL, initial+expansion, 1)
+        cards = review_guide.cards_for(targets,self.state["tools"],space()-reserve)
+        if cards:
+            body["skillResults"] = cards
+            system += "\nskillResults 仅供核对方法和出处。请逐项核对适用性，列出实际查证的材料。"
+        quality = review_guide.instructions(max(0,space()-reserve))
+        if quality:
+            system += quality
+        if not supplemental:
+            requested = list(dict.fromkeys(requested))
+            stage_cost = 6500 if group=="synthesis" else 3200 if group=="recheck" else 1850
+            clinical = clinical_review.prompt_for(group,budget=max(0,min(stage_cost,space()-reserve-100)),
+                                                   selected=chosen_skills)
+            if clinical:
+                system += clinical
+            if group in ("synthesis","recheck"):
+                guide = guide_prompt(budget=max(0,min(5200,space()-reserve-150)))
+                if guide and size(guide)<=space()-reserve:
+                    system += guide
         budget = self.total - self.output - size(envelope()) - 200
 
         def add(k):
@@ -429,7 +481,19 @@ class FullReview:
             add(key)
         for row in reads:
             if any(k not in context and k not in batch for k in row["ids"]):
-                row.update(more=True, ids=[k for k in row["ids"] if k in context or k in batch])
+                review_tools.limit_lookup(row, set(context)|set(batch))
+        if not supplemental and not self.task.get("repairOf") and group in ("synthesis","relation"):
+            # The outline is for navigation. An ID from the outline is never
+            # sufficient for grounding until its original fragment is sent.
+            short = review_guide.selected_rows(self.navigation, min(3000, max(0,budget//9)), len(self.state["history"]))
+            if short:
+                body["outline"] = short
+                budget -= size(short)+40
+            facts=list(review_guide.prior_facts(self.state["assessments"],plan))
+            hints=review_guide.selected_rows(facts,min(6000,max(0,budget//8)),len(self.state["history"]))
+            if hints:
+                body["priorFacts"] = hints
+                budget -= size(hints)+40
         if group == "synthesis" and self.active:
             chosen = self.active
             if supplemental:
@@ -443,8 +507,9 @@ class FullReview:
                                  for key in h.get("priorIds", ())}
                     chosen = {k: self.active[k] for k in sorted(self.active, key=lambda k: last_seen.get(k, 0))}
                 allowance = min(max(0, budget - 200) * .63, 40000 if final else 12500)
-            prior, cost = review_decisions.prior_view(chosen, self.key_for_anchor, allowance)
-            if supplemental and len(prior) != len(targets):
+            prior, cost = review_decisions.prior_view(chosen, self.key_for_anchor, allowance, plan)
+            if supplemental and (len(prior) != len(targets) or any(
+                    item["evidence"][0]["id"] not in t.refs for item,t in zip(prior,targets))):
                 # Never acknowledge a part whose opinion was not actually sent.
                 raise ReviewFormatError("input_capacity")
             if prior:
@@ -461,6 +526,13 @@ class FullReview:
         if self.thinking:
             budget = min(budget, 3200 if compact else 10500 if group in ("relation", "synthesis") else 5200)
         if group in ("relation", "synthesis") and not supplemental:
+            # Give the model the exact source of a saved fact. Excess hints
+            # remain navigation only and can be fetched by a targeted read.
+            for key in dict.fromkeys(h["id"] for h in body.get("priorFacts",())):
+                if budget < 240:
+                    break
+                if size(plan.row(key)) <= budget//2:
+                    add(key)
             focus = dict.fromkeys(k for note in self.state["assessments"] for k in note.get("focus", []))
             for key in focus:
                 if budget < 90:
@@ -550,7 +622,7 @@ class FullReview:
                            prior_ids, missing_pages):
         recheck = targets[0].group == "recheck"
         proved = {k for t in targets if t.key in valid for k in t.refs}
-        results = {q["id"]: q for q in self._tool_results(targets) if q["status"] == "completed"}
+        results = review_tools.calculation_index(self._tool_results(targets))
         try:
             decisions, occupied = review_decisions.actions(parsed, prior_ids)
             if targets[0].prior_id:
@@ -621,6 +693,9 @@ class FullReview:
             reply.update(withdrawals={}, keepIds=[], merges=[])
         if valid:
             description = review_decisions.assessment(parsed.get("assessment"), {**context, **batch})
+            description.update(review_guide.assessment_extra(parsed.get("assessment"), {**context, **batch}, proved))
+            if description.get("focus"):
+                description["focus"] = [k for k in description["focus"] if k in proved or k in context]
             if description:
                 self.state["assessments"].append({**description, "batch": number, "stage": targets[0].group})
         for finding in reply["findings"]:
@@ -656,6 +731,8 @@ class FullReview:
             # column to the local snapshot; never accept a generated address.
             entry["sourceParts"] = list(batch)
             entry["contextParts"] = list(context)
+            if any(t.key in state["tools"] for t in targets):
+                entry["toolFeedback"] = review_guide.dispatch(data)
             for part in (*batch, *context):
                 if "P" in part:
                     start = self.plan.offsets[part]
@@ -689,6 +766,7 @@ class FullReview:
                     entry["parsed"] = isinstance(parsed.get("receipts"), list)
                     try:
                         requests = review_tools.resolve(parsed, targets, {**context, **batch}, self.plan)
+                        review_guide.detail_requests(parsed, targets, requests)
                     except ValueError:
                         requests = {}
                         valid.clear()
@@ -699,7 +777,7 @@ class FullReview:
                         if len(rounds) >= review_tools.MAX_ROUNDS:
                             issues[key] = "toolLimit"
                         else:
-                            rounds.append(result)
+                            rounds.append(dict(result, requestBatch=number))
                             issues[key] = "tool"
                     resolved = set()
                     if valid or parsed["findings"]:
@@ -1022,6 +1100,7 @@ class FullReview:
             status = "failed"
         review_decisions.publish_assessments(self.task["coverage"], self.state["assessments"],
                                              self.plan, status == "completed")
+        review_guide.publish(self.task["coverage"], self.state, self.plan, result.findings)
         recent = self.state["history"][self.state["reused"]:]
         usage = review_tools.total_usage([*recent, *(self.vision.meter.rows if self.vision else [])])
         meta = dict(calls=full["calls"], status=status, usage=usage,

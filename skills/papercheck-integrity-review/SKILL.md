@@ -14,6 +14,7 @@ description: 对单份中文临床试验、临床药理、PPK 或 PBPK 报告做
 - 遇到均值、区间、P 值、分中心汇总、受试者去向和样本数据，查 [统计、表格和图像](references/integrity.md)。
 - 遇到电子日记、波形文件索引、虚拟队列、成组读数或获知分组后的改动，查 [数据来源与记录变更](references/traceability.md)。
 - 遇到方案、终点、结论、专业缺项或逻辑不通顺，查 [论证与疏漏](references/reasoning.md)。
+- 遇到 PPK、PBPK、暴露与效应分析或临床药理报告，先对照[适用范围、比较口径和反例](references/clinical.md)，按报告用途与日期选择依据。
 
 ## 审稿意见
 

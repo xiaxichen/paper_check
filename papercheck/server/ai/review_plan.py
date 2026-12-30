@@ -68,6 +68,29 @@ def _main_cells(unit):
             for key, value in unit.cells if key in unit.cell_positions}
 
 
+def _cell_ranges(unit, cells, material=None):
+    """Offsets in the delivered row, not in the independently indexed cell.
+
+    The label before an attached workbook value can itself contain digits.
+    Walk the serialized fields, never bind a value to that label.
+    """
+    if material:
+        from ..material_read import rendered_cell_ranges
+        headings=material.get("headers",{})
+        titles={uid:(headings.get(col) or headings.get(str(col)) or "")
+                for col,(uid,_) in cells.items()}
+        return rendered_cell_ranges(unit.text,list(cells.values()),titles)
+    spans = {}
+    cursor = 0
+    for _,(uid,value) in sorted(cells.items()):
+        start=unit.text.find(value,cursor)
+        if start<0:
+            continue
+        cursor=start+len(value)
+        spans[uid]=(start,cursor)
+    return spans
+
+
 class Plan:
     def __init__(self, pipe, task, scope, capacity, output):
         from ..source_coverage import reconcile
@@ -97,17 +120,28 @@ class Plan:
             if u.kind == KIND_HEADING:
                 title = key
             location = locations.get(raw) or f"第 {u.page} 页 · 第 {u.line_start} 行"
-            if u.table_key:
-                row = pipe.query.index.get_unit(u.unit_id).row
+            anchor = pipe.query.index.get_unit(u.unit_id)
+            u.source_section = getattr(anchor, "sectionNo", 0) or 0
+            u.source_page = (u.page if self.format=="pdf" else
+                             (getattr(anchor,"preview",None) or {}).get("page",0))
+            if u.table_key and "内表" not in location:
+                row = anchor.row
                 location = (f"第 {u.page} 页 · " if u.table_key[0] else "") + f"表 {u.table_key[1]} 第 {row+1} 行"
             if getattr(u, "figure_source", ""):
                 axis = {"x": "横轴", "y": "纵轴"}.get(getattr(u, "figure_axis", ""), "")
                 label = getattr(u, "figure_label", "")
-                location += " · " + (f"图 {label}" if label else "图形") + axis
+                if block := getattr(u,"figure_block",0):
+                    location = location.partition(" · 图内文字")[0]
+                    if label:
+                        location += f" · 图 {label}{axis}"
+                    location += f" · 图内文字块 {block}"
+                else:
+                    location += " · " + (f"图 {label}" if label else "图形") + axis
             if u.unit_id.startswith("loc-pdf-visual-"):
                 location += " · " + getattr(u, "visual_position", "页图转录")
             head = headers.setdefault(u.table_key, key) if u.table_key else ""
             physical = _main_cells(u)
+            u.cell_ranges = _cell_ranges(u,physical)
             addresses = {col: f"R{u.cell_positions[uid][0]+1}C{col}" for col,(uid,_) in physical.items()}
             self.sources[key] = Source(key, u, location, raw, physical, head, title,
                                        _main_marker(pipe,u,location), addresses)
@@ -120,7 +154,7 @@ class Plan:
                     continue
                 cells = {c["column"]: (pipe.materials._anchor(rid, c["location"]), c["value"])
                          for c in row.get("cells", []) if c["value"]}
-                sheet = (rid[0], row["location"].partition("!")[0])
+                sheet = (rid[0], row["location"].rpartition("!")[0] or row["location"].rpartition(" 第 ")[0])
                 table = (-rid[0], sheets.setdefault(sheet, len(sheets)+1)) if cells else None
                 by_location[rid[0], row["location"]] = key
                 head = by_location.get((rid[0], row.get("headerLocation")))
@@ -129,6 +163,11 @@ class Plan:
                     cells=tuple(cells.values()), table_key=table,
                     cell_positions={v[0]: (0 if head == key else rid[1]+1, k-1) for k, v in cells.items()})
                 unit.material_header_id = head
+                if row.get("source")=="ocr":
+                    unit.material_source="ocr"
+                    unit.source_page=row.get("pageNo",0)
+                    unit.ocr_confidence=row.get("confidence")
+                unit.cell_ranges = _cell_ranges(unit,cells,row)
                 if getattr(pipe.doc, "term_index", None):
                     unit.term_ranges = pipe.doc.term_index.ranges(unit.text)
                 self.sources[key] = Source(key, unit, path + " · " + row["location"],
@@ -147,11 +186,13 @@ class Plan:
             text = source.unit.text
             chunks = [text] if size(text) + 150 <= width else self._split(text, max(256, width-150))
             self.parts[key] = []
+            source.unit.fragment_ranges = {}
             offset = 0
             for j, chunk in enumerate(chunks, 1):
                 part = key if len(chunks) == 1 else f"{key}P{j}"
                 self.parts[key].append(part)
                 self.fragments[part] = (source.unit, chunk)
+                source.unit.fragment_ranges[part] = (offset,offset+len(chunk))
                 self.offsets[part] = offset
                 offset += len(chunk)
                 self.targets.append(Target(part, "main" if key.startswith("U") else "material", (part,)))
@@ -231,6 +272,12 @@ class Plan:
         if key.startswith("M"):
             row["file"] = key.partition("R")[0]
             row["position"] = source.location.rsplit(" · ", 1)[-1]
+            if getattr(unit,"material_source","")=="ocr":
+                row.update(source="ocr",lineNumberReliable=False)
+                if unit.source_page:
+                    row["page"] = unit.source_page
+                if getattr(unit, "ocr_confidence", None) is not None:
+                    row["confidence"] = unit.ocr_confidence
         elif self.format == "pdf":
             row["page"] = unit.page
             if unit.unit_id.startswith("loc-pdf-visual-"):
@@ -240,6 +287,10 @@ class Plan:
         if getattr(unit, "figure_source", ""):
             row.update(source=unit.figure_source, figureLabel=getattr(unit, "figure_label", ""),
                        axis=getattr(unit, "figure_axis", ""))
+            if block := getattr(unit,"figure_block",0):
+                row.update(figureBlock=block, lineNumberReliable=False)
+                if unit.figure_confidence is not None:
+                    row["confidence"]=unit.figure_confidence
         if key != part:
             row.update(origin=key, offset=self.offsets[part], length=len(unit.text))
             if part in self.extra_parts:
@@ -261,15 +312,14 @@ class Plan:
                 # Physical column and character position within a split cell.
                 start = self.offsets[part]
                 end = start + len(text)
-                spans, cursor = [], 0
-                for col, (_, value) in sorted(source.cells.items()):
-                    pos = unit.text.find(value, cursor)
-                    if pos < 0:
+                spans = []
+                for col, (uid, value) in sorted(source.cells.items()):
+                    if uid not in unit.cell_ranges:
                         continue
-                    cursor = pos + len(value)
+                    pos,cursor = unit.cell_ranges[uid]
                     if start < cursor and pos < end:
                         spans.append([col, max(0, start-pos), min(end, cursor)-pos])
-                if spans:
+                if spans or marked:
                     row["cellSpans"] = spans
                     row["columns"] = [s[0] for s in spans]
         if marked:
@@ -310,6 +360,7 @@ class Plan:
                 part = f"{origin}P{len(self.fragments)+1}"
                 self.fragments[part] = (unit, fragment)
                 self.offsets[part] = self.offsets[key] + (mid if index else 0)
+                unit.fragment_ranges[part] = (self.offsets[part], self.offsets[part]+len(fragment))
                 self.extra_parts[part] = dict(parent=key, part=index+1, parts=2)
                 children[index].append(part)
         prefix = target.key.partition("P")[0]

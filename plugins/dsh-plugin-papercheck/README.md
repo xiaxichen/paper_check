@@ -1,4 +1,4 @@
-# Papercheck 0.3.1 · DSH Web 与 Desktop 入口
+# Papercheck 0.4.0 · DSH Web 与 Desktop 入口
 
 在本机 DSH Web 侧栏点击“打开文档审查工作台”，浏览器会在新标签页打开当前 Python 内核的工作台。可在这里选一份 PDF 或 DOCX，按档查看清单、回看原页和导出 Word 或 Excel。第一次提交前请配置并选用 AI 模型。文档审查工作台的模型设置和 DSH 对话中的模型设置分别生效。
 
@@ -18,7 +18,7 @@ cd papercheck
 
 ```sh
 export DSH_HOME=/absolute/path/to/dedicated-dsh-home
-dsh plugin --profile web add /absolute/path/to/dsh-plugin-papercheck-0.3.1.tgz --offline --ignore-scripts
+dsh plugin --profile web add /absolute/path/to/dsh-plugin-papercheck-0.4.0.tgz --offline --ignore-scripts
 dsh web
 ```
 
@@ -78,7 +78,9 @@ dsh plugin --profile web remove dsh-plugin-papercheck --config.offline=true --co
 
 内核先在本机建立段落、页行、表格及附件索引。每批文字随附本轮位置标记，表格附可读单元格地址，子会话无需推算坐标。保留原文片段与位置字段的分离，主会话进度只展示核查统计。
 
-每批由一个受限的通用审查子会话处理，模型自行识别文档领域和选用方法。委派深度为 1。分配内容包括本批文字、证据位置、补证疑点、已授权的调阅或计算结果，以及需要综合复核的意见。子会话只能读取本批一次。启动回执仅表示启动，AI 判定、引文和逐项回执经内核格式及定位核验后才计入相应进度。合并、撤回和分级由模型明确给出。缺项仍在工作台列出。请使用与 3034 一致的逐项审查协议。
+请通过 skillRequests 仅调阅相关的本机专业资料卡。跨批原文索引用于定位，引用必须有本批具体原文。查找和计算只处理本轮授权材料，计算结果列出算式、舍入和出处。
+
+每批由一个受限的通用审查子会话处理，模型自行识别文档领域和选用方法。委派深度为 1。分配内容包括本批文字、证据位置、补证疑点、已授权的调阅或计算结果，以及需要综合复核的意见。子会话只能读取本批一次。启动回执仅表示启动，AI 判定、引文和逐项回执经内核格式及定位核验后才计入相应进度。合并、撤回和分级由模型明确给出。缺项仍在工作台列出。请使用与 3035 一致的逐项审查协议。
 
 ## 隐私与留存
 

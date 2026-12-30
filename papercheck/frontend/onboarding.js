@@ -86,7 +86,7 @@ const Onboarding = (() => {
         step("material-overview","复查全部关联","展开核对各主稿对应的佐证。需要重新分配用途时可返回「修改分类」。",true,"#material-overview > summary"),
         step("comparison-enable","需要比较多份报告时","开启「主报告互查」后选 2–10 份允许彼此查阅的主稿。AI 会另行对照这些主稿的可读内容，可能增加用量。佐证只供各稿单独审查。"),
         step("material-selected","核实附件中的关键数值",hasBudget() ?
-          "所选佐证与主报告按本轮范围分批交给 AI。Excel 公式取已保存的值，纯扫描 PDF 佐证也请人工回查。" :
+          "所选佐证与主报告按本轮范围分批交给 AI。Excel 公式取已保存的值。PDF 佐证中标为本机识别的扫描页仅发送可辨文字，请核对原页。" :
           "确认范围内的佐证可读文字和数值会独立分批送审。Excel 公式取已保存的值。隐藏内容默认排除，授权时可另外勾选。"));
     } else if (!m?.catalog) {
       steps.push(step("btn-replace-file","核对选中的稿件","点「更换文件」可重新选择。移除本次选稿会清空预览，原文件保留。",true));
@@ -94,7 +94,7 @@ const Onboarding = (() => {
     const pdf = (pendingFile.format || extOf(pendingFile.originalName || pendingFile.name || "")) === "pdf";
     const scope = pdf
       ? "PDF 正文分批时，识别为重复页眉页脚、页码或未读的文字会跳过。开启图文复核后，每一页的图像都可能包含页边内容。"
-      : "Word 按章节、段落和表格定位。正文复核跳过页眉页脚。只写在页眉的版本号或内嵌图中的数字，请回原稿确认。";
+      : "Word 按章节、段落和表格定位。正文复核跳过页眉页脚。可识别的内嵌图按段落和文字块定位。题注不明确时请对照原图核实，曲线和流程分支也请回原稿核对。";
     return [...steps,
       step("pending-note","确认发送范围",hasModel() ?
         "先核对服务和材料。「开始审查」后先在本机清点，点「确认范围并开始」才会发送稿件。开启图文时还会发送当前 PDF 各页图像。" :
@@ -178,7 +178,7 @@ const Onboarding = (() => {
       step("result-notice-coverage","优先核对未查全的范围","点「查看未核实范围」，检查受影响的章节、页图、佐证或检查项。即使当前档位为零条，也请先确认这些缺口。",true),
       step("coverage-results-open","先看哪些项目拿到了回执","点「覆盖明细」核对主稿、佐证、对照和综合复核。例如佐证 15/15，对照仍可能只有 14/15。逐项确认后仍要核对关键差异。",true),
       step("review-breakdown","先分清批次和具体位置",full ?
-        "「核验详情」看请求和候选统计。格式有效的回复也可能漏掉某个位置，请到「覆盖明细」核对。跨章和图表仍有漏检风险。" :
+        "「核验详情」看请求和候选。有查证记录时可展开看调阅、复算和发回情况。格式有效也可能漏掉某个位置，逐项确认请看「覆盖明细」。" :
         "查看已保存的批次和候选统计。旧记录缺少逐项回执时，逐项核验情况未知。即使 1/1 批返回，仍可能漏掉跨章差异。",true),
       step("review-candidates","看懂 AI 候选去向","AI 会复核疑点和合并重复意见。依据不足的疑点可转人工。未送审位置另列。"+filtering),
       step("triage-open","单独核实候选","打开「人工核实清单」看模型理由、待核原因和原文。含已处理项，可按状态单独导出。采纳后原稿和正式清单保持原样。",true),
@@ -196,7 +196,7 @@ const Onboarding = (() => {
       step("results-comparison","单独查看主报告互查","点这里核对参与报告、人数和去向。互查清单与每份报告的意见分别保存和导出。",true),
       step("results-round-diff","比较两轮问题","在本机对照两轮严格档记录。请同时查看范围变化，后轮缺少核验时会显示「本次未核实」。",true),
       step("results-archive","核对归档状态","查看本轮严格档文件的保存位置或失败提示。重试归档只补存结果，手动导出可另存当前档。"),
-      step("btn-result-skills","看本轮用了哪些方法","有技能记录时，可查看判断条件和当前档相关意见。跨章结论和复杂图表仍可能漏检，关键差异请逐一核实。",true),
+      step("btn-result-skills","看本轮用了哪些方法","有技能记录时可查看判断条件。专业技能按本档意见标注计数，选用后仍需核对实际范围。跨章结论和复杂图表请逐一核实。",true),
       step("btn-export-excel","导出 Excel 或 Word","退出引导后导出本档完整清单。临时筛选只改变显示。"+($("context-heading").hidden ? "" : "按意见序号查「原文上下文」工作表或附录。")+(full ? "另附覆盖统计和未完成项。" : "")+"人工候选在人工核实清单中单独导出。"),
       step("round-select","切换同稿审查记录","在同一份稿件和相同材料版本的已存结果间切换，无需再次调用模型。",true),
       step("btn-recheck","用同一快照另开一轮","可沿用或更换模型。确认复审会重新发送本轮需要的材料并产生新用量。稿件内容变更后请重新选稿。")
@@ -242,11 +242,11 @@ const Onboarding = (() => {
     const tab = (key,title,message) => ({...step("inspect-"+key,title,message,false,
       '#inspect-tabs [data-inspect-command="'+key+'"]'),panel:key});
     return [
-      tab("chat","围绕当前意见追问","打开详情会带入本条意见和已有证据。先核对原话，必要时再让 AI 继续调查。每条意见的讨论单独保存。"),
+      tab("chat","围绕当前意见追问","打开详情会带入本条意见和已有证据。可请 AI 核对分母、复算比例。看到「回看引文」可逐个核对输入来源。每条意见的讨论单独保存。"),
       tab("evidence","原文对照","先看问题位置，再看对照引文。例如人数不同，先核对是否是同一人群、同一时点。"),
       {...step("inspect-jump","查看段落或单元格","点「回看原文」可打开本轮证据，核对完返回查证对话。若找不到原文，请结合已存摘录核对原件。",false,
         "#inspect-content [data-inspect-source]"),panel:"evidence"},
-      tab("why","判断依据","核对理由、级别和已有依据。对待核意见，查看还缺哪项证据。"),
+      tab("why","判断依据","看理由、级别和已存的比较口径、反证、复算过程。看到「模型提及，出处待核」，请核实文献来源和适用性。"),
       tab("scope","核查范围","查看这条意见用到了哪些资料。整稿已查范围、待补查和读取缺口可在清单的「覆盖明细」查看。"),
       tab("trace","审查过程","看本轮保存的来源和处理记录。旧轮保留原来的来源。已存资料可直接回看，不会产生模型用量。"),
       {...step("inspect-menu","快速查看已有资料","点左侧斜杠可选择四类已存资料。查看这些资料和跳转原文都不会发起模型请求。"),panel:"chat"},
@@ -267,11 +267,11 @@ const Onboarding = (() => {
     ];
     if (scope === "scope") return [
       step("scope-target","先确认接收材料的服务","这里显示本次使用的模型和目的地址。当前正在本机清点，正式审查须单独确认。"),
-      step("scope-notice","确认会发送什么","确认范围内主稿和所选佐证的全部可读文字、数值及必要上下文会分批送审。开启图文审查还会发送当前 PDF 各页图像，请先核对授权和费用。"),
+      step("scope-notice","确认会发送什么","主稿和佐证的可读文字、数值及上下文分批送审。图文审查会发送 PDF 主稿各页图像。标为本机识别的 Word 内嵌图和佐证扫描页只发可辨文字。"),
       step("scope-gaps","先处理读取缺口","展开查看哪些内容没读到。例如 Excel 公式缺少已保存的结果。请核对原文件，需要补齐材料时先选「暂不送审」。",false,"#scope-gaps > summary"),
       step("scope-warnings","检查发送范围提醒","展开看需要特别留意的位置和原因。请留意 Excel 隐藏内容、公式缓存或 PDF 页图中可能带出的信息。",false,"#scope-warnings > summary"),
       step("scope-excluded","核对本轮排除项","展开查看排除位置和原因。只在 Word 页眉、页脚出现的版本号请回原文件核对。",false,"#scope-excluded > summary"),
-      step("scope-files","核对主稿、佐证和版本","逐稿核对关联文件和版本。展开文件下的位置列表，查看本机清点的编号、位置与格址。清点数字只表示读到的范围。",false,"#scope-body h3"),
+      step("scope-files","核对主稿、佐证和版本","逐稿核对关联文件和版本。展开查看段落、内表位置与格址。公式和文本框转为顺序文字时，请对照原稿核实符号和版式。",false,"#scope-body h3"),
       step("scope-hidden-option","隐藏的 Excel 内容单独授权","隐藏工作表、行和列默认排除。勾选会重新清点本批所选 Excel，连同隐藏内容一起送审前请再核对。引导保持当前选择。"),
       step("scope-reload","重新获取清点结果","清点失败或文件版本变化时，退出引导后点「重新清点」，再核对模型、版本和授权范围。"),
       step("scope-cancel","还需要确认时先停在这里","「暂不送审」保留这次任务。稍后可从「审查历史」打开它，再核对范围。修订了原文件请重新选稿。"),
@@ -279,7 +279,7 @@ const Onboarding = (() => {
     ];
     if (scope === "coverage") {
       if ($("coverage-actions").dataset.decision) return [
-        step("coverage-action-note","核对本机记录","请确认编号、主稿位置和人工判断。保存或撤销仅更新本机的人工记录，AI 逐项确认数、原稿和正式清单保持原样。"),
+        step("coverage-action-note","核对本机记录","请确认主稿位置和人工判断。保存或撤销仅更新本机的人工记录，AI 逐项确认数、原稿和正式清单保持原样。"),
         step("coverage-cancel-action","还想再看时","结束引导后点「取消」，保留刚才选择的位置，确认依据后再决定。")
       ];
       if (!$("coverage-actions").hidden) return [
@@ -303,13 +303,13 @@ const Onboarding = (() => {
       return [
         step("coverage-counts","从应查到逐项确认","分开看应查、读取、发出、有效返回和逐项确认。回复格式有效也可能缺号。比如佐证 15/15，对照关系可能仅确认 14/15。"),
         step("coverage-kind","按核查类型查看", "下拉列表只列有记录的类型。" + (info[kind] || "进度页只读，清单生成后再处理缺项。")),
-        step("coverage-query","按位置或编号查找","可按位置、批次或原因查找。搜索和翻页只改变显示。在「查证对话」可查看一条意见的依据或向 AI 追问。"),
+        step("coverage-query","查找记录","可按位置、批次或原因查找。搜索和翻页只改变显示。在「查证对话」可查看一条意见的依据或向 AI 追问。"),
         step("coverage-source","展开回看原文","退出引导后展开「查看原文」或「查看对照原文」。两侧都可定位时，对照原文、单位和统计口径。",false,'#coverage-items [data-content="source"] > summary'),
         step("coverage-explanation","查看疑点与复算","这里按实际记录展示原疑点、复算输入和结果、模型说明。原疑点可能经过补证或撤回，正式意见以清单为准。",false,'#coverage-items [data-content="reasoning"] > summary'),
-        step("coverage-receipts","查看回执和片段","长行或过长的段落可能拆成多片。展开查看各片编号和批次。逐项确认后仍可能发现差异，也可能漏检。",false,'#coverage-items [data-content="receipt"] > summary'),
+        step("coverage-receipts","查看回执和片段","长行或过长的段落可能拆成多片。展开查看各片的状态、批次和证据位置。逐项确认后仍可能发现差异，也可能漏检。",false,'#coverage-items [data-content="receipt"] > summary'),
         step("coverage-item-repair","只想补查这一处","用该行「只补查这一项」。沿用原授权、服务和模型，发送相应原文与必要背景，可能计费。确认后另存一轮，保留原报告。",false,'#coverage-items [data-coverage-action="repair"]'),
         step("coverage-item-manual","把这个位置留给人工","「转人工核实」标记这处位置并保留原因，后续补查会跳过它。它会列入这里的「待人工」，与可采纳的 AI 候选分开。",false,'#coverage-items [data-coverage-action="manual"]'),
-        step("coverage-choose","核对未配对的佐证","结束引导后点「选择主稿核对」。按编号、位置或原文查找，选中对应的主稿位置，逐处对照两侧原文。",false,'#coverage-items [data-coverage-action="choose"]'),
+        step("coverage-choose","核对未配对的佐证","结束引导后点「选择主稿核对」。按位置或原文查找，选中对应的主稿位置，逐处对照两侧原文。",false,'#coverage-items [data-coverage-action="choose"]'),
         step("coverage-select-main","选择本轮主稿位置","请核对佐证与主稿的对象、时间及单位。选择「两处一致」或「存在差异」后还需确认。无法判断则保留待人工。",false,"#coverage-items .coverage-editor select"),
         step("coverage-reviewed","保存人工判断","核对原文后点「标记人工已核对」，二次确认后保存到「人工已核对」。只在本机保存，AI 完成数保持原样。",false,'#coverage-items [data-coverage-action="reviewed"]'),
         step("coverage-undo","撤销人工核对","退出引导后点击，确认撤销可将这一项移回「待人工」。原有模型回执、报告和导出保持原样。",false,'#coverage-items [data-coverage-action="undo"]'),
@@ -402,7 +402,7 @@ const Onboarding = (() => {
     ];
     if (scope === "skills") return [
       step("skills-title","核对检查方法","先选一类检查，再读右侧的示例和判断条件。首页介绍可用方法，结果页按当时保存的技能记录说明。"),
-      step("skill-scope","看看这一项会检查什么","核对检查对象和适用条件。同一个稿件可用多种方法，旧版记录可能缺少执行详情。"),
+      step("skill-scope","看看这一项会检查什么","先看适用条件。临床药理等专业技能可展开看核对要点、反例和参考版本。实际采用的依据请到对应意见的「判断依据」查看。"),
       step("skill-limit","了解判断条件和遗漏风险",sourceLimit),
       step("btn-skill-filter","只看相关意见","点这里回到本轮清单，查看本档相关意见。可再清空筛选。",true)
     ];

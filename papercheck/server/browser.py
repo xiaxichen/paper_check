@@ -114,6 +114,27 @@ def _fixed_pages(folder: Path, version: str, crumb: dict, cache: dict):
     return {**pages[0],"continuationPages":pages[1:]}
 
 
+def _checked_word_image(store, task, location, number):
+    """Never show a cached PNG just because its ordinal matches."""
+    from .round_evidence import stored_indexes
+    from .word_images import verified, line_matches, read_preview, placed_image, _name
+    data, query = stored_indexes(store, task)
+    unit = query.index.get_unit(location)
+    if not unit or unit.kind != "figure" or unit.figureNo != number:
+        raise ValueError
+    fig = placed_image(data, unit)
+    visual = verified(data, fig, task)
+    if unit.zone == "figure":
+        if not line_matches(visual, unit):
+            raise ValueError
+    elif (unit.locationId != f"loc-docx-fig-{number}" or unit.excerpt != fig["caption"]
+          or unit.paragraphNo != fig["paragraphNo"]):
+        raise ValueError
+    folder = store.cache_dir(task["projectId"]) / task["documentVersion"]
+    read_preview(folder, number, visual)
+    return folder / _name(number, visual["paragraphNo"])
+
+
 def evidence(store, results, task_id: str, query: dict) -> dict:
     def param(key):
         return query.get(key, [""])[0]
@@ -166,7 +187,8 @@ def evidence(store, results, task_id: str, query: dict) -> dict:
                 if section := submitted.get("section"):
                     data["displayText"] += " · " + section
                 data["displayText"] += f" · 页内识别第 {submitted['readingParagraph']} 段"
-        if ref.found and index.format == "pdf" and ref.detail.get("pageNo"):
+        # A reference scan's page number belongs to its own snapshot.
+        if ref.found and ref.kind != "material" and index.format == "pdf" and ref.detail.get("pageNo"):
             from .pdfparse import RENDER_DPI
             data["previewDpi"] = RENDER_DPI
         if ref.found and index.format == "docx":
@@ -185,7 +207,16 @@ def evidence(store, results, task_id: str, query: dict) -> dict:
                     data["displayText"] = data["displayText"].split(" · 固定预览第", 1)[0]
                     data["detail"].pop("preview", None)
             number = ref.detail.get("figureNo")
-            if number and (folder / "figure-images" / f"figure-{number:04d}.png").is_file():
+            if ref.detail.get("figureBlock") or number and (task.get("wordImageText")
+                                                          or index.coverage.get("wordImageText")):
+                try:
+                    _checked_word_image(store, task, ref.locationId, number)
+                    data.update(figurePreview=True, wordImageVerified=True)
+                except (ApiError, OSError, ValueError, LookupError, TypeError, AttributeError):
+                    data.update(isFallback=True, previewWarning="未能核实本轮图像或识别记录，请对照原件。")
+                    if ref.detail.get("figureBlock"):
+                        data["excerpt"] = data.get("reviewExcerpt", "")
+            elif number and (folder / "figure-images" / f"figure-{number:04d}.png").is_file():
                 data["figurePreview"] = True
         return data
 
@@ -206,7 +237,16 @@ def preview_path(store, proof, location_id: str) -> Path:
         if ref.get("previewDpi"):
             image = cache / "page-images" / f"page-{ref['detail']['pageNo']:04d}.png"
         elif ref.get("figurePreview"):
-            image = cache / "figure-images" / f"figure-{ref['detail']['figureNo']:04d}.png"
+            if ref.get("wordImageVerified") or ref["detail"].get("figureBlock"):
+                try:
+                    task = store.verify_task_ownership(proof["projectId"], proof["taskId"])
+                    if task["documentVersion"] != proof["documentVersion"] or task["resultId"] != proof["resultId"]:
+                        raise ValueError
+                    image = _checked_word_image(store, task, location_id, ref["detail"]["figureNo"])
+                except (ApiError, OSError, ValueError, LookupError, TypeError, AttributeError):
+                    raise ApiError(ErrorCode.NOT_FOUND, "本轮原图或识别记录已变化，请对照原件。", 404) from None
+            else:
+                image = cache / "figure-images" / f"figure-{ref['detail']['figureNo']:04d}.png"
         else:
             continue
         if image.is_file() and image.resolve() == image and image.is_relative_to(store.root):

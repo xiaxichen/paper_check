@@ -177,7 +177,7 @@ class _Context:
                     nxt = self.neighbors[nxt.location][1]
             before,after = _nearby(before,after,prev.text if prev else "",nxt.text if nxt else "")
             if row.location in self.index.visual:
-                note="页图转录内容，请对照原页。"
+                note=("图中文字由本机识别，请对照原图。" if self.index.word else "页图转录内容，请对照原页。")
         if quote!=original:
             note="已按本轮原文核对截取片段，省略号为旧版显示标记。"
         if not before and not after and not note:

@@ -137,7 +137,7 @@ def pipeline(tmp_path, doc, *, full=True, version="dv-1"):
     index = DocxParseEngine(store).parse_document(path, "pilot", version, "task-1", full_review=full)
     task = {"projectId": "pilot", "documentVersion": version, "format": "docx",
             "sourceSha256": index.snapshotSha256, "snapshotPath": str(path), "coverage": {},
-            "fullReview": full}
+            "fullReview": full, "wordTablesVersion": index.coverage.get("wordTablesVersion", 1)}
     return ReviewPipeline(store, task), task, path
 
 
@@ -176,24 +176,33 @@ def test_word_structure_and_content_are_separate_and_exclusions_apply_to_attachm
     doc.add_picture(image())
     outer = doc.add_table(rows=1, cols=1).cell(0, 0)
     outer.text = "外层"
-    outer.add_table(rows=1, cols=1).cell(0, 0).text = "PRIVATE_NESTED"
+    inner=outer.add_table(rows=1, cols=1).cell(0,0)
+    inner.text = "内表可见。"
+    inner.paragraphs[0].add_run("PRIVATE_NESTED").font.hidden=True
     pipe, task, path = pipeline(tmp_path, doc)
     scope = preflight([(path, "主稿.docx")])
-    assert scope["known"] and scope["files"][0]["rows"] == 2, scope
-    assert scope["files"][0]["cells"] == 1
+    assert scope["known"] and scope["files"][0]["rows"] == 3, scope
+    assert scope["files"][0]["cells"] == 2
     assert "PRIVATE" not in str(scope)
     where = {(i["location"], i["reason"]) for i in scope["gaps"]}
     assert any("图片" in reason and where == "第 3 段" for where, reason in where)
     assert any("文本框" in reason and where == "第 2 段" for where, reason in where)
-    assert any("嵌套表格" in reason and where == "表 1 第 1 行" for where, reason in where)
+    assert "嵌套表格" not in str(where)
+    assert scope["files"][0]["items"][-1]["location"] == "表 1 第 1 行第 1 列内表 1 第 1 行"
     assert all(s in str(scope["excluded"]) for s in ["隐藏", "修订", "链接", "页眉"])
     assert "页脚" not in str(scope)
-    assert {u.text for u in pipe.doc.units} == {"可读取正文。", "外层"}
-    assert len(reconcile(scope, pipe)) == 2 and len(scope["gaps"]) == 3
+    assert {u.text for u in pipe.doc.units} == {"可读取正文。", "外层","内表可见。"}
+    assert len(reconcile(scope, pipe)) == 3 and len(scope["gaps"]) == 2
     attachment = mr.read_material(path, "附件.docx")
-    assert [r["text"] for r in attachment["rows"]] == ["可读取正文。", "外层"]
+    assert [r["text"] for r in attachment["rows"]] == ["可读取正文。", "外层","内表可见。"]
     assert "PRIVATE" not in str(attachment)
-    assert len(attachment["issues"]) == 3
+    assert len(attachment["issues"]) == 2
+    prior=preflight([(path,"主稿.docx")],word_tables_version=1)
+    assert prior["files"][0]["rows"] == 2 and prior["files"][0]["cells"] == 1
+    assert any("嵌套表格" in r["reason"] and r["location"]=="表 1 第 1 行" for r in prior["gaps"])
+    old=mr.read_material(path,"附件.docx",word_tables_version=1)
+    assert [r["text"] for r in old["rows"]] == ["可读取正文。", "外层"]
+    assert "PRIVATE" not in str(old) and len(old["issues"]) == 3
     # No hidden values may migrate through an older parse cache.
     index = read_json(pipe.path)
     index["coverage"].pop("visibleTextOnly")
@@ -345,7 +354,8 @@ def test_confirmed_outbound_contains_only_visible_word_and_authorized_sheets(tmp
     t.cell(0, 0).text = "公开行"
     t.cell(1, 0).text = "PRIVATE_TABLE_ROW"
     t.rows[1]._tr.get_or_add_trPr().append(element("w:hidden"))
-    t.cell(0, 0).add_table(rows=1,cols=1).cell(0, 0).text = "PRIVATE_NESTED"
+    t.cell(0, 0).add_table(rows=1,cols=1).cell(0, 0).text = "可读内表"
+    t.cell(1, 0).add_table(rows=1,cols=1).cell(0, 0).text = "PRIVATE_NESTED"
     doc.sections[0].header.paragraphs[0].text = "PRIVATE_HEADER"
     word = BytesIO()
     doc.save(word)
@@ -369,20 +379,22 @@ def test_confirmed_outbound_contains_only_visible_word_and_authorized_sheets(tmp
     assert check["known"] and "PRIVATE" not in str(check) and "SELECTED" not in str(check)
     assert check["includeHidden"] is include_hidden
     assert any(g["location"] == "明细!B1" and "缓存" in g["reason"] for g in check["gaps"])
-    assert all(term in str(check["gaps"]) for term in ("图片", "文本框", "嵌套表格"))
+    assert all(term in str(check["gaps"]) for term in ("图片", "文本框"))
+    assert check["files"][0]["tables"]==["表 1","表 1 第 1 行第 1 列内表 1"]
     assert all(term in str(check["excluded"]) for term in ("链接", "修订", "隐藏", "批注", "域代码"))
     assert "隐藏工作表" in str(check["warnings" if include_hidden else "excluded"])
     task = start(service, task)
     assert model.requests, task.get("coverage", {}).get("modelReview")
     assert "PRIVATE" not in str(model.requests)
     text = " ".join(row["text"] for request in model.requests for row in request["units"])
-    assert all(s in text for s in ("公开主稿", "公开行", "公开数据"))
+    assert all(s in text for s in ("公开主稿", "公开行", "可读内表","公开数据"))
     for value in ("SELECTED_ROW", "SELECTED_COLUMN", "SELECTED_SHEET"):
         assert (value in text) is include_hidden
     full = task["coverage"]["fullReview"]
     assert task["status"] == full["status"] == "partial"
     assert "PRIVATE" not in str(full)
-    assert all(term in str(full["gaps"]) for term in ("图片", "文本框", "嵌套表格", "明细!B1"))
+    assert all(term in str(full["gaps"]) for term in ("图片", "文本框", "明细!B1"))
+    assert "嵌套表格" not in str(full["gaps"])
 
 
 def test_pdf_support_has_page_identity_and_out_of_scope_rows_are_blocked(tmp_path):

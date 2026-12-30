@@ -146,12 +146,12 @@ class Fixture(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("--port",type=int,default=19334)
+    p.add_argument("--port",type=int,default=19335)
     args=p.parse_args()
     try:
         with HTTPServer(("127.0.0.1",args.port),Fixture) as server:
             server.left=3
-            print("覆盖试用 3034 · 合成回执演练\n"
+            print("覆盖试用 3035 · 合成回执演练\n"
                   f"服务地址  http://127.0.0.1:{server.server_port}/v1\n"
                   "密钥留空。只使用随附的合成样本。\n"
                   "terms-demo  配合旧版报告与词表.doc 演练。\n"

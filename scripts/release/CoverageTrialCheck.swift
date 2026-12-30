@@ -79,7 +79,7 @@ private final class TrialCheck: NSObject, NSApplicationDelegate {
         !!document.getElementById('terms-template-csv') &&
         !!document.getElementById('terms-template-xlsx') &&
         !!document.getElementById('inspect-send') &&
-        document.querySelector('.brand strong')?.textContent.includes('试用版 3034')
+        document.querySelector('.brand strong')?.textContent.includes('试用版 3035')
         """
         while service.isRunning {
             if (try? await view.evaluateJavaScript(ready) as? Bool) == true { finish() }

@@ -73,6 +73,12 @@ def review_model_fields(record: dict) -> dict:
         fields["thinkingMode"] = record["thinkingMode"]
     if record.get("pdfVision") is True:
         fields["pdfVision"] = True
+    if record.get("wordTablesVersion") == 2:
+        fields["wordTablesVersion"] = 2
+    if record.get("wordImageText") is True:
+        fields["wordImageText"] = True
+    if record.get("materialOcr") is True:
+        fields["materialOcr"] = True
     limit = record.get("modelCallLimit")
     if record.get("fullReview"):
         fields["fullReview"] = True

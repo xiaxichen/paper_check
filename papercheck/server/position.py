@@ -28,7 +28,7 @@ def format_location(source: dict) -> str:
     if line and source.get("lineNumberReliable") is not False:
         parts.append(f"第{line}行")
     if source.get("tableNo"):
-        parts.append(f"表{source.get('tableLabel') or source['tableNo']}")
+        parts.append(source.get("tablePath") or f"表{source.get('tableLabel') or source['tableNo']}")
         if source.get("row") is not None and source.get("col") is not None:
             parts.append(f"第{source['row'] + 1}行第{source['col'] + 1}列")
         if source.get("rowLabel"):
@@ -37,8 +37,10 @@ def format_location(source: dict) -> str:
             parts.append(f"“{source['columnLabel']}”列")
     if source.get("figureNo"):
         parts.append(f"图{source.get('figureLabel') or source['figureNo']}")
-        if source.get("axis") in ("x","y"):
-            parts.append("横轴" if source["axis"]=="x" else "纵轴")
+    if source.get("figureNo") and source.get("axis") in ("x","y"):
+        parts.append("横轴" if source["axis"]=="x" else "纵轴")
+    elif source.get("figureBlock"):
+        parts.append(f"图内文字块 {source['figureBlock']}")
     if source.get("footnoteNo"):
         parts.append(f"脚注{source['footnoteNo']}")
     if place := source.get("preview"):

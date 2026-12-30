@@ -71,7 +71,9 @@ def _hidden(node):
 
 
 class WordScope:
-    def __init__(self, package):
+    def __init__(self, package, *, word_tables_version=2):
+        self.word_tables_version = word_tables_version
+        self.linearized = set()
         self.field_depth = 0
         self.hidden_styles = set()
         self.hidden_default = False
@@ -129,6 +131,8 @@ class WordScope:
                 for text in block.iter(_W + "t", _W + "delText", _M + "t"):
                     text.text = ""
                 return gaps.keys(), excluded.keys()
+        from .word_inline import project
+        self.linearized.update(project(block, self))
         # Preserve the drawing nodes for the existing local image checks.
         for reason in _drawing_notes(block):
             gaps[reason] = None

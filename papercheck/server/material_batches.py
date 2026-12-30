@@ -313,7 +313,7 @@ class MaterialBatches:
                 fields = model_task_fields(config, require_verified=config.startswith("session-") or vision,
                                            pdf_vision=vision)
                 _require(fields.get("modelBinding"), "请先选用有效的 AI 模型。")
-                fields["reviewMode"] = "ai-only"
+                fields.update(reviewMode="ai-only")
             except ValueError as exc:
                 raise ApiError(ErrorCode.INVALID_REQUEST,str(exc)) from None
             engine = PDFParseEngine if fmt=="pdf" else DocxParseEngine
@@ -334,6 +334,8 @@ class MaterialBatches:
             task.update(fields, progress=progress.initial(), modelCallLimit=limit, batchRequest=receipt,
                         materials={"kind":prepared["kind"], "groupId":group,"index":i,"count":len(choices),
                                    "main":main,"files":file_rows,"fingerprint":_digest(file_rows)})
+            from .review_scope import prepare_readers
+            prepare_readers(task)
             tasks.append(task)
 
         _require(not seen.intersection(p for plan in choices for p in plan.get("references",[])),

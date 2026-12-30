@@ -350,6 +350,8 @@ class SnapshotService:
         if not fields.get("modelBinding"):
             raise ApiError(ErrorCode.INVALID_REQUEST, "AI 模型不可用，请在模型设置中重新选用。")
         fields.update(modelCallLimit=model_call_limit, reviewMode="ai-only")
+        # A targeted repair reuses the exact reader and authorization of its
+        # parent. A new review presents its own inventory, including inner tables.
         if parent is not None:
             fields["recheckOf"] = {k: parent[k] for k in ("taskId", "resultId", "documentVersion")}
         if _retry_from is not None:
@@ -426,6 +428,8 @@ class SnapshotService:
         )
         item = record.to_dict()
         item.update(fields)
+        from .review_scope import prepare_readers
+        prepare_readers(item,inherit=_retry_from if _retain_terms else None)
         snapshot_dir.mkdir(parents=True, exist_ok=False)
         committed = False
         created_file = None
@@ -522,6 +526,10 @@ class SnapshotService:
                     project_id=project_id,
                     document_version=task["documentVersion"],
                     task_id=task_id,
+                    **({"word_tables_version": task.get("wordTablesVersion", 1),
+                        **({"full_review":True, "word_image_text":True}
+                           if task.get("wordImageText") and task.get("fullReview") and task.get("scopeGrant")
+                           else {})} if task["format"] == "docx" else {}),
                 )
                 task["coverage"] = index.coverage
                 progress.update(task)

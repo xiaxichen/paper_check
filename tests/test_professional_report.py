@@ -52,7 +52,9 @@ def test_clinical_report_repeated_claims_keep_original_evidence(tmp_path):
     assert any("总次数" in s["excerpt"] for s in rate["related"])
     assert not any(r["category"] in ("I01","I02") for r in rows)
     virtual, = [row for row in rows if row["category"]=="虚拟人群"]
-    assert virtual["references"][0]["kind"] == "domestic"
+    assert virtual["references"][0]["kind"] == "model"
+    assert virtual["references"][0]["label"] == "模型提及，出处待核"
+    assert "referenceId" not in virtual["references"][0]
     assert "儿科" in virtual["references"][0]["title"]
     assert "酶活性" in virtual["source"]["excerpt"]
     uncited, = [r for r in rows if r["category"]=="图题核对"]

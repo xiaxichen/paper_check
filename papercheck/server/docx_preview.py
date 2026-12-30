@@ -85,16 +85,19 @@ class _Layout:
 
 def build_fixed_preview(cache_dir: Path, path: Path, data: dict, index):
     """Materialize once per snapshot. No document content leaves the project."""
+    from .word_tables import reading_order
+    table_version = data.get("coverage",{}).get("wordTablesVersion",1)
     target = cache_dir / "review-layout"
     target.mkdir(parents=True, exist_ok=True)
     marker = target / "index.json"
     if marker.is_file():
         layout = read_json(marker)
         if (layout.get("hash") == index.snapshotSha256 and
+                layout.get("wordTablesVersion",1) == table_version and
                 layout.get("version") == index.documentVersion and
                 all((target / f"{i}.json").is_file() for i in range(1, layout["count"] + 1))):
             for loc in index.units:
-                loc.preview = layout["anchors"].get(loc.locationId)
+                loc.preview = None if getattr(loc, "figureBlock", 0) else layout["anchors"].get(loc.locationId)
             return layout["count"]
 
     layout = _Layout()
@@ -105,6 +108,11 @@ def build_fixed_preview(cache_dir: Path, path: Path, data: dict, index):
     tables = defaultdict(list)
     sections = {s["sectionNo"]:s["paragraphRange"][0] for s in data["sections"] if s["level"]}
     for u in index.units:
+        if getattr(u, "figureBlock", 0):
+            # Image text has its own verified bounding box. Its paragraph may
+            # contain unrelated prose, which gets its own text anchor below.
+            u.preview = None
+            continue
         if u.kind == "table_cell":
             rows[u.tableNo, u.row].append(u)
         elif u.kind == "table_region":
@@ -128,17 +136,19 @@ def build_fixed_preview(cache_dir: Path, path: Path, data: dict, index):
             layout.new_page()
             prev = end
         layout.add(text[prev:].strip(), at[number])
-        for table in tables[number]:
+        headers = {}
+        for table,row in reading_order(tables[number]):
             table_no = table["tableNo"]
-            header = None
-            for row, cells in enumerate(table["data"]):
-                line = "  │  ".join(str(c or "") for c in cells)
-                anchors = list(rows[table_no,row])
-                if not row:
-                    anchors += table_ids[table_no]
-                layout.add(line, anchors, "row" if row else "header", header, row+1)
-                if not row:
-                    header = line
+            cells = table["data"][row]
+            line = "  │  ".join(str(c or "") for c in cells)
+            anchors = list(rows[table_no,row])
+            if not row:
+                if table.get("tablePath"):
+                    layout.add(table["tablePath"],kind="table-path")
+                anchors += table_ids[table_no]
+            layout.add(line, anchors, "row" if row else "header", headers.get(table_no), row+1)
+            if not row:
+                headers[table_no] = line
         for u in notes[number]:
             layout.add(f"脚注 {u.footnoteNo}  {u.excerpt}", [u], "note")
     if not layout.pages[-1] and len(layout.pages)>1:
@@ -150,6 +160,7 @@ def build_fixed_preview(cache_dir: Path, path: Path, data: dict, index):
         })
     atomic_write_json(marker, {
         "hash": index.snapshotSha256, "version": index.documentVersion,
+        "wordTablesVersion":table_version,
         "count": len(layout.pages),
         "anchors": {u.locationId:u.preview for u in index.units if u.preview},
     })

@@ -12,7 +12,7 @@ function pick(row: Fields, names: string): Fields {
   return Object.fromEntries(names.split(' ').filter(n => Object.hasOwn(row,n)).map(n => [n,row[n]]))
 }
 function reference(row: Fields) {
-  return pick(row,'id quote value page pageNo line lineNo column')
+  return pick(row,'id quote value page pageNo line lineNo column occurrence offset length position valueOffset')
 }
 function question(row: Fields) {
   return {...pick(row,'category reason minTier severity'),
@@ -37,7 +37,7 @@ export function parseBatch(content: string): Batch {
         || !/^(?:U[1-9]\d*|M[1-9]\d*R[1-9]\d*)(?:P\d+)*$/.test(row.id)
         || seen.has(row.id) || !row.text.trim()) throw Error('invalid evidence')
       seen.add(row.id)
-      descriptors.push(pick(row,'id kind terms columns cellQuotes cellSpans cellAddresses headerId table part parts file position page source figureLabel axis origin offset length parent excerpt'))
+      descriptors.push(pick(row,'id kind terms columns cellQuotes cellSpans cellAddresses headerId table part parts file position page source lineNumberReliable confidence figureLabel figureBlock axis origin offset length parent excerpt'))
       return { id: row.id, text: row.text }
     })
   }
@@ -78,9 +78,21 @@ export function parseBatch(content: string): Batch {
       ...pick(v,'id category severity minTier reason reasonExcerpt'),
       evidence:Array.isArray(v.evidence)?v.evidence.map(reference):[]
     })),
-    lookupResults:tools(data.lookupResults,r=>pick(r,'targetId status ids more reason')),
+    outline:data.outline?.map((r:Fields)=>pick(r,'id file position section page heading')),
+    priorFacts:data.priorFacts?.map((r:Fields)=>pick(r,'id quote column occurrence offset topic')),
+    skillResults:tools(data.skillResults,r=>({
+      ...pick(r,'targetId status reason'),
+      cards:Array.isArray(r.cards)?r.cards.map(c=>pick(c,'id name scope limit checks counterexamples example referenceIds sourceNotes')):[]
+    })),
+    lookupResults:tools(data.lookupResults,r=>({
+      ...pick(r,'targetId status ids more reason offset limit nextOffset total column position'),
+      matches:Array.isArray(r.matches)?r.matches.map(m=>({
+        ...pick(m,'id offset length column'),
+        segments:Array.isArray(m.segments)?m.segments.map(item=>pick(item,'id offset length column')):undefined
+      })):undefined
+    })),
     calculationResults:tools(data.calculationResults,r=>({
-      ...pick(r,'targetId id operation status value unit reason'),
+      ...pick(r,'targetId id operation status value unit reason formula rawValue rounding digits'),
       operands:Array.isArray(r.operands)?r.operands.map(reference):undefined
     }))
   })}

@@ -57,6 +57,8 @@ def _figure_text(loc, page, line):
     unit = _unit(loc, page, line, kind=KIND_PARAGRAPH)
     unit.figure_label = loc.figureLabel or (str(loc.figureNo) if loc.figureNo else "")
     unit.figure_axis = loc.axis or ""
+    unit.figure_block = getattr(loc,"figureBlock",0)
+    unit.figure_confidence = getattr(loc,"confidence",None)
     unit.figure_source = loc.source or "text"
     return unit
 
@@ -264,8 +266,11 @@ def _add_tables(data, index, units, positions):
         elif anchor.kind == LOCATOR_TABLE_REGION:
             regions[anchor.pageNo, anchor.tableNo] = anchor
     tables = ((p["pageNo"], t) for p in data["pages"] for t in p.get("tables", []))
+    interleaved = None
     if index.format == "docx":
         tables = ((0, t) for t in data["tables"])
+        if any(t.get("parentCell") for t in data["tables"]):
+            interleaved = {}
     for physical, tab in tables:
         number = tab["tableNo"]
         region = regions.get((physical, number))
@@ -284,7 +289,7 @@ def _add_tables(data, index, units, positions):
         if line is None:
             line = caption.line_start if caption else first.paragraphNo or 1
         table = ParsedTable(
-            caption=caption.text if caption else tab.get("caption") or f"表 {number}",
+            caption=caption.text if caption else tab.get("caption") or tab.get("tablePath") or f"表 {number}",
             unit_id=caption.unit_id if caption else (region or first).locationId,
             page=page, source_table_no=number, header=rows[0], rows=rows[1:],
             merged_cells={tuple(cell) for cell in tab.get("mergedCells",())},
@@ -309,7 +314,17 @@ def _add_tables(data, index, units, positions):
                     if cell.col is not None and 0 <= cell.col < len(row)
                     and (r, cell.col) not in table.merged_cells
                 }
-                units.append(unit)
+                if interleaved is None:
+                    units.append(unit)
+                else:
+                    interleaved[number,r] = unit
+    if interleaved is not None:
+        from ..word_tables import reading_order
+        for table,row in reading_order(data["tables"]):
+            if item := interleaved.pop((table["tableNo"],row),None):
+                units.append(item)
+        if interleaved:
+            raise ValueError("内表无法归属到主表。")
     return parsed
 
 
@@ -330,6 +345,14 @@ class ReviewPipeline:
         if (task["format"] == "docx" and task.get("fullReview") is True
                 and data.get("coverage", {}).get("visibleTextOnly") is not True):
             raise ValueError("本轮需要按确认范围重新建立正文索引")
+        if task["format"] == "docx" and task.get("fullReview") is True:
+            index_scope = data["coverage"]
+            requested = task.get("wordImageText") is True
+            if (index_scope.get("wordTablesVersion",1) != task.get("wordTablesVersion",1)
+                    or (index_scope.get("wordImageText") is True) != requested
+                    or requested and (not isinstance(index_scope.get("wordImageRecords"), list)
+                        or index_scope["wordImageRecords"] != task.get("coverage",{}).get("wordImageRecords"))):
+                raise ValueError("本轮 Word 图表的索引与确认范围不一致，请重新核对材料。")
         if task["format"] == "docx" and any("mergedCells" not in t for t in data["tables"]):
             # An unfinished older review can lack physical cell information.
             # Fill it in memory from the same immutable document only.
@@ -405,6 +428,8 @@ class ReviewPipeline:
                 source.pop(key,None)
             source.update(locationId=loc.locationId, materialPath=loc.materialPath,
                           materialPosition=loc.materialPosition, locator="material")
+            if loc.source == "ocr":
+                source.update(source="ocr", confidence=loc.confidence, pageNo=loc.pageNo, lineNumberReliable=False)
             source["positionText"] = format_location(source)
             return
         paragraph = self.prose.get(original)
@@ -458,6 +483,8 @@ class ReviewPipeline:
                 source["paragraphNo"] = loc.paragraphNo
         if loc.tableNo:
             source["tableNo"] = loc.tableNo
+            if loc.tablePath:
+                source["tablePath"] = loc.tablePath
             if loc.tableLabel:
                 source["tableLabel"] = loc.tableLabel
             if loc.kind == LOCATOR_TABLE_CELL:
@@ -465,6 +492,8 @@ class ReviewPipeline:
                 source.update(self.query.cell_labels(loc))
             if loc.pageNo and (pos := self.table_positions.get((loc.pageNo,loc.tableNo))):
                 source["indexLineNo"] = pos
+        if getattr(loc,"figureBlock",0):
+            source["figureBlock"] = loc.figureBlock
         if loc.figureNo:
             source["figureNo"] = loc.figureNo
             if loc.figureLabel:
@@ -475,6 +504,7 @@ class ReviewPipeline:
 
     def aggregate(self, results, coverage):
         """Project the AI's actual references; never alter its meaning or severity."""
+        from .review_decisions import rebind_calculation_anchors
         if any(item.get("direction") != "semantic" for item in results):
             raise ValueError("检测到不同版本的审查记录，请保留原轮并重新审查。")
         if self.materials:
@@ -482,6 +512,7 @@ class ReviewPipeline:
             coverage["materials"] = self.materials.stats
         for result in results:
             for finding in result.get("findings", []):
-                for source in [finding["source"], *finding.get("related", [])]:
-                    self._attach_location(source)
+                with rebind_calculation_anchors(finding):
+                    for source in [finding["source"], *finding.get("related", [])]:
+                        self._attach_location(source)
         return aggregate_review(results, coverage=coverage, locator_query=self.query)

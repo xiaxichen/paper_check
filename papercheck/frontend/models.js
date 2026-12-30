@@ -90,7 +90,8 @@ function reviewPlan(source, item) {
 // Queued/interrupted rounds keep the exact scope and budget of their original submission.
 function savedPlan(task) {
   return {modelCallLimit: task.modelCallLimit ?? task.coverage?.modelCallLimit ?? task.coverage?.pdfVision?.limit,
-    pdfVision: task.pdfVision === true, thinkingMode:task.thinkingMode};
+    pdfVision: task.pdfVision === true, thinkingMode:task.thinkingMode, materialOcr:task.materialOcr === true,
+    wordImageText:task.wordImageText === true};
 }
 
 function matchesPlan(task, plan) {
@@ -100,7 +101,7 @@ function matchesPlan(task, plan) {
 
 const fullReviewCost = "按实际内容安排请求。长稿、读图和自动补查可能增加费用，审查期间可暂停。";
 
-function transferNotice(action, item, plan, materials) {
+function transferNotice(action, item, plan, materials, primary = "") {
   const target = (item.remote ? "外部服务 " : "本机服务 ") + [item.host,item.model].filter(Boolean).join(" · ");
   const mode = "thinkingMode" in plan ? plan : {thinkingMode:item.thinkingMode || "service"};
   const thinking = thinkingLabel(mode) + (mode.thinkingMode === "enabled" ? "，可能增加耗时和用量。" : "。");
@@ -108,8 +109,12 @@ function transferNotice(action, item, plan, materials) {
   const refs = materials?.files?.some(f => f.path !== materials.main) ?? Boolean(materials);
   if (plan.modelCallLimit === "all") {
     const source = refs ? "主报告和所选佐证" : "本稿";
+    const scan = plan.materialOcr ?? materials?.files?.some(f => f.path !== materials.main && /\.pdf$/i.test(f.path));
+    const word = plan.wordImageText ?? /\.docx?$/i.test(primary || materials?.main || "");
+    const local = [word && "Word 主稿内嵌图",scan && "佐证扫描页"].filter(Boolean);
+    const scanNotice = local.length ? "若清点列出" + local.join("或") + "，本机识别后只发送可辨文字。" : "";
     return action + "，将把" + source + "在确认范围内的全部可读文字和数值按需分批发送至" + target + "。" +
-      images + thinking + fullReviewCost;
+      images + scanNotice + thinking + fullReviewCost;
   }
   const limit = Number.isSafeInteger(plan.modelCallLimit) ? "本轮最多请求 " + plan.modelCallLimit + " 次（含自动重试）。" :
     "用量按原任务设置执行。";
@@ -120,7 +125,9 @@ function transferNotice(action, item, plan, materials) {
 function materialNotice(plans) {
   if (!hasModel()) return "材料已在本机预览。请" + modelSetupAction() + "，再核对每份报告的佐证和发送范围。";
   return transferNotice("核对清单并确认 " + plans.length + " 份报告后",profile,
-    {modelCallLimit:"all",pdfVision:plans.some(p => p.pdfVision)},plans.some(p => p.references.length));
+    {modelCallLimit:"all",pdfVision:plans.some(p => p.pdfVision),
+      wordImageText:plans.some(p => /\.docx?$/i.test(p.main)),
+      materialOcr:plans.some(p => p.references.some(path=>/\.pdf$/i.test(path)))},plans.some(p => p.references.length));
 }
 
 function renderResumeTarget() {
@@ -163,7 +170,7 @@ function renderModelState() {
   const shortcut = materials?.enabled && !materials.catalog && active && ready;
   $("pending-note").textContent = (shortcut ? (materials.single ? "开始审查时将同时提交本稿。" :
     "开始审查时只提交本轮报告和勾选的佐证。") : "") + (materials && ready && !materials.single ? materialNotice(plans) : active
-    ? transferNotice("核对清单并确认后", profile, plan)
+    ? transferNotice("核对清单并确认后", profile, plan,null,pendingFile?.originalName || pendingFile?.name)
     : (materials?.enabled ? "验证模型后，确认送审范围后才会发送稿件内容。" :
       "选中的文件仅暂存在当前窗口。验证模型后，确认送审范围后才会发送稿件内容。")) +
       (materials?.comparison && ready && MaterialReview.comparisonReady(materials) ?
@@ -183,7 +190,7 @@ function renderRetryTarget(confirming = false) {
   label.hidden = !task || task.status !== "failed";
   label.textContent = active
     ? (changed ? "重试将切换配置。" : "") + "重试目标为 " + profile.model + " · 配置 " +
-      state.modelConfigId.slice(-6) + "。" + transferNotice("重试前核对清单并确认后", profile, plan, task?.materials) +
+      state.modelConfigId.slice(-6) + "。" + transferNotice("重试前核对清单并确认后", profile, plan, task?.materials,task?.originalName) +
       (retryConfirmation ? "请核对发送范围和服务地址。" : "")
     : "请先在模型设置中选用重试所需的模型。";
   label.classList.toggle("target-differs", Boolean(changed));
@@ -530,7 +537,7 @@ function updateRecheckNotice() {
   $("btn-recheck-confirm").disabled = !item;
   $("recheck-note").classList.toggle("vision-notice", Boolean(plan.pdfVision));
   $("recheck-note").textContent = item
-    ? transferNotice("复审前核对清单并确认后", item, plan, recheckAnchor?.materials) + "确认后选用该模型，连接验证可能另行计费。本轮另存，原清单保留。"
+    ? transferNotice("复审前核对清单并确认后", item, plan, recheckAnchor?.materials,recheckAnchor?.originalName) + "确认后选用该模型，连接验证可能另行计费。本轮另存，原清单保留。"
     : "请先添加可用的模型，历史清单仍可离线查看。";
 }
 

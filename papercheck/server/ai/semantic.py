@@ -129,8 +129,56 @@ def _check_reason(reason, *, full=True):
     return safe_text(reason)
 
 
+def _quote_start(text, quote, ref):
+    """Resolve one physical occurrence. Never silently move an invalid offset."""
+    first = text.find(quote)
+    if first < 0:
+        raise EvidenceError("quote")
+    start = first
+    if "occurrence" in ref:
+        ordinal = ref["occurrence"]
+        if type(ordinal) is not int or not 1 <= ordinal <= len(text):
+            raise EvidenceError("location")
+        for _ in range(ordinal - 1):
+            start = text.find(quote, start + len(quote))
+            if start < 0:
+                raise EvidenceError("location")
+    if "offset" in ref:
+        pos = ref["offset"]
+        if (type(pos) is not int or not 0 <= pos < len(text) or
+                not text.startswith(quote,pos) or ("occurrence" in ref and pos != start)):
+            raise EvidenceError("location")
+        start = pos
+    elif "occurrence" not in ref and text.find(quote, first + 1) >= 0:
+        raise EvidenceError("location")
+    return start
+
+
+def _numeric_span(text, quote, offset):
+    if any(c.isdigit() for c in quote):
+        start = offset + len(quote) - len(quote.lstrip())
+        if not _intact_occurrence(quote.strip(),text,start):
+            raise EvidenceError("number")
+
+
+def _source_span(ref, unit, text, quote):
+    start = _quote_start(text, quote, ref)
+    if text != unit.text:
+        span = getattr(unit,"fragment_ranges",{}).get(ref["id"])
+        if span and unit.text[span[0]:span[1]] == text:
+            start += span[0]
+        else:
+            # A very small context window may carry an excerpt instead of a
+            # full fragment. It must identify a unique place in that fragment.
+            a,b = span or (0,len(unit.text))
+            parent = unit.text[a:b]
+            start += a + _quote_start(parent,text,{})
+    _numeric_span(unit.text,quote,start)
+    return start
+
+
 def _evidence(ref: dict, batch: _Batch, *, full=True) -> dict:
-    """Accept a contiguous quote at its indicated source and, for tables, one physical cell."""
+    """Bind a text span or physical cell to exactly this authorized fragment."""
     if not isinstance(ref, dict) or not isinstance(ref.get("id"), str) or ref["id"] not in batch:
         raise EvidenceError("invalid")
     unit, text = batch[ref["id"]]
@@ -138,8 +186,9 @@ def _evidence(ref: dict, batch: _Batch, *, full=True) -> dict:
     if not isinstance(quote, str) or not quote.strip() or quote not in text:
         raise EvidenceError("quote")
     _check_safe_text(quote)
+    page = getattr(unit,"source_page",0) if unit.kind=="material" else unit.page
     for key in ("page", "pageNo"):
-        if key in ref and (type(ref[key]) is not int or ref[key] != unit.page):
+        if key in ref and (type(ref[key]) is not int or ref[key] != page):
             raise EvidenceError("coordinate")
     for key in ("line", "lineNo"):
         if key in ref and (type(ref[key]) is not int or not unit.line_start <= ref[key] <= unit.line_end):
@@ -148,11 +197,7 @@ def _evidence(ref: dict, batch: _Batch, *, full=True) -> dict:
     if not unit.cells:
         if "column" in ref:
             raise EvidenceError("column")
-        if any(c.isdigit() for c in quote) and (
-                not _intact_number(quote.strip(), text) or not _intact_number(quote.strip(), unit.text)):
-            raise EvidenceError("number")
-        if text.count(quote) == 1 and unit.text.count(quote) == 1:
-            source["offset"] = unit.text.index(quote)
+        source["offset"] = _source_span(ref,unit,text,quote)
         if unit.unit_id.startswith("loc-pdf-visual-"):
             source.update(extractedBy="vision", lineNumberReliable=False, locator="page_line")
             source.pop("line", None)
@@ -162,17 +207,35 @@ def _evidence(ref: dict, batch: _Batch, *, full=True) -> dict:
     if "column" in ref and (type(column) is not int or column < 1):
         raise EvidenceError("column")
     matches = []
+    span = getattr(unit,"fragment_ranges",{}).get(ref["id"])
+    # A shortened context can be only one selected quote from a long row.
+    # Its visible range, not the whole document or full parent fragment,
+    # determines which physical cell may support a claim.
+    if text != unit.text:
+        a,b = span or (0,len(unit.text))
+        if unit.text[a:b] != text:
+            a += _quote_start(unit.text[a:b],text,{})
+            span = (a,a+len(text))
     for uid, value in unit.cells:
         if quote not in value or uid not in unit.cell_positions:
             continue
         if column is not None and unit.cell_positions[uid][1] + 1 != column:
             continue
-        if any(c.isdigit() for c in quote) and not _intact_number(quote.strip(), value):
-            continue
-        matches.append(uid)
+        if span and span!=(0,len(unit.text)):
+            bounds = getattr(unit,"cell_ranges",{}).get(uid)
+            if not bounds or bounds[0]>=span[1] or bounds[1]<=span[0]:
+                continue
+        matches.append((uid,value))
     if len(matches) != 1:
         raise EvidenceError("column")
-    source.update(unitId=matches[0], locator="material" if unit.kind == "material" else "table_cell")
+    uid,value=matches[0]
+    start = _quote_start(value,quote,ref)
+    if span and span!=(0,len(unit.text)):
+        base = unit.cell_ranges[uid][0]
+        if not (span[0] <= base + start and base + start + len(quote) <= span[1]):
+            raise EvidenceError("column")
+    _numeric_span(value,quote,start)
+    source.update(unitId=uid, locator="material" if unit.kind == "material" else "table_cell",offset=start)
     return source
 
 
@@ -183,14 +246,17 @@ def _strings(value):
 
 
 def _references(rows):
-    fields = ("kind", "title", "version", "section", "relevance")
-    if not isinstance(rows, list):
+    # A free-form citation may help the reviewer find a source later. Only
+    # references_for() may provide a verified kind, link, label or source ID.
+    fields = ("title", "version", "section", "relevance")
+    if not isinstance(rows, list) or len(rows) > 16:
         raise EvidenceError("invalid")
     out = []
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("title"), str) or not row["title"].strip():
             raise EvidenceError("invalid")
-        out.append({k: safe_text(row[k]) if row.get(k) else "" for k in fields})
+        item = {k: safe_text(row[k], limit=1200) if row.get(k) else "" for k in fields}
+        out.append(dict(item, kind="model", label="模型提及，出处待核"))
     return out
 
 
@@ -218,6 +284,9 @@ def _question(row, evidence):
         for key in ("page", "pageNo", "line", "lineNo", "column"):
             if type(ref.get(key)) is int and 0 < ref[key] <= 2**31:
                 item[key] = ref[key]
+        for key in ("offset","occurrence"):
+            if type(ref.get(key)) is int and 0 <= ref[key] < 2**31:
+                item[key] = ref[key]
         if item:
             refs.append(item)
     if refs:
@@ -242,7 +311,9 @@ def _candidate(row: dict, batch: _Batch, local_id: str, *, visual=None) -> dict:
     reference_ids = _strings(row.get("referenceIds", []))
     if any(key not in REFERENCES for key in reference_ids):
         raise EvidenceError("reference")
-    references = [dict(REFERENCES[key], referenceId=key) for key in reference_ids]
+    from .clinical_review import selected_skills
+    from .guidance import references_for
+    references = references_for(reference_ids)
     references.extend(_references(row.get("references", [])))
     finding = make_finding(
         direction="semantic", local_id=local_id,
@@ -254,6 +325,16 @@ def _candidate(row: dict, batch: _Batch, local_id: str, *, visual=None) -> dict:
         model_consult="vision-review" if is_image else "model-review",
     )
     finding.update(directions=["semantic"], originalIds=[local_id], mergedCount=1)
+    if selected := selected_skills(row.get("skillIds")):
+        finding["skillIds"] = selected
+    rationale = row.get("reviewBasis")
+    if isinstance(rationale,dict):
+        notes={}
+        for key in ("criterion","alternative","limitation"):
+            if rationale.get(key):
+                notes[key] = safe_text(rationale[key],limit=1200)
+        if notes:
+            finding["reviewBasis"]=notes
     return finding
 
 
@@ -387,7 +468,8 @@ def verify_candidates(findings, batch: _Batch, context: _Batch, *, number=1, rec
                 raise EvidenceError("merge")
             calculation_keys = row.get("calculationIds", [])
             if (not isinstance(calculation_keys, list)
-                    or any(not isinstance(k, str) or k not in calculation_ids for k in calculation_keys)):
+                    or any(not isinstance(k, str) or (k not in calculation_ids and (target, k) not in calculation_ids)
+                           for k in calculation_keys) or len(set(calculation_keys)) != len(calculation_keys)):
                 raise EvidenceError("calculation")
             if target:
                 finding["targetId"] = target

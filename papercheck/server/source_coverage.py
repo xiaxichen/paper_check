@@ -9,6 +9,7 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import sys
 from zipfile import ZipFile
 
 from lxml import etree
@@ -37,7 +38,10 @@ def source_id(path: str, location: str) -> str:
 
 
 class _Inventory:
-    def __init__(self, include_hidden):
+    def __init__(self, include_hidden, word_tables_version=2, material_ocr=False, word_image_text=False):
+        self.word_tables_version = word_tables_version
+        self.material_ocr = material_ocr is True
+        self.word_image_text = word_image_text is True and word_tables_version == 2 and sys.platform == "darwin"
         self.scope = {"files": [], "gaps": [], "excluded": [], "warnings": [],
                       "known": True, "includeHidden": include_hidden is True}
         self.remaining = 96 * 1024**2
@@ -107,8 +111,12 @@ class _Inventory:
             self.note(where, "空白位置已排除。", "excluded")
 
     def word(self, package):
-        visibility = WordScope(package)
-        para = 0
+        from .word_tables import WordTables
+        from .word_images import ImagePairs
+        visibility = WordScope(package,word_tables_version=self.word_tables_version)
+        nested = WordTables(visibility) if self.word_tables_version == 2 else None
+        pictures = ImagePairs() if self.word_image_text and self.file["role"] == "main" else None
+        para = table_no = 0
         self.position = "Word 正文"
         if package.getinfo("word/document.xml").file_size > mr.MAX_XML_BYTES:
             raise mr._Limit("Word 正文超过本机读取上限，范围未知。")
@@ -121,17 +129,28 @@ class _Inventory:
                 parent = node.getparent()
                 if parent is None or parent.tag != _W + "body":
                     continue
+                if pictures and node.tag != _W + "p":
+                    pictures.barrier()
                 if node.tag == _W + "p":
                     para += 1
                     self.word_block(visibility, node, f"第 {para} 段")
+                    if pictures:
+                        pictures.paragraph(node, para)
                 elif node.tag == _W + "tbl":
-                    title = f"表 {len(self.file['tables']) + 1}"
+                    table_no += 1
+                    title = f"表 {table_no}"
                     self.file["tables"].append(title)
                     row = 0
                     for child in node:
                         if child.tag == _W + "tr":
                             row += 1
-                            self.word_block(visibility, child, f"{title} 第 {row} 行")
+                            if nested is None:
+                                self.word_block(visibility, child, f"{title} 第 {row} 行")
+                            else:
+                                for entry in nested.rows(child,table_no,row):
+                                    if entry.address.parent and entry.number == 1:
+                                        self.file["tables"].append(entry.address.path)
+                                    self.word_row(entry)
                         elif has_text(child):
                             self.note(title, "表内存在未展开的修订或内容控件，请人工核对。")
                 elif node.tag != _W + "sectPr" and not bookmark_anchor(node):
@@ -141,6 +160,20 @@ class _Inventory:
                     del parent[0]
             if not body:
                 self.unknown("Word 正文结构缺失，范围未知。")
+        if pictures:
+            try:
+                targets = list(pictures.targets(package).values())
+            except Exception:
+                self.note("Word 正文", "图像与题注的关联无法确认，本轮跳过图中文字。")
+                targets = []
+            if targets:
+                self.file["imageTextParagraphs"] = [t["paragraphNo"] for t in targets]
+                self.file["imageTextTargets"] = [{k:v for k,v in t.items() if k != "rid"} for t in targets]
+                self.note("Word 正文", "将对位置明确的内嵌图片做本机文字识别。无固定图题时按段号标记。仅送审可靠文字，原图及图形关系请对照原件。", "warnings")
+        if visibility.linearized:
+            labels = sorted(visibility.linearized)
+            self.file["linearized"] = labels
+            self.note("Word 正文", "、".join(labels)+"已按可见内容线性转录。符号、排版和浮动位置请对照原件。", "warnings")
         material = self.file["role"] == "material"
         for location, reason, excluded in word_extras(package, material=material):
             self.note(location, reason, "excluded" if excluded else "gaps")
@@ -152,6 +185,18 @@ class _Inventory:
                 self.word_block(visibility, note, f"脚注 {number + 1}")
                 if has_text(note):
                     number += 1
+
+    def word_row(self, entry):
+        self.position = where = entry.location
+        for reason in entry.gaps:
+            self.note(where, reason)
+        for reason in entry.excluded:
+            self.note(where, reason, "excluded")
+        cells = [f"{where} 第 {col} 列" for col, tc in entry.cells if has_text(tc)]
+        if cells:
+            self.add(where,cells)
+        elif not entry.gaps and not entry.excluded:
+            self.note(where, "空白位置已排除。", "excluded")
 
     def spreadsheet(self, package):
         self.position = "工作簿目录"
@@ -272,25 +317,33 @@ class _Inventory:
                 self.note(where, "可见单元格均为空白，已排除。", "excluded")
 
     def pdf(self, source):
+        from .material_ocr import eligible_image
+        from .pdf_visible import annotated, content_page
         with _RENDER_LOCK, pymupdf.open(stream=source.read(), filetype="pdf") as doc:
             if not doc.is_pdf or doc.needs_pass or not doc.page_count:
                 self.unknown("PDF 加密、空白或损坏，页数未知。")
                 return
-            for page in doc:
-                location = f"第 {page.number + 1} 页"
+            material = self.file["role"] == "material"
+            scans = material and self.material_ocr and self.word_tables_version == 2 and sys.platform == "darwin"
+            for number in range(doc.page_count):
+                location = f"第 {number + 1} 页"
                 self.add(location)
-                from .pdf_visible import annotated
-                if annotated(doc,page.number):
+                if annotated(doc, number):
                     self.note(location, "批注和链接目标已排除。", "excluded")
-                if page.get_images():
-                    material = self.file["role"] == "material"
+                page = content_page(doc, number) if scans else doc[number]
+                visible = scans and eligible_image(page)
+                if visible and not page.get_text("text").strip():
+                    self.file.setdefault("ocrPages", []).append(number + 1)
+                    self.note(location, "佐证扫描页将在本机识别，仅送审可辨文字。原图、曲线及文字存疑处请核对原页。",
+                              "warnings")
+                elif visible or page.get_images():
                     self.note(location, "佐证仅提取文本层，页内图片待核对。" if material else
                               "页面含图片，页图外发按本轮图文选项执行。", "gaps" if material else "warnings")
 
 
-def preflight(sources, *, include_hidden=False):
+def preflight(sources, *, include_hidden=False, word_tables_version=2, material_ocr=False, word_image_text=False):
     """Inspect only selected snapshots. The first pair is the main document."""
-    inventory = _Inventory(include_hidden)
+    inventory = _Inventory(include_hidden, word_tables_version, material_ocr, word_image_text)
     for file, path in sources:
         inventory.start(str(path))
         try:
@@ -364,6 +417,11 @@ def reconcile(scope, pipe):
     for visual in visual_gaps:
         missing(main, visual["location"], visual["reason"])
     drawings = set(scope["files"][0].get("figureParagraphs", ()))
+    pairs = {(item["paragraphNo"], item["captionParagraphNo"], item["imageSha256"])
+             for item in scope["files"][0].get("imageTextTargets", ())}
+    reviewed = {(item["figureNo"], item["paragraphNo"]): item
+                for item in getattr(pipe.query.index, "coverage", {}).get("wordImageRecords", ())
+                if (item["paragraphNo"], item["captionParagraphNo"], item["imageSha256"]) in pairs}
     for unit in pipe.doc.units:
         if unit.unread or not unit.text.strip():
             continue
@@ -374,7 +432,13 @@ def reconcile(scope, pipe):
         elif loc is not None and loc.zone == "figure":
             paragraph = f"第 {loc.paragraphNo} 段"
             where = paragraph + " · 图内文字"
-            if paragraph not in drawings or not loc.axis:
+            block = getattr(loc, "figureBlock", 0)
+            allowed = bool(loc.axis)
+            if block:
+                record = reviewed.get((loc.figureNo, loc.paragraphNo))
+                allowed = bool(record and record["paragraphNo"] == loc.paragraphNo and 0 < block <= record["blocks"])
+                where = f"{where}块 {block}"
+            if paragraph not in drawings or not allowed:
                 missing(main, where, "图内文字与已选可见段落未匹配，已暂停发送此处。")
                 continue
             # Model labels need a source separate from body text in the same
@@ -386,7 +450,8 @@ def reconcile(scope, pipe):
                 scope["files"][0]["rows"] += 1
                 inventory[key] = item
         elif unit.table_key and loc is not None and loc.row is not None:
-            where = f"表 {unit.table_key[1]} 第 {loc.row+1} 行"
+            title = getattr(loc, "tablePath", "") or f"表 {unit.table_key[1]}"
+            where = f"{title} 第 {loc.row+1} 行"
             for key, value in unit.cells:
                 cell = pipe.query.index.get_unit(key)
                 if cell is not None and cell.col is not None and value.strip():
@@ -401,7 +466,12 @@ def reconcile(scope, pipe):
         if key := admitted(main, where, cells):
             indices[unit.unit_id] = key
     if pipe.materials is not None:
+        scan_pages = {f["path"]: set(f.get("ocrPages", ())) for f in scope["files"][1:]}
         for path, row in pipe.materials.row_map.values():
+            if row.get("source") == "ocr" and row.get("pageNo") not in scan_pages.get(path, ()):
+                row["sourceId"] = ""
+                missing(path, row["location"], "本页扫描文字未列入清点范围，已暂停发送。")
+                continue
             cells = {c["location"] for c in row["cells"]}
             row["sourceId"] = admitted(path, row["location"], cells, row.get("headerLocation"))
         for issue in pipe.materials.stats.get("issues", []):

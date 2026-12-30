@@ -1131,7 +1131,7 @@
         <button id="btn-same-api" type="button" class="tinted" hidden><svg class="icon" aria-hidden="true"><use href="#i-add"/></svg>使用此 API 添加其他模型</button>
         <details id="review-budget">
           <summary>送审范围与用量</summary>
-          <p class="hint">每轮先在本机清点。确认后，主稿和对应佐证在所选范围内的全部可读文字、数值将发给选定模型。图文审查会发送当前 PDF 各页图像与已选文字。</p>
+          <p class="hint">每轮先在本机清点。确认后，所选主稿和佐证的可读文字、数值会发给模型。Word 内嵌图、PDF 佐证扫描页仅发送本机识别的文字。图文审查会发送 PDF 主稿各页图像。</p>
           <p class="hint">按实际内容安排请求。长稿、读图和自动补查可能增加费用，审查期间可暂停。具体发送记录可在清单的「覆盖明细」中查看。</p>
         </details>
         <p class="hint" id="model-notice">验证可能发送一条简短测试消息并计费。连接测试不含稿件内容。</p>
@@ -1220,6 +1220,7 @@
       <p id="skill-limit"></p>
       <p id="skill-note" class="notice" hidden></p>
       <button id="btn-skill-filter" type="button" class="primary" hidden>查看相关意见</button>
+      <div id="skill-readings" hidden></div>
     </section>
   </div>
   <p id="skills-footnote" class="hint"></p>

@@ -36,7 +36,7 @@ const ReviewInspection = (() => {
     const directions = candidate || aiOnly ? ["semantic"] : (raw.length ? raw : [item.direction])
       .filter(d => d === "semantic" || (/^AI\d{2}$/.test(d) && d !== "AI07"));
     const skills = list(coverage.reviewSkills?.skills).filter(s =>
-      text(s?.name) && list(s.directions).some(d => directions.includes(d)));
+      text(s?.name) && belongsToSkill(item,s,directions));
     const ai = directions.includes("semantic");
     const label = ai ? (directions.length > 1 ? "本机规则与 AI 共同命中" : "AI 复核") :
       directions.length ? "本机规则" : "来源未记录";
@@ -163,18 +163,43 @@ const ReviewInspection = (() => {
     });
   }
 
+  function operandLink(view,operand) {
+    if (!operand.locationId || !operand.quote) return null;
+    const matches = [];
+    view.refs.forEach((ref,i)=>{
+      if (ref.unitId === operand.locationId && ref.excerpt === operand.quote &&
+          (operand.quoteOffset == null || ref.offset === operand.quoteOffset)) matches.push(i);
+    });
+    if (matches.length !== 1) return null;
+    const index = matches[0];
+    return {id:index+1,position:formatSource(view.refs[index]),open:button=>{
+      if (view !== current || !belongs(view)) return close();
+      view.chat.source("",index+1,button);
+    }};
+  }
+
   function why(view) {
     const {item,candidate,label} = view;
     section(candidate ? "候选意见" : "本轮判断",[text(item.reason) || "本轮未保存判断说明。"],"inspect-summary");
     if (candidate) section("待核原因",[item.checkReason]);
+    for (const [field,title] of Object.entries({criterion:"比较口径",alternative:"其他解释与反证",limitation:"尚需核实"})) {
+      const part = text(item.reviewBasis?.[field]);
+      if (part) section(title,[part]);
+    }
+    if (item.calculations?.length) {
+      const record = section("本条复算");
+      for (const calc of item.calculations) record.append(calculationCard(calc,input=>operandLink(view,input)));
+    }
     const rules = view.aiOnly ? [] : strings([...list(item.ruleIds),item.ruleId]);
+    const methods = view.skills.filter(clinicalCard).map(s=>s.name);
     section("判断来源",[join([label, !candidate && item.severity]),
+      methods.length && "本条关联方法 · " + methods.join("、"),
       rules.length && "规则编号 " + rules.join("、"),
       !candidate && TIER_NAMES[item.minTier] && "从" + TIER_NAMES[item.minTier] + "档起显示"]);
     for (const ref of list(item.references)) {
       if (!text(ref?.title)) continue;
-      section(ref.kind === "domestic" ? "国内依据" : ref.kind === "international" ? "国际补充依据" : "引用依据",
-        [join([ref.title,ref.version,ref.section]),ref.relevance]);
+      const block = section(referenceLabel(ref),[referenceText(ref),ref.relevance]);
+      for (const url of referenceSources(ref)) block.append(node("small",url,"inspect-source-url"));
     }
     if (list(item.unverifiedEvidence).length) section("回查提示",["本条有证据待核实，请对照本轮原文。"],"inspect-warning");
     el("content").append(actionButton("对照 " + view.refs.length + " 处原文","tinted inspect-why-source",() => display("evidence")));
@@ -203,6 +228,11 @@ const ReviewInspection = (() => {
       range.push("已完成 " + coverage.completedUnits + " / " + coverage.totalUnits + " 个检查单元");
     }
     if (coverage.materials) range.push(materialSummary(task));
+    range.push(...wordImageNotes(coverage.wordImageRecords));
+    for (const file of list(coverage.materials?.files)) if (file.ocr)
+      range.push(join([file.path,...scanNotes(file.ocr)]));
+    for (const file of list(coverage.fullReview?.files)) if (file.linearized?.length)
+      range.push(join([file.path,file.linearized.join("、") + "转为顺序文字，符号和版式请对照原件。"]));
     section("整份报告的记录",range.length ? range : ["本轮缺少范围统计。"]);
     const gaps = reviewGaps(task);
     if (ProgressView.limited(task) || gaps.length) {

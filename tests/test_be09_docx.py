@@ -314,13 +314,16 @@ class DualExportConsistencyTestCase(_ExportFixtureMixin, unittest.TestCase):
         self.assertEqual(x_scope[1:] if x_scope.startswith("'") else x_scope, d_scope)
 
     def test_references_labels_consistent(self):
-        """依据列 references 标注（国际补充依据/国内依据）双格式一致。"""
+        """历史未绑定出处标注在两种格式中一致。"""
         xlsx_path, docx_path = self._export_both("strict")
         ws = load_workbook(str(xlsx_path)).active
         doc = Document(str(docx_path))
         x_refs = str(ws.cell(row=14, column=7).value)
         d_refs = self._docx_data_rows(doc)[4][6]
-        self.assertIn("国际补充依据", d_refs)
+        # This archived synthetic fixture provides titles but no resolved
+        # reference IDs. Keep both titles while marking their provenance.
+        self.assertNotIn("国际补充依据", d_refs)
+        self.assertEqual(d_refs.count("出处待核"), 2)
         self.assertIn("某国际人群药代动力学报告指南", d_refs)
         self.assertIn("某国际生理药代动力学报告指南", d_refs)
         self.assertEqual(x_refs[1:] if x_refs.startswith("'") else x_refs, d_refs)

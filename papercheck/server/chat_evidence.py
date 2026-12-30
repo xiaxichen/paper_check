@@ -7,11 +7,14 @@ from __future__ import annotations
 
 from base64 import b64encode
 from dataclasses import dataclass, replace
-from decimal import Decimal, DecimalException, localcontext
+from decimal import DecimalException
 from hashlib import sha256
 from pathlib import Path
 import re
 
+from .ai.review_lookup import Selector, _sheet, _text as checked_term
+from .ai.verified_math import InvalidCalculation
+from .chat_math import calculate
 from .local_files import check_id, local_path
 from .material_batches import _digest, _reference_name
 from .material_read import read_material
@@ -149,31 +152,33 @@ def _positive(x, *, zero=False):
     return type(x) is int and (0 if zero else 1) <= x <= 10_000_000
 
 
-def _calculate(command):
-    if set(command) != {"op", "operation", "numbers"}:
-        raise Unavailable("请提供运算类型和数值列表。")
-    op, numbers = command["operation"], command["numbers"]
-    if (not isinstance(numbers, list) or not 1 <= len(numbers) <= 100 or
-            not all(re.fullmatch(r"[-+]?\d{1,20}(?:\.\d{1,20})?", str(x)) for x in numbers)):
-        raise Unavailable("请提供 1 至 100 个有限十进制数。")
-    with localcontext() as ctx:
-        ctx.prec = 40
-        nums = list(map(lambda x: Decimal(str(x)), numbers))
-        if op == "sum":
-            value, label = sum(nums), "求和"
-        elif op == "mean":
-            value, label = sum(nums) / len(nums), "平均值"
-        elif len(nums) == 2 and op in ("multiply", "subtract", "divide", "percent"):
-            a, b = nums
-            label = {"multiply": "乘积", "subtract": "相减", "divide": "相除", "percent": "百分比"}[op]
-            if op in ("divide", "percent") and not b:
-                raise Unavailable("分母为零，请核对参与计算的数值。")
-            value = (a * b if op == "multiply" else a - b if op == "subtract"
-                     else a / b * (100 if op == "percent" else 1))
-        else:
-            raise Unavailable("请核对运算类型和数值个数。")
-    text = format(value, "f") + ("%" if op == "percent" else "")
-    return {"result": text}, f"已计算{label}（{'、'.join(map(str, nums))}）= {text}"
+def _raw_cell(row, position):
+    """Preserve a raw cell address even when the row has exactly this address."""
+    if row.file and row.cells and position==row.position:
+        text = next((v for cell,v in row.cells if cell==position), None)
+        if text is not None:
+            return Row(row.file, position, text, page=row.page)
+    return row
+
+
+def _window(text, limit, begin=None, end=None):
+    """Bound local display around the exact quote, preserving Unicode offsets.
+
+    Never select a similar earlier phrase. Full excerpts remain available
+    above the window, even for an exceptionally long single quotation.
+    """
+    if begin is None or end is None or not 0 <= begin < end <= len(text):
+        return text if len(text)<=limit else text[:limit-1]+"…", {}
+    width = min(limit, max(640, end-begin+240))
+    if len(text)<=width:
+        return text, {"focusStart":begin, "focusEnd":end}
+    width -= 2
+    start = max(0, min(len(text)-width, begin-max(0,min(120,(width-(end-begin))//2))))
+    stop = min(len(text),start+width)
+    prefix = "…" if start else ""
+    view = prefix+text[start:stop]+("…" if stop<len(text) else "")
+    return view, {"focusStart":begin-start+len(prefix),
+                  "focusEnd":min(stop,end)-start+len(prefix)}
 
 
 class Evidence:
@@ -287,7 +292,10 @@ class Evidence:
             _verify_file(file, entry, collect=False)
             # DOCX evidence always goes through the current WordScope reader.
             # includeHidden is an Excel-only selection, even in a legacy round.
-            doc = read_material(file, entry["path"], include_hidden=(
+            from .material_ocr import frozen_ocr
+            from .word_tables import bound_version
+            doc = read_material(file, entry["path"], word_tables_version=bound_version(self.task),
+                pdf_ocr=frozen_ocr(self.store, self.task, entry, self.stamps, _file_stamp), include_hidden=(
                 not self.visible_cells_only and entry["path"].lower().endswith(".xlsx") and self.task.get("fullReview") is True
                 and self.task.get("includeHidden") is True))
             _check(before == _file_stamp(file))
@@ -449,84 +457,162 @@ class Evidence:
             issues.append("首批已附 12 处原文，其余请按需回查。")
         return {"sources": sources, "gaps": issues}
 
+    def _unique_paragraphs(self, pairs, focus=None):
+        """A Word appendix heading may have both chapter and appendix anchors.
+
+        Count a verified physical paragraph once, preferring a focused alias.
+        Identical strings at distinct paragraphs remain independently readable.
+        """
+        def key(row):
+            if not row.file and self.anchors.word and row.location not in self.anchors.visual:
+                paragraph = self.anchors.ordinal.get(row.location)
+                if paragraph:
+                    return paragraph, row.text
+            return None
+        seen = {key(self.rows[0][focus])} if focus is not None else set()
+        for i, row in pairs:
+            physical = key(row)
+            if physical is not None:
+                if i != focus and physical in seen:
+                    continue
+                seen.add(physical)
+            yield i, row
+
     def _read(self, cmd):
         op = cmd["op"]
-        target = cmd.get("file", 0)
-        wanted = cmd.get("query", "")
-        page, section = cmd.get("page"), cmd.get("section")
-        offset, char = cmd.get("offset", 0), cmd.get("character", 0)
-        pos = cmd.get("position")
-        mode = {"read": "读取", "search": "检索", "near": "回查相邻内容"}
-        if op not in mode or cmd.keys() - {"op", "file", "query", "page", "section", "offset",
-                                           "citationId", "position", "character"}:
-            raise Unavailable("只支持读取、检索、回看相邻内容和计算。")
-        if (not _positive(offset, zero=True) or not _positive(char, zero=True) or
-                any(x is not None and not _positive(x) for x in (page, section)) or
-                not isinstance(wanted, str) or len(wanted) > 256 or op == "search" and not wanted.strip() or
-                pos is not None and (not isinstance(pos, str) or len(pos) > 512)):
-            raise Unavailable("请核对页码、章节、位置或检索文字。")
+        mode = {"read":"读取","search":"检索","near":"回查相邻内容"}
+        if (op not in mode or cmd.keys() - {"op","file","query","page","section","offset","limit",
+                "citationId","position","sheet","character","radius"} or
+                op!="near" and ("citationId" in cmd or "radius" in cmd) or
+                op=="near" and "position" in cmd):
+            raise Unavailable("只支持在所选文件、页、章节、工作表和引文附近查找。")
+        selector = Selector.parse(cmd)
+        target = selector.file if selector.file is not None else 0
+        wanted = checked_term(cmd["query"],256) if "query" in cmd else ""
+        page,section,sheet,pos = selector.page,selector.section,selector.sheet,selector.position
+        offset,char = cmd.get("offset",0),cmd.get("character",0)
+        radius,limit = cmd.get("radius",6),cmd.get("limit",_LIMIT)
+        if (not _positive(offset,zero=True) or not _positive(char,zero=True) or
+                not _positive(radius) or radius>6 or not _positive(limit) or limit>_LIMIT or
+                op=="search" and not wanted.strip()):
+            raise Unavailable("请核对页码、章节、位置、翻页起点或检索文字。")
         center = None
-        if op == "near":
-            cid = cmd.get("citationId")
+        if op=="near":
+            cid=cmd.get("citationId")
             if not _positive(cid) or cid not in self.catalogue:
                 raise Unavailable("请从本次已返回的引文选择相邻位置。")
             center, anchor = self.catalogue[cid]
-            target = anchor.file
-        rows = self._material(target)
-        if pos is not None:
-            pairs = [self._match(target, pos)]
+            if selector.file is not None and selector.file!=anchor.file:
+                raise Unavailable("请核对引文所属文件。")
+            target=anchor.file
+            if _sheet(anchor.position) and target:
+                if sheet and sheet!=_sheet(anchor.position):
+                    raise Unavailable("请在引文所属工作表查找相邻内容。")
+                sheet=_sheet(anchor.position)
+        rows=self._material(target)
+        if pos:
+            if not target and sum(row.position==pos for row in rows)>1:
+                raise Unavailable("该位置有多处内容，请先检索原文或指定引文编号。")
+            if sheet and "!" not in pos:
+                pos=sheet+"!"+pos.upper()
+            n,row=self._match(target,pos)
+            pairs=[(n,_raw_cell(row,pos))]
         elif center is not None:
-            start = max(0, center - 6)
-            pairs = enumerate(rows[start:center + 7], start)
+            start=max(0,center-radius)
+            pairs=enumerate(rows[start:center+radius+1],start)
         else:
-            pairs = enumerate(rows)
-        found, size, total = [], 0, 0
-        for n, row in pairs:
+            pairs=enumerate(rows)
+        if not target and self.anchors.word:
+            pairs=self._unique_paragraphs(pairs,center)
+        # Count matches, rather than rows, to distinguish repeated mentions
+        # inside a long paragraph. Keep exact Unicode offsets in returned text.
+        pattern=re.compile(re.escape(wanted),re.I) if wanted else None
+        found,matches=[],[]
+        size=total=emitted=0
+        for n,row in pairs:
             if self.stopped():
                 break
-            if page and page != row.page or section and section != row.section:
+            if (page and page!=row.page or section and section!=row.section or
+                    sheet and (not target or _sheet(row.position)!=sheet)):
                 continue
-            if wanted and wanted.casefold() not in (row.position + "\n" + row.text).casefold():
-                continue
-            if total >= offset and (len(found) >= _LIMIT or size >= _TEXT):
-                break
-            if total >= offset and char < len(row.text):
-                begin = char
-                if wanted and not begin:
-                    start_at = row.text.casefold().find(wanted.casefold())
-                    if start_at > 900:
-                        begin = start_at - 160
-                quote = self.quote(n, row, offset=begin)
-                size += len(quote["excerpt"])
-                found.append(quote)
-            total += 1
-        response = {"sources": found, "gaps": list(self.notes[target])}
-        if not found and page and not any(r.page == page for r in rows):
-            response["gaps"].append("本轮索引缺少所选页的可读文字。可改按章节、相邻原文或关键字回查。")
-        if len(found) >= _LIMIT or size >= _TEXT:
-            response["nextOffset"] = offset + len(found)
-        label = self.files[target]["name"]
-        qualifier = (" · 第 " + str(page) + " 页" if page else "") + (" · 第 " + str(section) + " 章" if section else "")
+            locations=pattern.finditer(row.text,char) if pattern else (None,)
+            for match in locations:
+                if (match is None and char>=len(row.text)) or self.stopped():
+                    break
+                total+=1
+                if total<=offset or emitted>=limit:
+                    continue
+                begin=char
+                if match is not None and match.end()>begin+1200:
+                    begin=max(char,match.start()-160)
+                width=min(1200,len(row.text)-begin)
+                if size+width>_TEXT:
+                    # End this page at its first omitted occurrence. Later
+                    # hits must be available at the next exact offset.
+                    limit=emitted
+                    continue
+                quote=self.quote(n,row,offset=begin,size=width)
+                if not found or quote["citationId"]!=found[-1]["citationId"]:
+                    size+=len(quote["excerpt"])
+                    found.append(quote)
+                if match is not None:
+                    matches.append({"citationId":quote["citationId"],"offset":match.start()-begin,
+                                    "length":match.end()-match.start()})
+                emitted+=1
+        response={"sources":found,"gaps":list(self.notes[target]),"offset":offset,
+                  "total":total,"more":offset+emitted<total}
+        if matches:
+            response["matches"]=matches
+        if not found:
+            if page and not any(r.page==page for r in rows):
+                response["gaps"].append("本轮索引缺少所选页的可读文字。可改按章节、相邻原文或关键字回查。")
+            else:
+                response["gaps"].append("本轮可读范围未找到对应片段，或已到查询末尾。")
+        if response["more"]:
+            response["nextOffset"]=offset+emitted
+        label=self.files[target]["name"]
+        qualifier=(" · 第 " + str(page) + " 页" if page else "") + (" · 第 " + str(section) + " 章" if section else "")
+        if sheet:
+            qualifier += " · " + sheet
         if wanted:
             qualifier += f" · “{wanted[:60]}”"
         if pos:
             qualifier += " · " + pos
-        return response, f"已{mode[op]} · {label}{qualifier} · 返回 {len(found)} 处"
+        return response, f"已{mode[op]} · {label}{qualifier} · 返回 {emitted} 处"
 
     def tool(self, command):
         self.check_model_scope()
         try:
-            if isinstance(command, dict):
-                return _calculate(command) if command.get("op") == "calculate" else self._read(command)
-        except Unavailable as exc:
-            return {"gap": str(exc)}, "回查受限 · " + str(exc)
+            if isinstance(command,dict):
+                if command.get("op")=="calculate":
+                    return calculate(self,command)
+                if command.get("op")=="clinical" and set(command)=={"op","skills"}:
+                    from .ai.clinical_review import selected_skills, skill_cards
+                    ids=command["skills"]
+                    cards=skill_cards(ids,budget=6000) if isinstance(ids,list) and 1<=len(ids)<=4 else []
+                    if not cards:
+                        raise Unavailable("请指定有效的专业审查方法。")
+                    prior=selected_skills(self.task.get("coverage",{}).get("clinicalSkills"))
+                    selected=[row["id"] for row in cards if row["id"] in prior]
+                    extra=[row["id"] for row in cards if row["id"] not in prior]
+                    return {"cards":cards,"usedInReview":selected,"supplementarySkills":extra,
+                            "note":"本次调阅供查证参考。补充卡片仅用于本次讨论，原审查记录保持原样。"}, (
+                            f"已调阅 {len(cards)} 份专业审查说明。" if not extra else
+                            f"已调阅 {len(cards)} 份专业审查说明，其中 {len(extra)} 份为本次补充。")
+                return self._read(command)
+        except (Unavailable,InvalidCalculation) as exc:
+            return {"gap":str(exc)}, "回查受限 · " + str(exc)
         except (DecimalException, ValueError, TypeError, KeyError, OverflowError):
             pass
-        warning = "工具参数无效，请按已公布的格式选择操作。"
-        return {"gap": warning}, warning
+        warning="工具参数无效，请按已公布的格式选择操作。"
+        return {"gap":warning},"回查受限 · "+warning
 
     def _page_image(self, row):
-        """Render the selected physical PDF page locally from its verified bytes."""
+        """Local evidence display only. Model requests use quote(), never view()."""
+        if not row.file and self.task.get("wordImageText") and row.location:
+            unit = self.query.index.get_unit(row.location)
+            if getattr(unit, "figureBlock", 0):
+                return b64encode(self.anchors.word_image(unit)).decode("ascii")
         import pymupdf
         from .material_read import _RENDER_LOCK
         entry = self.files[row.file]
@@ -541,6 +627,26 @@ class Evidence:
             pixels = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False, annots=False)
             return b64encode(pixels.tobytes("png")).decode("ascii")
 
+    def _context_area(self, row):
+        """Group the original owner rows, including cells reached by a short address."""
+        if row.file:
+            if row.cells:
+                sheet = _sheet(row.position)
+                if sheet:
+                    return "sheet", sheet
+                # The final row marker follows the complete Word nested table
+                # path, or the PDF page and table number.
+                return "material_table", row.position.rpartition(" 第 ")[0]
+            return "material_text", row.page
+        unit = self.query.index.get_unit(row.location)
+        if unit.kind == "table_cell":
+            return "table", unit.pageNo, unit.tableNo
+        if row.location in self.anchors.visual:
+            return "visual", *self.anchors.visual[row.location][:2]
+        if self.anchors.word:
+            return "text", row.section
+        return "pdf", row.page, unit.zone
+
     def view(self, *, source=None, original=None):
         if original is not None:
             n, row, begin, end = self.excerpt(original)
@@ -551,23 +657,46 @@ class Evidence:
                 n, row = self.original(source)
             else:
                 n, row = self._match(source["file"], source["position"])
+                if row.digest()!=source.get("digest"):
+                    row=_raw_cell(row,source["position"])
             _check(row.digest() == source.get("digest"))
             excerpt = source.get("excerpt")
             _check(isinstance(excerpt,str) and excerpt and type(source.get("offset",0)) is int
                    and source.get("offset",0)>=0 and row.text.startswith(excerpt,source.get("offset",0)))
+            begin = source.get("offset",0)
+            end = begin+len(excerpt)
             loc = row.location
         entry = self.files[row.file]
         rows = self.rows[row.file]
+        area = self._context_area(rows[n])
         nearby = []
-        for i in range(max(0, n - 3), min(n + 4, len(rows))):
-            r = rows[i]
+        start = max(0, n - 3)
+        pairs = enumerate(rows[start:n + 4], start)
+        if not row.file and self.anchors.word:
+            pairs = self._unique_paragraphs(pairs, n)
+        for i, r in pairs:
+            if self._context_area(r) != area:
+                continue
             cells = r.cells
             if cells:
                 at = next((idx for idx, cell in enumerate(cells) if cell[0] == row.position), 0)
                 cells = cells[max(0, at - 4):at + 5]
-            nearby.append({"position": r.position, "excerpt": r.text[:3600], "focused": i == n,
-                           "cells": [{"position": p, "text": t[:700], "focused": p == row.position and i == n}
-                                     for p, t in cells]})
+            focused = i == n
+            # Main text and whole-row citations use the row coordinate.
+            # Cell citations refer to raw cell text, not a formatted row
+            # with the column name prepended.
+            inside = focused and r.text == row.text
+            view, marks = _window(r.text,3600,begin if inside else None,end)
+            rendered=[]
+            for position, text in cells:
+                chosen = focused and position == row.position
+                span = begin if chosen and text == row.text else None
+                shown, hit = _window(text,700,span,end)
+                rendered.append({"position":position,"text":shown,"focused":chosen,**hit})
+                if chosen and hit and not inside:
+                    view,marks = shown,hit
+            nearby.append({"position":r.position,"excerpt":view,"focused":focused,
+                           "cells":rendered,**marks})
         self.guard()
         result = {"found": True, "fileName": entry["name"], "file": row.file, "position": row.position,
                   "locationId": loc, "excerpt": excerpt, "context": nearby}

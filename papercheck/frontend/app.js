@@ -1874,6 +1874,36 @@ function materialSummary(task) {
     scope, cov?.limited?.length ? "受限 " + cov.limited.length + " 项" : ""].filter(Boolean).join(" · ");
 }
 
+function numberedRanges(numbers,unit = "页") {
+  const pages = [...new Set((numbers || []).filter(n=>Number.isSafeInteger(n) && n > 0))].sort((a,b)=>a-b);
+  if (!pages.length) return "";
+  const ranges = [];
+  for (let i=0; i<pages.length; i++) {
+    const start = pages[i];
+    while (pages[i+1] === pages[i]+1) i++;
+    ranges.push(start === pages[i] ? start : start + "–" + pages[i]);
+  }
+  return "第 " + ranges.join("、") + " " + unit;
+}
+
+function scanNotes(ocr) {
+  if (!ocr) return [];
+  const partial = numberedRanges(ocr.partialPages), failed = numberedRanges(ocr.failedPages);
+  const found = numberedRanges(ocr.pages);
+  return [[ocr.engine || "本机识别",found && found + " 有可辨文字",
+    knownCount(ocr.blocks) ? "识别 " + ocr.blocks + " 处" : ""].filter(Boolean).join(" · "),
+    partial && partial + " 仅识别部分文字", failed && failed + " 未取得可用文字",
+    "识别结果、图表及缺失处请对照原页核实。"].filter(Boolean);
+}
+
+function wordImageNotes(records) {
+  if (!Array.isArray(records) || !records.length) return [];
+  return ["Word 内嵌图 · 原图留在本机。图文对应、曲线与读数请对照原件。",
+    ...records.map(row=>["第 " + row.paragraphNo + " 段",row.captionParagraphNo ? "" : "按图片所在段落定位",
+      row.captionParagraphNo && "题注第 " + row.captionParagraphNo + " 段",
+      row.blocks ? "纳入 " + row.blocks + " 个图内文字块" : "未取得可用文字"].filter(Boolean).join(" · "))];
+}
+
 function renderMaterialCoverage(panel,task) {
   ComparisonReview.link($(panel.id === "results-materials" ? "results-comparison" : "status-comparison"),task);
   const m = task?.materials;
@@ -1912,6 +1942,7 @@ function renderMaterialCoverage(panel,task) {
     if (file.path !== m.main) details.push(["佐证",file.path,
       Number.isInteger(saved?.rows) ? "读取 " + saved.rows + " 行" : "",
       saved?.limited ? "受限" : ""].filter(Boolean).join(" · "));
+    if (saved?.ocr) details.push("　" + scanNotes(saved.ocr).join(" · "));
   }
   const limits = task.coverage?.materials?.limited || [];
   panel.classList.toggle("limited",limits.length > 0);
@@ -2260,6 +2291,49 @@ function reviewWarning(task) {
   return notes.join("；");
 }
 
+function investigationDetails(audit) {
+  // These are tool actions for the whole review, not findings or receipts.
+  const records = audit?.records;
+  if (!Array.isArray(records) || !records.length) return null;
+  const counts = [[audit.lookups,"次查阅请求"],[audit.calculations,"次复算成功"],
+    [audit.guidanceReads,"次专业资料已发送"],[audit.unavailable,"次受限"],[audit.pending,"次未发回"]]
+    .filter(([n])=>knownCount(n) && n).map(([n,label])=>n+" "+label);
+  const panel = reviewNode("details","","investigation");
+  panel.append(reviewNode("summary",["本轮查证记录",...counts].join(" · ")));
+  const more = actionButton("继续显示","plain",()=>{
+    more.remove();
+    for (const row of records.slice(index,index+30)) {
+      const title = {lookup:"查阅原文",calculation:"复算数据",guidance:"调阅专业资料"}[row.kind] || "查证";
+      const delivered = {sent:row.status==="completed" ? "已随请求发出" : "已发出受限说明",
+        partial:"仅发出部分结果",pending:"尚未发回模型"}[row.feedback] || "发回状态未记录";
+      const body = reviewNode("div","","investigation-step");
+      const step = [row.previousRound && "沿用上轮记录",row.batch && "第 " + row.batch + " 批",title,row.status==="completed" ? "" : "受限",
+        row.sentBatch ? delivered + "（第 " + row.sentBatch + " 批）" : delivered];
+      body.append(reviewNode("strong",step.filter(Boolean).join(" · ")));
+      if (row.kind === "lookup") {
+        const total = [knownCount(row.count) && "查到 " + row.count + " 个片段",
+          knownCount(row.sentCount) && "发出 " + row.sentCount + " 个",row.more && "还有更多匹配"];
+        if (total.some(Boolean)) body.append(reviewNode("p",total.filter(Boolean).join(" · ")));
+      } else if (row.kind === "calculation" && row.formula && row.value != null) {
+        body.append(reviewNode("p",row.formula + " = " + row.value + (row.unit || "") +
+          (row.rounding ? " · " + row.rounding : "")));
+      }
+      if (row.positions?.length) body.append(reviewNode("p",row.positions.join("、")));
+      if (row.reason) body.append(reviewNode("p",row.reason,"investigation-limit"));
+      panel.append(body);
+    }
+    index += 30;
+    if (index < records.length) panel.append(more);
+  });
+  let index = 0;
+  panel.ontoggle = () => {
+    if (!panel.open || index) return;
+    panel.append(reviewNode("p","以下记录按模型请求列出，含已查到的位置和实际发回情况。逐项确认和缺口请看「覆盖明细」。"));
+    more.click();
+  };
+  return panel;
+}
+
 function renderReviewSummary(task,tier) {
   const summary = task?.reviewSummary;
   const panel = $("review-summary"), formal = $("formal-sources");
@@ -2310,9 +2384,18 @@ function renderReviewSummary(task,tier) {
   const usage = task.coverage?.modelReview?.usage;
   if (usage?.total_tokens) facts.push("本轮模型报告用量 " + usage.total_tokens.toLocaleString() + " Token。");
   if (aiOnly && task.coverage?.reviewSkills?.skills?.length)
-    facts.push("AI 采用的审查方法 · "+task.coverage.reviewSkills.skills.map(s=>s.name).join("、"));
+    facts.push("AI 选用的审查方法 · "+task.coverage.reviewSkills.skills.map(s=>s.name).join("、"));
+  const audit = task.coverage?.investigation;
+  if (audit?.verifiedFacts || audit?.omittedHints)
+    facts.push("跨章查找线索 · 已定位原文 " + (audit.verifiedFacts || 0) + " 条" +
+      (audit.omittedHints ? "，另有 " + audit.omittedHints + " 条未纳入索引" : "") + "。");
+  for (const file of full?.files || []) if (file.linearized?.length)
+    facts.push(file.path + " · " + file.linearized.join("、") + "转为顺序文字，符号和版式请对照原件。");
+  facts.push(...wordImageNotes(task.coverage?.wordImageRecords));
+  for (const file of task.coverage?.materials?.files || []) if (file.ocr)
+    facts.push(file.path + " · " + scanNotes(file.ocr).join(" · "));
   if (full) {
-    facts.unshift("格式有效按本轮已发请求统计。逐项确认另需编号、原文证据和判断通过。请在「覆盖明细」核对待补查、读取缺口与人工项。");
+    facts.unshift("格式有效按本轮已发请求统计。逐项确认还要核对原文位置、引文和判断。请在「覆盖明细」查看待补查、读取缺口与人工项。");
     if (full.reused) facts.push("继承 " + full.reused + " 批历史尝试，含曾经失败的请求。历史尝试与本轮新请求分开计数。");
     if (!aiOnly && returned>0 && admitted===0) facts.push("本轮 AI 候选均未直接进入正式清单。请按「清单来源」区分本机规则、AI 和共同命中。");
   }
@@ -2337,8 +2420,10 @@ function renderReviewSummary(task,tier) {
     }
   }
   details.textContent = facts.join("\n");
-  $("review-breakdown").hidden = !facts.length;
-  panel.hidden = $("review-range").hidden && $("review-candidates").hidden;
+  const investigation = investigationDetails(audit);
+  if (investigation) details.prepend(investigation);
+  $("review-breakdown").hidden = !facts.length && !investigation;
+  panel.hidden = $("review-range").hidden && $("review-candidates").hidden && !investigation;
 }
 
 /* 渲染结果元信息（表头：文件名、版本、档位、范围、计数）。
@@ -2667,14 +2752,13 @@ function renderFindings(findings) {
     for (const ref of (f.references || [])) {
       const div = document.createElement("div");
       const tag = document.createElement("span");
-      const domestic = ref.kind === "domestic";
-      tag.className = "ref-tag " + (domestic ? "ref-domestic" : "ref-intl");
-      tag.textContent = domestic ? "国内依据" : "国际补充依据";
+      const label = referenceLabel(ref);
+      tag.className = "ref-tag " + (label === "国内依据" ? "ref-domestic" :
+        label === "国际补充依据" ? "ref-intl" : "ref-pending");
+      tag.textContent = label;
       div.appendChild(tag);
       div.appendChild(document.createTextNode(" "
-        + (ref.title || "")
-        + (ref.version ? " · " + ref.version : "")
-        + (ref.section ? " · " + ref.section : "")
+        + referenceText(ref)
         + (ref.relevance ? " · " + ref.relevance : "")));
       tdReason.appendChild(div);
     }
@@ -2695,15 +2779,16 @@ function formatSource(src) {
   if (src.paragraph || src.paragraphNo) parts.push("第 " + (src.paragraph || src.paragraphNo) + " 段");
   if (src.pageNo || (src.page && !src.sectionNo && !src.paragraphNo)) parts.push("第 " + (src.pageNo || src.page) + " 页");
   if (src.readingParagraph) parts.push("页内识别第 " + src.readingParagraph + " 段");
-  if (src.lineNo || (src.line && !src.sectionNo && !src.paragraphNo && !src.tableNo)) parts.push("第 " + (src.lineNo || src.line) + " 行");
-  if (src.tableNo) {
-    parts.push("表 " + (src.tableLabel || src.tableNo));
+  if (src.lineNo || (src.line && !src.sectionNo && !src.paragraphNo && !src.tableNo && !src.tablePath)) parts.push("第 " + (src.lineNo || src.line) + " 行");
+  if (src.tablePath || src.tableNo) {
+    parts.push(src.tablePath || "表 " + (src.tableLabel || src.tableNo));
     if (src.row != null && src.col != null) parts.push("第 " + (src.row+1) + " 行第 " + (src.col+1) + " 列");
     if (src.rowLabel) parts.push("“" + src.rowLabel + "”行");
     if (src.columnLabel) parts.push("“" + src.columnLabel + "”列");
   }
   if (src.figureNo) parts.push("图 " + (src.figureLabel || src.figureNo));
-  if (src.axis) parts.push(src.axis === "x" ? "横轴" : "纵轴");
+  if (src.axis === "x" || src.axis === "y") parts.push(src.axis === "x" ? "横轴" : "纵轴");
+  else if (src.figureBlock) parts.push("图内文字块 " + src.figureBlock);
   if (src.footnoteNo) parts.push("脚注 " + src.footnoteNo);
   if (src.preview) {
     const p = src.preview;
@@ -3027,6 +3112,37 @@ function reviewNode(tag,text = "",style = "") {
   return element;
 }
 
+// Proof is read from this exact review or conversation turn. Render the saved
+// formula without re-parsing it, re-computing it or inferring a source.
+function calculationCard(calc, resolve = () => null) {
+  const names = {sum:"求和",subtract:"相减",difference:"求差",multiply:"乘积",divide:"相除",ratio:"比值",
+    percent:"百分比",percent_change:"百分比变化",mean:"平均值",weighted_mean:"加权均值",
+    geometric_mean:"几何均值",median:"中位数",sd:"样本标准差",cv:"样本变异系数"};
+  const block = reviewNode("div","","calculation-card");
+  const title = Object.hasOwn(names,calc.operation) ? names[calc.operation] : "复算结果";
+  if (calc.status !== "completed" || calc.value == null) {
+    block.append(reviewNode("strong",title + " · 未完成"),reviewNode("p",calc.reason || "请核对输入值和位置。"));
+    return block;
+  }
+  const equation = (calc.formula ? calc.formula + " = " : "") + calc.value + (calc.unit || "");
+  block.append(reviewNode("strong",title + " · " + equation));
+  if (calc.rounding) block.append(reviewNode("p",calc.rounding,"hint"));
+  for (const [i,operand] of (calc.operands || []).entries()) {
+    const link = resolve(operand);
+    const line = reviewNode("div","","calculation-input");
+    line.append(reviewNode("span",["输入 " + (i+1),operand.value,link?.position || operand.position]
+      .filter(v=>v != null && v !== "").join(" · ")));
+    if (link) {
+      const jump = actionButton("回看引文 " + link.id,"plain",()=>link.open(jump));
+      jump.setAttribute("aria-haspopup","dialog");
+      jump.setAttribute("aria-label","回看输入 " + (i+1) + " 的引文 " + link.id + " · " + link.position);
+      line.append(jump);
+    }
+    block.append(line);
+  }
+  return block;
+}
+
 // 任务在本机排队后清点，用户最后确认时由后端重新核对快照与指纹。
 // 点击取消、窗口关闭、旧回执迟到均保留未启动的任务。
 const ReviewScope = (() => {
@@ -3084,6 +3200,8 @@ const ReviewScope = (() => {
     const mains = files.filter(file => file.role === "main");
     const linked = new Set(files.filter(file => file.role !== "main").map(file => file.report));
     const vision = view.scope.sendPdfImages ?? view.task.pdfVision;
+    const scans = view.scope.materialOcr && files.some(file => file.role === "material" && file.ocrPages?.length);
+    const wordFigures = view.scope.wordImageText && mains.some(file=>file.imageTextParagraphs?.length);
     const comparison = view.scope.comparisonMembers || [];
     const cross = comparison.length > 1 ? "你已选择 AI 互查。还会将以下主报告的可读原文分组对照，额外请求模型：" +
       comparison.join("、") + "。佐证只用于各自单稿。" : "";
@@ -3091,6 +3209,8 @@ const ReviewScope = (() => {
       "发送下列主稿和已选佐证的可读文字、数值和相关上下文。" :
       "本次仅发送主稿的可读文字、数值和相关上下文，未选择佐证。") +
       (vision ? "图文审查会发送选定 PDF 主稿的各页图像，可能包含页眉、页脚等内容。" : "") +
+      (wordFigures ? "下列 Word 主稿内嵌图仅发送本机识别的文字，原图留在本机。" : "") +
+      (scans ? "所选 PDF 佐证的扫描页将由本机 macOS Vision 识别，仅发送可辨文字。" : "") +
       cross + fullReviewCost;
     body.append(node("h3",mains.length + " 份主稿 · " + (files.length - mains.length) + " 次佐证关联"));
     for (const file of files) {
@@ -3103,6 +3223,13 @@ const ReviewScope = (() => {
       const detail = [mains.length > 1 && file.report && file.role !== "main" ? "对应 " + file.report : "",counts,
         ...(file.tables || []),...(file.sheets || [])].filter(Boolean);
       if (detail.length) section.append(node("p",detail.join(" · "),"sub"));
+      if (scans && file.role === "material" && file.ocrPages?.length)
+        section.append(node("p","待本机识别 · " + numberedRanges(file.ocrPages) + "。请对照原页核实图表和数字。","sub"));
+      if (wordFigures && file.role === "main" && file.imageTextParagraphs?.length)
+        section.append(node("p","内嵌图待本机识别 · " + numberedRanges(file.imageTextParagraphs,"段") +
+          "。图形、曲线及图中文字请对照原图。","sub"));
+      if (file.linearized?.length)
+        section.append(node("p",file.linearized.join("、") + "转为顺序文字，符号和版式请对照原件。","sub"));
       if (file.sha256) section.append(node("small","文件版本 " + file.sha256,"hint"));
       if (file.items?.length) section.append(expandable("查看 " + file.items.length + " 个位置",file.items,
         item => [item.location,...(item.cells || [])].filter(Boolean).join(" · ")));
@@ -3512,6 +3639,21 @@ const ReviewCoverage = (() => {
     return text || "原文位置待核实";
   }
 
+  function evidencePositions(owner,ids) {
+    if (!owner.positions) {
+      owner.positions = new Map();
+      for (const row of [...owner.lists.main,...owner.lists.material]) {
+        const label = locationLabel(row);
+        owner.positions.set(row.id,label);
+        for (const [i,part] of (row.receipts || []).entries())
+          owner.positions.set(part.id,label+(row.parts>1 ? " · 第 "+(i+1)+" 片" : ""));
+      }
+    }
+    const places = ids.map(id=>owner.positions.get(id)).filter(Boolean);
+    if (places.length < ids.length) places.push((ids.length-places.length) + " 处位置待核");
+    return places.join(" ↔ ");
+  }
+
   function card(row) {
     const body = node("article");
     body.dataset.receiptStatus = row.status || "";
@@ -3529,7 +3671,7 @@ const ReviewCoverage = (() => {
     if (row.possible?.length) {
       const refs = new Set(row.possible);
       const locations = view.lists.main.filter(i => refs.has(i.id)).map(i => i.location);
-      body.append(node("p","可能对应 " + (locations.length ? locations : row.possible).join("、")));
+      body.append(node("p",locations.length ? "可能对应 " + locations.join("、") : "主稿对应位置待核实"));
     }
     if (reasonFor(row) || row.verdict) body.append(node("p",[checked(row)?"原记录":"",reasonFor(row),row.verdict].filter(Boolean).join(" · ")));
     const meta = [trace(row),row.manualAt ? "转人工 " + localDate(row.manualAt) : ""].filter(Boolean).join(" · ");
@@ -3556,17 +3698,22 @@ const ReviewCoverage = (() => {
       body.append(details);
     }
     if (row.receipts?.length) {
+      const owner = view;
       const details = node("details");
       details.dataset.content = "receipt";
-      details.append(node("summary",row.parts > 1 ? "查看分段回执" : "查看回执编号"));
+      details.append(node("summary",row.parts > 1 ? "查看分段回执" : "查看回执与证据位置"));
       details.ontoggle = () => {
         if (!details.open || details.childElementCount > 1) return;
-        for (const ref of row.receipts) {
+        for (const [index,ref] of row.receipts.entries()) {
+          // Preserve other descriptive labels in old records. Internal
+          // target keys stay available for matching and search only.
+          const label = /^[UMRSC]\d+(?:[R_]\d+)?(?:P\d+)*$/.test(ref.id) ?
+            (row.parts>1 ? "第 " + (index+1) + " 片" : "") : ref.id;
           const receiptState = row.attempts===0 ? "尚未发出" :
             ref.status==="manual" || (row.status==="manual" && row.parts===1) ? "转人工，未计入 AI 逐项确认" :
             ref.status==="confirmed" ? "已收回执" : "缺少回执或未通过核验";
-          details.append(node("p",[ref.id,receiptState,ref.reason,
-            ref.batch ? "批次 " + ref.batch : "",ref.evidence?.length ? "对应证据 " + ref.evidence.join(" ↔ ") : ""]
+          details.append(node("p",[label,receiptState,ref.reason,
+            ref.batch ? "批次 " + ref.batch : "",ref.evidence?.length ? "对应证据 " + evidencePositions(owner,ref.evidence) : ""]
             .filter(Boolean).join(" · "),"sub"));
         }
       };
@@ -3588,12 +3735,7 @@ const ReviewCoverage = (() => {
           if (quotes.length) info.append(node("p","待核引文 · " + quotes.join(" ↔ "),"coverage-source"));
         }
         if (questions.length) info.append(node("p","这些是复核前的疑点。请对照上方原文，正式意见以审查清单为准。","hint"));
-        const op = {sum:"求和",subtract:"相减",multiply:"相乘",divide:"相除",percent:"百分比",mean:"平均值"};
-        for (const c of row.calculations || []) {
-          const inputs = (c.operands || []).map(r=>r.value).join("、");
-          const result = c.status==="completed" ? c.value + (c.unit || "") : c.reason || "未完成";
-          info.append(node("p",[op[c.operation] || "复算", inputs && "输入 " + inputs, "结果 " + result].filter(Boolean).join(" · ")));
-        }
+        for (const c of row.calculations || []) info.append(calculationCard(c));
         for (const m of row.modelReasons || []) info.append(node("p",m,"coverage-source"));
       };
       body.append(info);
@@ -4213,16 +4355,18 @@ const OfficePreview = (() => {
     let table = null;
     for (const b of d.blocks) {
       if (b.kind === "table" && Array.isArray(b.cells)) {
-        if (!table || table.dataset.number !== String(b.tableNo)) {
+        const key = b.tablePath || String(b.tableNo);
+        const title = b.tablePath || "表 " + b.tableNo;
+        if (!table || table.dataset.number !== key) {
           table = node("table");
-          table.dataset.number = String(b.tableNo);
+          table.dataset.number = key;
           const caption = node("caption");
-          caption.append(node("span","表 " + b.tableNo));
+          caption.append(node("span",title));
           table.append(caption);
           const region = node("div","","office-word-table");
           region.tabIndex = 0;
           region.setAttribute("role","region");
-          region.setAttribute("aria-label","表 " + b.tableNo);
+          region.setAttribute("aria-label",title);
           region.append(table);
           page.append(region);
         }
@@ -5130,8 +5274,8 @@ function locateText(norm) {
   const parts = [];
   if (d.pageNo) parts.push(`第 ${d.pageNo} 页`);
   if (d.lineNumberReliable !== false && (d.bodyLineNo || d.lineNo)) parts.push(`第 ${d.bodyLineNo || d.lineNo} 行`);
-  if (d.tableNo) {
-    let s = `表 ${d.tableLabel || d.tableNo}`;
+  if (d.tablePath || d.tableNo) {
+    let s = d.tablePath || `表 ${d.tableLabel || d.tableNo}`;
     if (d.row != null && d.col != null) s += ` 第 ${d.row + 1} 行第 ${d.col + 1} 列`;
     parts.push(s);
     if (d.rowLabel) parts.push("“" + d.rowLabel + "”行");
@@ -5144,10 +5288,12 @@ function locateText(norm) {
   }
   if (d.figureLabel) parts.push(`图 ${d.figureLabel}`);
   else if (d.figureNo) parts.push(`图 ${d.figureNo}`);
+  if (d.axis === "x" || d.axis === "y") parts.push(d.axis === "x" ? "横轴" : "纵轴");
+  else if (d.figureBlock) parts.push("图内文字块 " + d.figureBlock);
   if (d.footnoteNo) parts.push(`脚注 ${d.footnoteNo}`);
   if (d.appendixNo || d.appendixTitle) parts.push(d.appendixTitle || `附录 ${d.appendixNo}`);
   if (norm.restricted && d.reason) parts.push(`[受限] ${d.reason}`);
-  return parts.join(" ") || norm.locationId || "（位置不可还原）";
+  return parts.join(" ") || "（位置待核实）";
 }
 
 /* 该定位是否需要按「受限回退」展示：isFallback 或预览受限（不显示空白，给文字定位+摘录） */
@@ -5454,10 +5600,12 @@ function buildEvidenceCard(norm, role, finding, edges, relatedIndex, standalone 
   if (material) roleTag.textContent = "佐证 " + (Number(relatedIndex || 0) + 1);
   const readImage = norm.detail.source === "vision" ||
     (submitted?.extractedBy === "vision" && submitted.locationId === norm.locationId);
+  const wordText = Boolean(norm.detail.figureBlock);
   const fallback = needsFallbackDisplay(norm);
   if (fallback) {
     roleTag.classList.add("fallback");
-    roleTag.textContent += readImage ? (norm.detail.bbox ? " · 区域定位" : " · 按页定位") : " · 文字定位";
+    roleTag.textContent += (readImage || wordText) && norm.detail.bbox ? " · 区域定位" :
+      (readImage ? " · 按页定位" : " · 文字定位");
   }
   posSpan.textContent = readImage && norm.detail.pageNo ? "第 " + norm.detail.pageNo + " 页" : locateText(norm);
   const main = state.currentTask?.materials?.main;
@@ -5475,10 +5623,10 @@ function buildEvidenceCard(norm, role, finding, edges, relatedIndex, standalone 
     if (!button.hidden) h3.append(button);
   }
   card.appendChild(h3);
-  if (readImage) {
+  if (readImage || wordText) {
     const note = document.createElement("p");
     note.className = "vision-source";
-    note.textContent = "AI 读图 · 请对照原图";
+    note.textContent = wordText ? "本机识别图中文字 · 图形、曲线和读数请对照原图" : "AI 读图 · 请对照原图";
     card.append(note);
   }
 
@@ -5545,7 +5693,7 @@ function buildEvidenceCard(norm, role, finding, edges, relatedIndex, standalone 
   if (!material && (norm.previewDpi || norm.figurePreview) && norm.locationId) {
     const details = document.createElement("details");
     details.className = "page-view";
-    details.open = readImage && (standalone || (role === state.evidence.view &&
+    details.open = (readImage || wordText) && (standalone || (role === state.evidence.view &&
       (role === "source" || relatedIndex === state.evidence.relatedIndex)));
     const summary = document.createElement("summary");
     summary.textContent = norm.figurePreview ? "查看本稿图形" : "查看原页 · 第 " + norm.detail.pageNo + " 页";
@@ -5581,17 +5729,18 @@ function buildEvidenceCard(norm, role, finding, edges, relatedIndex, standalone 
   } else if (fallback) {
     const bits = [];
     if (norm.previewWarning) bits.push(norm.previewWarning.replace(/。$/,""));
+    else if (wordText && norm.figurePreview && norm.detail.bbox) bits.push("框线标出本轮识别位置");
     else if (readImage) bits.push(norm.detail.bbox ? "框线标出本轮定位区域" : "请按页码核对原稿中的图表");
     else if (norm.isFallback && norm.kind !== "restricted") bits.push("按段落或图表编号定位");
     if (!readImage && norm.restricted) bits.push("预览受限，展示可信的文字定位和摘录");
-    note.textContent = bits.join("。") + (readImage ? "。" : "。原稿只读，摘录取自本轮快照。");
+    if (!readImage) bits.push("原稿只读，摘录取自本轮快照");
+    note.textContent = bits.length ? bits.join("。") + "。" : "";
   } else {
     const d = norm.detail || {};
     const bits = [];
     if (d.pageNo) bits.push(`第 ${d.pageNo} 页`);
-    if (d.lineNo) bits.push(`第 ${d.bodyLineNo || d.lineNo} 行`);
-    if (norm.locationId) bits.push(norm.locationId);
-    note.textContent = bits.join(" · ") || norm.locationId;
+    if (d.lineNumberReliable !== false && d.lineNo) bits.push(`第 ${d.bodyLineNo || d.lineNo} 行`);
+    note.textContent = bits.join(" · ") || "原稿只读，摘录取自本轮快照。";
   }
   card.appendChild(note);
 
@@ -5649,7 +5798,7 @@ function buildEdgeItem(edge, arrow) {
       : edge.target.kind === "figure" ? `图 ${edge.target.label}`
       : edge.target.kind === "section" ? `第 ${edge.target.label} 章`
       : edge.target.kind === "appendix" ? `附录 ${edge.target.label}`
-      : edge.target.locationId)
+      : edge.target.label || "引用位置")
     : "（漏引：未解析到目标）";
   item.textContent = `${arrow} ${targetText} · ${edge.sourceExcerpt || ""}`;
   if (actionable) {

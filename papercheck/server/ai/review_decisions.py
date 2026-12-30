@@ -1,6 +1,7 @@
 """Record only explicit model actions. No text similarity or category-dependent grading."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import json
 
@@ -174,9 +175,9 @@ def bind_supplement_actions(targets, valid, issues, decisions, findings):
 def _append_evidence(finding, anchors):
     # Coalesce repeated references to exactly the same physical quote only
     # within one model-requested combination or calculation.
-    existing = {(ref["unitId"], ref["excerpt"]) for ref in [finding["source"], *finding["related"]]}
+    existing = {(ref["unitId"], ref["excerpt"], ref.get("offset")) for ref in [finding["source"], *finding["related"]]}
     for ref in anchors:
-        key = ref["unitId"], ref["excerpt"]
+        key = ref["unitId"], ref["excerpt"], ref.get("offset")
         if key not in existing:
             finding["related"].append(deepcopy(ref))
             existing.add(key)
@@ -188,7 +189,15 @@ def _combine(primary, others, active):
         _append_evidence(primary, [old["source"], *old["related"]])
         primary["originalIds"].extend(old["originalIds"])
         primary["mergedCount"] += old["mergedCount"]
-        for field in ("references", "checkedScope", "calculations"):
+        if old.get("reviewBasis"):
+            # Keep the lead judgement first and preserve distinct grounds
+            # from all findings the model explicitly chose to combine.
+            basis = primary.setdefault("reviewBasis", {})
+            for name, text in old["reviewBasis"].items():
+                existing = basis.get(name, "")
+                if text not in existing.split("\n"):
+                    basis[name] = existing + ("\n" if existing else "") + text
+        for field in ("references", "checkedScope", "calculations", "skillIds"):
             for entry in old.get(field, []):
                 if entry not in primary.setdefault(field, []):
                     primary[field].append(deepcopy(entry))
@@ -206,12 +215,72 @@ def apply(active, reply):
         active[current["localId"]] = current
 
 
+def _pin_operand(operand, anchor):
+    """Local read metadata. Never add to the model's transport or tool history."""
+    operand["locationId"] = anchor["unitId"]
+    if type(anchor.get("offset")) is int:
+        operand["quoteOffset"] = anchor["offset"]
+    else:
+        operand.pop("quoteOffset",None)
+
+
+@contextmanager
+def rebind_calculation_anchors(finding, anchors=None):
+    """Carry only verified links through version rebinding and PDF line mapping.
+
+    Bind to the actual referenced object before the caller mutates its id and
+    offset. Older tool journals recorded only the pre-issued source key and
+    optional column, so they may use the original sealed key map. An ambiguous
+    or unmatched historical input keeps its value without a misleading link.
+    """
+    pins=[]
+    for calc in finding.get("calculations",()):
+        for operand in calc.get("operands",()):
+            uid=operand.pop("locationId",None)
+            offset=operand.pop("quoteOffset",None)
+            allowed={uid} if uid else set()
+            if anchors is not None:
+                key=operand["id"].partition("P")[0]
+                if "column" in operand:
+                    options={anchors.get(f"{key}:{operand['column']}")}
+                elif uid:
+                    options={anchors.get(f"{key}:0")}
+                else:
+                    options={v for k,v in anchors.items() if k.startswith(key+":")}
+                allowed=allowed & options if uid else options
+            candidates={(ref["unitId"],ref.get("offset")):ref
+                        for ref in [finding["source"],*finding.get("related",())]
+                        if ref["unitId"] in allowed and ref["excerpt"]==operand["quote"]
+                        and (offset is None or ref.get("offset")==offset)}
+            if len(candidates)==1:
+                pins.append((operand,next(iter(candidates.values()))))
+    yield
+    for operand,anchor in pins:
+        _pin_operand(operand,anchor)
+
+
 def attach_calculations(finding, results, fragments):
     for key in finding.get("calculationIds", []):
-        result = results[key]
-        finding.setdefault("calculations", []).append(deepcopy(result))
+        scoped = finding.get("targetId"), key
+        result = results[scoped] if scoped in results else results[key]
         anchors = [semantic._evidence(r, fragments) for r in result["operands"]]
+        saved = deepcopy(result)
+        for operand,anchor in zip(saved["operands"],anchors):
+            _pin_operand(operand,anchor)
+        finding.setdefault("calculations", []).append(saved)
         _append_evidence(finding, anchors)
+        if result.get("formula"):
+            # All operands and locations came from the approved packet. Do not
+            # copy the model's arithmetic or rewrite its stated conclusion.
+            calculation=f"AI 要求复算 {result['formula']} = {result['value']}{result['unit']}"
+            if "digits" in result:
+                calculation += f"（{result['rounding'].rstrip('。')}）"
+            finding["checkedScope"].append(calculation)
+            for idx,r in enumerate(result["operands"],1):
+                if r.get("position"):
+                    finding["checkedScope"].append(f"复算输入 {idx} · {r['position']} · {r['value']}")
+            continue
+        # Preserve existing journals created before formulas were persisted.
         operands = [r["value"] for r in result["operands"]]
         op = result["operation"]
         symbols = {"sum": " + ", "subtract": " − ", "multiply": " × ", "divide": " ÷ ", "percent": " ÷ "}
@@ -222,15 +291,70 @@ def attach_calculations(finding, results, fragments):
         finding["checkedScope"].append(f"AI 要求复算 {equation} = {result['value']}{result['unit']}")
 
 
-def prior(finding, key_for_anchor):
-    """Use document IDs instead of local paths, physical cache IDs or profile details."""
-    refs = []
-    for ref in [finding["source"], *finding["related"]]:
-        if ref["unitId"] in key_for_anchor:
-            part, column = key_for_anchor[ref["unitId"]]
-            refs.append({"id": part, **({"column": column} if column else {})})
+def _part_reference(ref, plan, key_for_anchor):
+    """Recover one verified interval, never the first copy of a repeated quote.
+
+    A text anchor stores a unit-relative offset, a cell anchor stores a
+    cell-relative one. The review protocol expects the former relative to
+    the transmitted part, the latter relative to the entire physical cell.
+    """
+    address = key_for_anchor.get(ref["unitId"])
+    if not address or not ref.get("excerpt"):
+        return None
+    origin, column = address
+    source = plan.sources[origin]
+    quote = ref["excerpt"]
+    unit = source.unit
+    text = source.cells[column][1] if column else unit.text
+    offset = ref.get("offset")
+    if offset is None:
+        offset = text.find(quote)
+        if offset < 0 or text.find(quote, offset+1) >= 0:
+            return None
+    if type(offset) is not int or offset < 0 or not text.startswith(quote, offset):
+        return None
+    parts = plan.parts[origin]
+    start = offset
+    if column:
+        if len(parts)>1:
+            cell = unit.cell_ranges.get(ref["unitId"])
+            if not cell or unit.text[slice(*cell)] != text:
+                return None
+            start += cell[0]
+        else:
+            # No row-relative arithmetic is needed for an unsplit cell.
+            start = 0
+    for part in parts:
+        fragment = plan.fragments[part][1]
+        relative = start - plan.offsets[part]
+        if relative < 0 or relative + len(quote) > len(fragment):
+            continue
+        if not (column and len(parts)==1) and not fragment.startswith(quote,relative):
+            continue
+        address = {"id":part}
+        if column:
+            address["column"] = column
+        if len(parts) > 1 or quote != text:
+            address["offset"] = offset if column else relative
+            # Preserve the exact words in short excerpts. For lengthy ranges
+            # only the index is projected; the target window holds the text.
+            if len(quote) <= 120:
+                address["quote"] = quote
+            else:
+                address["length"] = len(quote)
+        return address
+    return None
+
+
+def prior(finding, key_for_anchor, plan):
+    """Only emit grounded references to re-readable, authorized parts."""
+    refs = [_part_reference(ref, plan, key_for_anchor)
+            for ref in [finding["source"], *finding["related"]]]
+    if any(item is None for item in refs):
+        return None
     return {"id": finding["localId"], "category": finding["category"], "severity": finding["severity"],
             "minTier": finding["minTier"], "reason": finding["reason"], "evidence": refs}
+
 
 def wire_cost(value):
     """Exact UTF-8 byte count after insertion into the JSON chat envelope."""
@@ -246,9 +370,9 @@ def _summary(row, length):
     return item
 
 
-def prior_view(active, key_for_anchor, budget):
+def prior_view(active, key_for_anchor, budget, plan):
     """Prefer the full set. Return a bounded part only when the caller can track the rest."""
-    rows = [prior(f, key_for_anchor) for f in active.values()]
+    rows = [r for f in active.values() if (r := prior(f, key_for_anchor, plan))]
     for length in (None, 120, 72, 36):
         result = [_summary(row, length) for row in rows]
         used = wire_cost(result)
@@ -266,14 +390,9 @@ def prior_view(active, key_for_anchor, budget):
 
 def opinion_target(finding, plan, key_for_anchor):
     """Use an original, authorized source as the target proof for an existing opinion."""
-    origin, _ = key_for_anchor[finding["source"]["unitId"]]
-    quote = finding["source"]["excerpt"]
-    part = next((part for part in plan.parts[origin] if quote in plan.fragments[part][1]), None)
-    if part is None:
-        # The opinion may come from a server-requested split of the source.
-        part = next((k for k in plan.extra_parts if k.partition("P")[0] == origin
-                     and quote in plan.fragments[k][1]), None)
-    if part is None:
-        raise ValueError("已有意见的原始引文无法重现。")
-    cost = wire_cost(_summary(prior(finding, key_for_anchor), 120))
-    return part, cost
+    packet = prior(finding, key_for_anchor, plan)
+    if packet is None:
+        # Keep it in the prior pool as pending. Guessing would overstate the
+        # review, and dropping the finding would erase the user's evidence.
+        return None, 0
+    return packet["evidence"][0]["id"], wire_cost(_summary(packet, 120))

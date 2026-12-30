@@ -15,7 +15,7 @@ import package
 ROOT = package.ROOT
 HERE = Path(__file__).resolve().parent
 NAME = "文档自查·覆盖引导试用"
-BUNDLE, BUILD = "local.papercheck.coverageGuideTrial", "3034"
+BUNDLE, BUILD = "local.papercheck.coverageGuideTrial", "3035"
 SUPPORT = "PapercheckCoverageGuideTrial"
 KEYCHAIN = BUNDLE + ".review.v1"
 ARCH = "arm64"
@@ -40,6 +40,29 @@ def native_inputs(cache):
 def inputs():
     sources = [*package.sources(), Path(__file__).resolve(), HERE / "CoverageTrialCheck.swift"]
     return {str(path.relative_to(ROOT)): package.digest(path) for path in sources}
+
+
+def git_commit(hashes):
+    """Require exact Git blobs for every product input, including untracked additions."""
+    from hashlib import sha256
+    from io import BytesIO
+    commit = package.run("git","rev-parse","--verify","HEAD^{commit}",cwd=ROOT).strip()
+    require(len(commit) in (40,64) and all(c in "0123456789abcdef" for c in commit),
+            "未找到可核验的 Git 提交")
+    keys = list(hashes)
+    require(all("\n" not in name for name in keys), "源码路径无效")
+    payload = "".join(f"{commit}:{name}\n" for name in keys).encode()
+    result = subprocess.run(["git","cat-file","--batch"],input=payload,cwd=ROOT,
+                            stdout=subprocess.PIPE,check=True)
+    stream = BytesIO(result.stdout)
+    for key in keys:
+        fields = stream.readline().split()
+        require(len(fields)==3 and fields[1]==b"blob",f"构建输入尚未提交 {key}")
+        content = stream.read(int(fields[2]))
+        require(stream.read(1)==b"\n" and sha256(content).hexdigest()==hashes[key],
+                f"构建输入与 Git 提交不一致 {key}")
+    require(not stream.read(), "Git 校验未完整结束")
+    return commit
 
 
 def rewrite(path, edits):
@@ -99,7 +122,7 @@ def stage(work, assets, hashes):
     return app.rename(work / (NAME + ".app")), changes
 
 
-def verify(work, app, hashes, changes):
+def verify(work, app, hashes, changes, *, commit=None):
     native = package.seal_native(app, ARCH)
     runtime = app / "Contents/Resources/python"
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
@@ -114,12 +137,16 @@ def verify(work, app, hashes, changes):
     info = app / "Contents/Info.plist"
     metadata = plistlib.loads(info.read_bytes())
     metadata["PapercheckRelease"] = report["service"]
+    if commit:
+        metadata["PapercheckCommit"] = commit
     info.write_bytes(plistlib.dumps(metadata))
     package.run("plutil", "-lint", info)
     manifest = {"name": NAME, "bundle": BUNDLE, "build": BUILD, "architecture": ARCH,
                 "signing": "local ad-hoc", "support": SUPPORT, "credentialService": KEYCHAIN,
                 "port": 0, "sourceSHA256": hashes, "variantSHA256": changes,
                 "native": native, "runtime": report}
+    if commit:
+        manifest["gitCommit"] = commit
     (app / "Contents/Resources/build.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     package.run("codesign", "--force", "--sign", "-", "--timestamp=none", app)
     package.run("codesign", "--verify", "--deep", "--strict", app)
@@ -149,6 +176,8 @@ def main():
     parser.add_argument("--check", action="store_true", help="仅在临时目录构建并验证")
     parser.add_argument("--output", type=Path, default=ROOT / f"outputs/审查覆盖试用-{BUILD}")
     parser.add_argument("--arch", choices=package.TARGETS, default="arm64")
+    parser.add_argument("--require-git", action="store_true",
+                        help="核对 Git 提交中的全部构建输入，并将提交号写入应用清单")
     args = parser.parse_args()
     require(sys.platform == "darwin" and platform.machine() == ARCH, "请使用 Apple 芯片 Mac 构建")
     ARCH = args.arch
@@ -163,10 +192,13 @@ def main():
                 and not output.exists(), "请在工作树 outputs 内另选一个尚无同名试用包的目录")
     assets = native_inputs(cache)
     hashes = inputs()
+    commit = git_commit(hashes) if args.require_git else None
     with tempfile.TemporaryDirectory(prefix="papercheck-release.", dir="/private/tmp") as tmp:
         work = Path(tmp)
         app, changes = stage(work, assets, hashes)
-        verify(work, app, hashes, changes)
+        verify(work, app, hashes, changes, commit=commit)
+        if commit:
+            require(git_commit(inputs())==commit, "构建期间 Git 版本发生变化，请使用同一提交重建")
         if not args.check:
             require(hashes == inputs(), "构建期间产品源码发生变化，请重新构建")
             output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

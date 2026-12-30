@@ -30,6 +30,28 @@ describe('batch input and verified subagent receipts',()=>{
       cellAddresses:extra.cellAddresses,position:extra.position})
     expect(batch.review).not.toMatch(/SECRET|PRIVATE/)
   })
+  it('forwards scoped clinical, position and arithmetic evidence without local metadata',()=>{
+    const answer={targetId:'C1_1',status:'completed'}
+    const packet=parseBatch(JSON.stringify({...request,
+      context:[{id:'U2',text:'安全性',source:'ocr',figureBlock:3,confidence:.9,imagePath:'PRIVATE'}],
+      outline:[{id:'U1',heading:'安全性',position:'第 3 段',snapshotPath:'PRIVATE'}],
+      priorFacts:[{id:'U1',topic:'统计',quote:'正文表目录',occurrence:1,raw:'PRIVATE'}],
+      skillResults:[{...answer,cards:[{id:'ppk',checks:['核实单位'],sourceNotes:['核实来源'],url:'PRIVATE'}]}],
+      lookupResults:[{...answer,column:3,total:4,nextOffset:3,
+        matches:[{id:'U1',offset:1,length:3,column:3,path:'PRIVATE'}]}],
+      calculationResults:[{...answer,id:'x',operation:'ratio',formula:'4 ÷ 5',value:'0.8',rounding:'保留1位',
+        operands:[{id:'U1',valueOffset:1,offset:3,position:'第 3 段',locationId:'PRIVATE'}]}]
+    }))
+    const out=JSON.parse(packet.review)
+    expect(out.descriptors[1]).toMatchObject({figureBlock:3,confidence:.9})
+    expect(out.outline[0]).toMatchObject({id:'U1',heading:'安全性'})
+    expect(out.priorFacts[0]).toMatchObject({occurrence:1})
+    expect(out.skillResults[0].cards).toEqual([{id:'ppk',checks:['核实单位'],sourceNotes:['核实来源']}])
+    expect(out.lookupResults[0].matches).toEqual([{id:'U1',offset:1,length:3,column:3}])
+    expect(out.calculationResults[0]).toMatchObject({rounding:'保留1位',operands:[{valueOffset:1,offset:3}]})
+    expect(packet.review).not.toContain('PRIVATE')
+    expect(()=>parseBatch(JSON.stringify({...request,skillResults:[{...answer,targetId:'U999'}]}))).toThrow()
+  })
   it('relays only named opinion fields and the complete final decision',()=>{
     const previous={id:'semantic-2-1',severity:'Warning',reasonExcerpt:'原意见节选',evidence:[{id:'U1'}]}
     const packet = parseBatch(JSON.stringify({...request,

@@ -5,6 +5,7 @@ from hashlib import sha256
 
 from ..locator import LocateUnit, LOCATOR_MATERIAL, save_locator_index
 from ..material_batches import reference_sources
+from ..material_ocr import review_ocr
 from ..material_read import read_material, row_bytes
 from ..source_coverage import source_id
 
@@ -63,8 +64,11 @@ class MaterialReview:
         self.report_label = self.positions_on_disk.get(self.meta["main"],self.meta["main"])
         self.stats = {"checked":0, "total":len(self.meta["files"])-1, "limited":[],
                       "rows":0,"pairs":0,"modelExcerpts":0,"files":[]}
+        previous = dict(task, coverage={"materials": task["coverage"].get("materials", {})})
+        if task.get("materialOcr") and task.get("repairOf") and not previous["coverage"]["materials"]:
+            previous = pipe.store.verify_task_ownership(task["projectId"], task["repairOf"])
         task["coverage"]["materials"] = self.stats
-        self._read(pause,on_file)
+        self._read(pause, on_file, previous)
         pause()
 
     def _limited(self, path, reason):
@@ -72,12 +76,16 @@ class MaterialReview:
         if gap not in self.stats["limited"]:
             self.stats["limited"].append(gap)
 
-    def _read(self, pause, on_file):
+    def _read(self, pause, on_file, previous):
         remains = _MAX_RETAINED_BYTES
         for number,(file,path) in enumerate(reference_sources(self.pipe.store,self.task),1):
             pause()
+            ocr = None
             if remains>0:
+                ocr = review_ocr(self.pipe.store, self.task, path, pause, previous)
                 doc = read_material(file, path, legacy=False,
+                                    pdf_ocr=ocr,
+                                    word_tables_version=self.task.get("wordTablesVersion",1),
                                     include_hidden=self.task.get("includeHidden") is True)
             else:
                 doc = {"path":path,"rows":[],"limited":[]}
@@ -99,6 +107,16 @@ class MaterialReview:
                 remains -= cost
                 row["sourceId"] = source_id(path, row["location"])
                 rows.append(row)
+            file_stats = {"path": path}
+            if ocr is not None and ocr.status:
+                try:
+                    file_stats["ocr"] = ocr.seal(rows)
+                except Exception:
+                    rows = [row for row in rows if row.get("source") != "ocr"]
+                    reason = "本轮扫描文字未能保存，相关文字未送审，请核对原页。"
+                    limited.append(reason)
+                    details.extend({"position": f"第 {page} 页", "reason": reason} for page in ocr.status)
+            for i, row in enumerate(rows):
                 rid = (number,i)
                 self.row_map[rid] = path,row
                 for position in {row["location"],*(f["location"] for f in row["fields"])}:
@@ -114,7 +132,7 @@ class MaterialReview:
                 self.stats.setdefault("issues",[]).extend(
                     {"file":path, "position":item["position"], "reason":item["reason"]}
                     for item in (details or [{"position":"整份文件", "reason":r} for r in limited]))
-            self.stats["files"].append({"path":path,"rows":len(rows),"limited":bool(limited)})
+            self.stats["files"].append(dict(file_stats, rows=len(rows), limited=bool(limited)))
             self.stats["checked"] += int(bool(rows) and not limited)
             self.stats["rows"] += len(rows)
             on_file(number, self.stats["total"])
@@ -131,6 +149,11 @@ class MaterialReview:
         if register and not index.get_unit(key):
             anchor = LocateUnit(key,LOCATOR_MATERIAL,excerpt,index.documentVersion,
                                 materialPath=self.positions_on_disk.get(path,path),materialPosition=pos)
+            if row.get("source") == "ocr":
+                anchor.pageNo = row["pageNo"]
+                anchor.source = "ocr"
+                anchor.confidence = row["confidence"]
+                anchor.lineNumberReliable = False
             index.units.append(anchor)
             index._unit_map[key] = anchor
         return key

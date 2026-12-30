@@ -189,6 +189,7 @@ class LocateUnit:
     # 图/脚注/附录定位字段
     figureNo: int = 0
     figureLabel: str = ""
+    figureBlock: int = 0
     footnoteNo: int = 0
     appendixNo: int = 0
     appendixTitle: str = ""
@@ -199,6 +200,7 @@ class LocateUnit:
     searchText: str = ""                # 用于全文检索的归一化文本
     materialPath: str = ""
     materialPosition: str = ""
+    tablePath: str = ""              # 内表按外层表格及父单元格逐级定位
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -210,6 +212,8 @@ class LocateUnit:
         }
         if self.kind == LOCATOR_MATERIAL:
             d.update(materialPath=self.materialPath, materialPosition=self.materialPosition)
+            if self.source == "ocr" and self.pageNo:
+                d["pageNo"] = self.pageNo
         elif self.kind == LOCATOR_PAGE_LINE:
             d.update({
                 "pageNo": self.pageNo,
@@ -268,8 +272,10 @@ class LocateUnit:
             d["searchText"] = self.searchText
         if self.tableLabel:
             d["tableLabel"] = self.tableLabel
+        if self.tablePath:
+            d["tablePath"] = self.tablePath
         for key in ("bodyLineNo", "source", "axis", "confidence", "figureBbox", "preview",
-                    "figureNo", "figureLabel", "bbox"):
+                    "figureNo", "figureLabel", "figureBlock", "bbox"):
             if getattr(self, key):
                 d[key] = getattr(self, key)
         if not self.lineNumberReliable:
@@ -653,6 +659,34 @@ class LocatorBuilder:
         # BE04 FIGURE_PATTERN 为 search 式，此处按题注口径复核）
         styled = {p["paragraphNo"]:styled_caption(p.get("text",""),p.get("style",""))
                   for p in data.get("paragraphs",[]) if p.get("paragraphNo")}
+        def image_text(fig, fig_no, label):
+            image = fig.get("visual") or {}
+            if "textLines" in image or data.get("coverage", {}).get("wordImageText"):
+                if not image.get("textLines"):
+                    return
+                from .word_images import verified
+                try:
+                    lines = verified(data, fig)["textLines"]
+                except (ValueError, KeyError, TypeError):
+                    return
+            else:
+                lines = image.get("axisLabels", []) if fig_no else []
+            for line in lines:
+                key = line.get("locationId")
+                if not key or key in idx._unit_map or not line.get("text"):
+                    continue
+                marker = LocateUnit(
+                    locationId=key, kind=LOCATOR_FIGURE, excerpt=line["text"],
+                    documentVersion=idx.documentVersion, figureNo=fig_no, figureLabel=label,
+                    paragraphNo=image.get("paragraphNo", fig.get("paragraphNo", 0)),
+                    sectionNo=fig.get("sectionNo", 0), figureBlock=line.get("figureBlock", 0),
+                    axis=line.get("axis", ""), source=line.get("source", "ocr"),
+                    confidence=line.get("confidence"), bbox=line.get("bbox"),
+                    lineNumberReliable=False, zone="figure", searchText=line["text"],
+                )
+                idx.units.append(marker)
+                idx._unit_map[key] = marker
+
         for fig in data.get("figures", []):
             fig_no = fig.get("figureNo", 0)
             label = _normalize_label(fig.get("figureLabel", ""))
@@ -683,21 +717,10 @@ class LocatorBuilder:
                 parts = re.split(r"[-–—.]", label)
                 if len(parts) >= 2:
                     idx._target_map.setdefault((REF_FIGURE, parts[0]), loc_id)
-            image = fig.get("visual") or {}
-            for axis in image.get("axisLabels", []):
-                axis_id = axis.get("locationId")
-                if not axis_id or axis_id in idx._unit_map or not axis.get("text"):
-                    continue
-                marker = LocateUnit(
-                    locationId=axis_id, kind=LOCATOR_FIGURE, excerpt=axis["text"],
-                    documentVersion=idx.documentVersion, figureNo=fig_no, figureLabel=label,
-                    paragraphNo=image.get("paragraphNo", unit.paragraphNo), sectionNo=unit.sectionNo,
-                    axis=axis.get("axis", ""), source=axis.get("source","ocr"),
-                    confidence=axis.get("confidence"), bbox=axis.get("bbox"),
-                    lineNumberReliable=False, zone="figure", searchText=axis["text"],
-                )
-                idx.units.append(marker)
-                idx._unit_map[axis_id] = marker
+            image_text(fig, fig_no, label)
+        # No printed label or reference target is created for an inline image.
+        for image in data.get("inlineImages", []):
+            image_text(image, 0, "")
 
         # 表格（题注按题注行口径匹配：caption 须为"表 N"/"续表 N"题注行，
         # 避免把普通段落误认作表题；续表不注册为新表标签，归入原表关联）
@@ -712,17 +735,18 @@ class LocatorBuilder:
             unit = LocateUnit(
                 locationId=loc_id,
                 kind=LOCATOR_TABLE_REGION,
-                excerpt=caption or f"表 {tbl_no}",
+                excerpt=caption or tbl.get("tablePath") or f"表 {tbl_no}",
                 documentVersion=idx.documentVersion,
                 tableNo=tbl_no,
                 tableLabel=label,
+                tablePath=tbl.get("tablePath",""),
                 sectionNo=sec_no,
                 zone="body",
                 searchText=caption,
             )
             idx.units.append(unit)
             idx._unit_map[loc_id] = unit
-            if not tbl.get("isContinuation"):
+            if not tbl.get("isContinuation") and not unit.tablePath:
                 idx._target_map.setdefault((REF_TABLE, str(tbl_no)), loc_id)
                 if label:
                     idx._target_map.setdefault((REF_TABLE, label), loc_id)
@@ -879,6 +903,7 @@ class LocatorBuilder:
                         sectionNo=sec_no,
                         tableNo=tbl_no,
                         tableLabel=_normalize_label(tbl.get("tableLabel", "")).upper(),
+                        tablePath=tbl.get("tablePath",""),
                         row=r,
                         col=c,
                         zone="body",
@@ -1079,7 +1104,7 @@ def _rebuild_target_map(idx: LocatorIndex) -> None:
                     idx._target_map.setdefault((REF_FIGURE, label), unit.locationId)
                 else:
                     idx._target_map.setdefault((REF_TABLE, label), unit.locationId)
-        elif unit.kind == LOCATOR_TABLE_REGION and unit.tableNo:
+        elif unit.kind == LOCATOR_TABLE_REGION and unit.tableNo and not unit.tablePath:
             idx._target_map.setdefault((REF_TABLE, str(unit.tableNo)), unit.locationId)
             if unit.tableLabel:
                 idx._target_map.setdefault((REF_TABLE, unit.tableLabel), unit.locationId)
@@ -1108,7 +1133,7 @@ def _unit_from_dict(d: dict[str, Any]) -> LocateUnit:
         "searchText": d.get("searchText", ""),
     }
     for key in ("pageNo", "lineNo", "sectionNo", "paragraphNo", "tableNo",
-                "row", "col", "figureNo", "footnoteNo", "appendixNo"):
+                "row", "col", "figureNo", "figureBlock", "footnoteNo", "appendixNo"):
         if key in d:
             kwargs[key] = d[key]
     for key in ("bbox", "bodyLineNo", "lineNumberReliable", "source", "axis", "confidence",
@@ -1116,7 +1141,7 @@ def _unit_from_dict(d: dict[str, Any]) -> LocateUnit:
         if key in d:
             kwargs[key] = d[key]
     for key in ("sectionHeading", "tableLabel", "figureLabel", "appendixTitle", "restrictedReason",
-                "materialPath", "materialPosition"):
+                "materialPath", "materialPosition", "tablePath"):
         if key in d:
             kwargs[key] = d[key]
     return LocateUnit(**kwargs)
@@ -1294,7 +1319,9 @@ class LocatorQuery:
     @staticmethod
     def _extra_detail(unit: LocateUnit) -> dict[str, Any]:
         extra = {k: getattr(unit, k) for k in ("preview", "source", "confidence", "axis",
-                 "figureLabel", "figureNo", "bbox", "tableLabel") if getattr(unit,k)}
+                 "figureLabel", "figureNo", "figureBlock", "bbox", "tableLabel", "tablePath") if getattr(unit,k)}
+        if unit.figureBlock:
+            extra["lineNumberReliable"] = False
         if unit.kind == LOCATOR_PAGE_LINE:
             extra["lineNumberReliable"] = unit.lineNumberReliable
             if unit.bodyLineNo:
@@ -1306,7 +1333,10 @@ class LocatorQuery:
     def _build_detail(self, unit: LocateUnit) -> dict[str, Any]:
         """构建定位详情。"""
         if unit.kind == LOCATOR_MATERIAL:
-            return {"materialPath":unit.materialPath, "materialPosition":unit.materialPosition}
+            extra = {"materialPath":unit.materialPath, "materialPosition":unit.materialPosition}
+            if unit.source == "ocr":
+                extra.update(source="ocr", confidence=unit.confidence, pageNo=unit.pageNo, lineNumberReliable=False)
+            return extra
         if unit.kind == LOCATOR_PAGE_LINE:
             return {
                 "pageNo": unit.pageNo,
@@ -1368,6 +1398,11 @@ class LocatorQuery:
         """构建人类可读的定位描述（FE05 展示用）。"""
         if unit.source == "vision":
             return f"第 {unit.pageNo} 页 · AI 读图（请对照原页）"
+        if unit.figureBlock:
+            text = {"x": "横轴", "y": "纵轴"}.get(unit.axis, f"图内文字块 {unit.figureBlock}")
+            if not unit.figureNo:
+                return f"第 {unit.paragraphNo} 段 · {text}"
+            return f"第 {unit.paragraphNo} 段 · 图 {unit.figureLabel or unit.figureNo} · {text}"
         if unit.axis:
             page = f"第 {unit.pageNo} 页 " if unit.pageNo else ""
             return page + f"图 {unit.figureLabel or unit.figureNo} " + ("横轴" if unit.axis=="x" else "纵轴")
@@ -1396,12 +1431,13 @@ class LocatorQuery:
         if unit.kind == LOCATOR_TABLE_CELL:
             if unit.sectionNo > 0:
                 title = self._section_titles.get(unit.sectionNo,"")
-                return f"表 {unit.tableLabel or unit.tableNo} 第 {unit.row + 1} 行第 {unit.col + 1} 列" + (f"（{title}）" if title else "")
+                table = unit.tablePath or f"表 {unit.tableLabel or unit.tableNo}"
+                return f"{table} 第 {unit.row + 1} 行第 {unit.col + 1} 列" + (f"（{title}）" if title else "")
             return f"表 {unit.tableLabel or unit.tableNo} 第 {unit.row + 1} 行第 {unit.col + 1} 列（第 {unit.pageNo} 页）"
         if unit.kind == LOCATOR_TABLE_REGION:
             if unit.sectionNo > 0:
                 title = self._section_titles.get(unit.sectionNo,"")
-                return f"表 {unit.tableLabel or unit.tableNo}" + (f"（{title}）" if title else "")
+                return (unit.tablePath or f"表 {unit.tableLabel or unit.tableNo}") + (f"（{title}）" if title else "")
             return f"表 {unit.tableNo}（第 {unit.pageNo} 页）"
         if unit.kind == LOCATOR_FIGURE:
             if unit.figureLabel:

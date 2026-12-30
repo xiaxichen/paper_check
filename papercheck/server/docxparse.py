@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from zipfile import ZipFile
 import docx
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.table import Table
+from docx.text.paragraph import Paragraph
 from lxml import etree as ET
 
 from . import ocr
@@ -137,6 +139,8 @@ class DocxTable:
     captionParagraphNo: int = 0
     tableLabel: str = ""  # 印刷表号，如 A1。tableNo 始终是文内表格的物理序号。
     mergedCells: list[list[int]] = field(default_factory=list)
+    tablePath: str = ""
+    parentCell: dict[str,int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -151,6 +155,7 @@ class DocxTable:
             "captionParagraphNo": self.captionParagraphNo,
             "tableLabel": self.tableLabel,
             "mergedCells": self.mergedCells,
+            **({"tablePath": self.tablePath, "parentCell": self.parentCell} if self.tablePath else {}),
             "caption": self.caption,
         }
 
@@ -266,6 +271,7 @@ class DocxParseIndex:
     figures: list[DocxFigure] = field(default_factory=list)
     appendices: list[DocxAppendix] = field(default_factory=list)
     ocrFingerprint: str = field(default_factory=ocr.cache_fingerprint)
+    inlineImages: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -284,6 +290,7 @@ class DocxParseIndex:
             "footnotes": [fn.to_dict() for fn in self.footnotes],
             "figures": [f.to_dict() for f in self.figures],
             "appendices": [a.to_dict() for a in self.appendices],
+            **({"inlineImages": self.inlineImages} if self.inlineImages else {}),
         }
 
 
@@ -428,7 +435,8 @@ class DocxParseEngine:
     # ---- 表格提取（含续表识别） --------------------------------------------
 
     def _extract_tables(
-        self, doc: docx.Document, paragraphs: list[DocxParagraph]
+        self, doc: docx.Document, paragraphs: list[DocxParagraph],
+        physical: dict[int, DocxTable] | None = None,
     ) -> list[DocxTable]:
         """按正文 XML 顺序归属章节。仅相邻的题注段落可作为表题，避免跨表、跨章借题。"""
         ordered: list[DocxParagraph | Table] = []
@@ -475,19 +483,29 @@ class DocxParseEngine:
                     break
             title = caption.text if caption else ""
             is_continuation = bool(CONTINUED_TABLE_PATTERN.search(title))
-            data, merged = _grid_with_spans(block)
             table_no = len(tables) + 1
-            tables.append(DocxTable(
-                tableNo=table_no, rows=len(data), cols=len(block.columns) if data else 0,
-                data=data, caption=title, tableLabel=label, sectionNo=section_no,
-                mergedCells=merged,
-                afterParagraphNo=previous.paragraphNo if previous else 0,
-                captionParagraphNo=caption.paragraphNo if caption else 0,
-                isContinuation=is_continuation,
-                continuationOf=last_table_number if is_continuation else 0,
-            ))
+            if physical is None:
+                data, merged = _grid_with_spans(block)
+                grid = DocxTable(table_no,len(data),len(block.columns) if data else 0,
+                                 data=data,mergedCells=merged)
+            else:
+                grid = physical[table_no]
+            grid.caption, grid.tableLabel, grid.sectionNo = title, label, section_no
+            grid.afterParagraphNo = previous.paragraphNo if previous else 0
+            grid.captionParagraphNo = caption.paragraphNo if caption else 0
+            grid.isContinuation = is_continuation
+            grid.continuationOf = last_table_number if is_continuation else 0
+            tables.append(grid)
             if not is_continuation:
                 last_table_number = table_no
+        if physical is not None:
+            # Body table numbers are never shifted by an added or removed
+            # inner table. Ancestors precede descendants in this second range.
+            for number in range(len(tables)+1,len(physical)+1):
+                grid = physical[number]
+                parent = tables[grid.parentCell["tableNo"]-1]
+                grid.sectionNo, grid.afterParagraphNo = parent.sectionNo,parent.afterParagraphNo
+                tables.append(grid)
         return tables
 
     # ---- 脚注提取（读底层 XML） --------------------------------------------
@@ -663,7 +681,7 @@ class DocxParseEngine:
         project_id: str,
         document_version: str,
         task_id: str,
-        *, full_review: bool = False,
+        *, full_review: bool = False, word_tables_version: int = 2, word_image_text: bool = False,
     ) -> DocxParseIndex:
         """对快照 DOCX 做完整结构化解析。
 
@@ -678,6 +696,9 @@ class DocxParseEngine:
         """
         snap = Path(snapshot_path)
         self.validate_snapshot(snap)
+        if not full_review:
+            word_tables_version = 1
+        word_image_text = bool(word_image_text is True and word_tables_version == 2 and sys.platform == "darwin")
         snap_sha = self._snapshot_sha256(snap)
 
         cache_dir = self.store.cache_dir(project_id)
@@ -689,6 +710,8 @@ class DocxParseEngine:
             if (isinstance(existing, dict) and existing.get("snapshotSha256") == snap_sha
                     and ocr.cache_matches(existing)
                     and bool(existing.get("coverage", {}).get("visibleTextOnly")) == full_review
+                    and existing.get("coverage", {}).get("wordTablesVersion",1) == word_tables_version
+                    and bool(existing.get("coverage", {}).get("wordImageText")) == word_image_text
                     and all("visual" in fig for fig in existing.get("figures", []))
                     and all("afterParagraphNo" in table and "mergedCells" in table for table in existing.get("tables", []))):
                 logger.info("复用已有 DOCX 解析索引 %s", index_path)
@@ -696,30 +719,80 @@ class DocxParseEngine:
 
         doc = docx.Document(str(snap))
         visibility = None
+        physical = None
+        pictures = None
+        image_records = []
+        inline_images = []
         if full_review:
             from .word_scope import WordScope
+            from .word_tables import WordTables
             with ZipFile(snap) as package:
-                visibility = WordScope(package)
+                visibility = WordScope(package,word_tables_version=word_tables_version)
+            if word_tables_version == 2:
+                walker = WordTables(visibility)
+                body_count = len(doc.tables)
+                outer = 0
+                physical = {}
+            if word_image_text:
+                from .word_images import ImagePairs
+                pictures = ImagePairs()
+                paragraph_no = 0
             # Paragraph.text and Cell.text include hidden runs. Filter before deriving
             # captions, headings, locator excerpts and any model-visible content.
             for block in doc.element.body:
+                if pictures and block.tag != f"{{{NS_WPML}}}p":
+                    pictures.barrier()
                 if block.tag == f"{{{NS_WPML}}}p":
                     visibility.filter(block)
+                    if pictures:
+                        paragraph_no += 1
+                        pictures.paragraph(block, paragraph_no)
                 elif block.tag == f"{{{NS_WPML}}}tbl":
-                    for row in block.iterchildren(f"{{{NS_WPML}}}tr"):
-                        visibility.filter(row)
+                    if physical is None:
+                        for row in block.iterchildren(f"{{{NS_WPML}}}tr"):
+                            visibility.filter(row)
+                        continue
+                    outer += 1
+                    physical[outer] = DocxTable(outer,0,0)
+                    for r,row in enumerate(block.iterchildren(f"{{{NS_WPML}}}tr"),1):
+                        for entry in walker.rows(row, outer, r):
+                            number = entry.address.number(body_count)
+                            if number not in physical:
+                                physical[number] = DocxTable(number,0,0,
+                                    **entry.address.provenance(body_count))
+                            grid = physical[number]
+                            values = [""] * entry.width
+                            for col,tc in entry.cells:
+                                # Only direct paragraphs belong to this cell. Keep
+                                # paragraph boundaries for exact in-cell quotations.
+                                values[col-1] = "\n".join(
+                                    Paragraph(p,None).text for p in tc.iterchildren(f"{{{NS_WPML}}}p")
+                                ).strip()
+                            grid.rows += 1
+                            grid.cols = max(grid.cols,entry.width)
+                            grid.data.append(values)
 
         # 提取各结构
         sections = self._extract_sections(doc)
         paragraphs = self._extract_paragraphs(doc, sections)
-        tables = self._extract_tables(doc, paragraphs)
+        tables = self._extract_tables(doc, paragraphs, physical)
         footnotes = self._extract_footnotes(doc, visibility)
         self._link_footnotes_to_paragraphs(doc, paragraphs, footnotes)
         figures = self._extract_figures(paragraphs, sections)
-        if figures:
+        if figures or pictures and pictures.pictures:
             from .ocr_figures import index_docx_figures
             with ocr.document_session():
-                index_docx_figures(doc, figures, cache_dir / document_version)
+                if pictures:
+                    from .word_images import index as index_word_images
+                    try:
+                        with ZipFile(snap) as package:
+                            targets = pictures.targets(package)
+                    except Exception:
+                        targets = {}
+                    image_records, inline_images = index_word_images(doc, figures, paragraphs, targets, cache_dir / document_version,
+                        {"taskId": task_id, "documentVersion": document_version, "snapshotSha256": snap_sha})
+                else:
+                    index_docx_figures(doc, figures, cache_dir / document_version)
         appendices = self._extract_appendices(paragraphs, sections)
 
         # 构建章节级索引（与 PDF PageIndex 同构）
@@ -738,6 +811,7 @@ class DocxParseEngine:
             tables=tables,
             footnotes=footnotes,
             figures=figures,
+            inlineImages=inline_images,
             appendices=appendices,
         )
 
@@ -745,6 +819,10 @@ class DocxParseEngine:
         index.coverage = self._build_coverage(index)
         if full_review:
             index.coverage["visibleTextOnly"] = True
+            if word_tables_version == 2:
+                index.coverage["wordTablesVersion"] = 2
+            if word_image_text:
+                index.coverage.update(wordImageText=True, wordImageRecords=image_records)
 
         # 原子落盘
         atomic_write_json(index_path, index.to_dict())
@@ -951,6 +1029,8 @@ class DocxParseEngine:
                 afterParagraphNo=td.get("afterParagraphNo", 0),
                 captionParagraphNo=td.get("captionParagraphNo", 0),
                 tableLabel=td.get("tableLabel", ""),
+                tablePath=td.get("tablePath",""),
+                parentCell=td.get("parentCell",{}),
                 mergedCells=td.get("mergedCells", []),
                 caption=td.get("caption", ""),
             ))
@@ -1016,6 +1096,8 @@ class DocxParseEngine:
                     afterParagraphNo=tld.get("afterParagraphNo", 0),
                     captionParagraphNo=tld.get("captionParagraphNo", 0),
                     tableLabel=tld.get("tableLabel", ""),
+                    tablePath=tld.get("tablePath",""),
+                    parentCell=tld.get("parentCell",{}),
                     mergedCells=tld.get("mergedCells", []),
                     caption=tld.get("caption", ""),
                 ))
@@ -1068,6 +1150,7 @@ class DocxParseEngine:
             tables=tables,
             footnotes=footnotes,
             figures=figures,
+            inlineImages=data.get("inlineImages", []),
             appendices=appendices,
         )
 

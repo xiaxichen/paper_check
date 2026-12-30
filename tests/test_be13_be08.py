@@ -718,7 +718,7 @@ class ExportContentTestCase(unittest.TestCase):
         self.assertIn("方法", str(scope_cell))
 
     def test_export_preserves_references_labels(self):
-        """依据列保留 references 标注（国内依据/国际补充依据）。"""
+        """历史未绑定编号的文献保留原始题名并提示核实。"""
         save_path = self.tmp / "export-refs.xlsx"
         export_to_xlsx(
             self.store, "proj-a", self.task_id, "result-content", "standard", save_path
@@ -727,13 +727,14 @@ class ExportContentTestCase(unittest.TestCase):
         ws = wb.active
         # 05 号在第 14 行，列 7 为判断依据
         reason_cell = ws.cell(row=14, column=7).value
-        self.assertIn("国际补充依据", str(reason_cell))
+        self.assertNotIn("国际补充依据", str(reason_cell))
+        self.assertEqual(str(reason_cell).count("出处待核"), 2)
         # 应包含两份指南的 title
         self.assertIn("某国际人群药代动力学报告指南", str(reason_cell))
         self.assertIn("某国际生理药代动力学报告指南", str(reason_cell))
 
-    def test_export_domestic_reference_label(self):
-        """依据列保留"国内依据"标注。"""
+    def test_export_unbound_domestic_reference_label(self):
+        """无内置编号的国内出处保留标题，并提示核实。"""
         # 添加一条有国内依据的 finding
         domestic_refs = [
             {"kind": "domestic", "title": "NMPA 指导原则", "version": "2023",
@@ -742,7 +743,7 @@ class ExportContentTestCase(unittest.TestCase):
         findings = [
             make_finding(
                 severity="Warning", category="G01", min_tier="relaxed",
-                page=1, line=1, reason="有国内依据",
+                page=1, line=1, reason="需要核对原文。",
                 references=domestic_refs,
             ),
         ]
@@ -763,7 +764,8 @@ class ExportContentTestCase(unittest.TestCase):
         wb = load_workbook(str(save_path))
         ws = wb.active
         reason_cell = ws.cell(row=10, column=7).value
-        self.assertIn("国内依据", str(reason_cell))
+        self.assertNotIn("国内依据", str(reason_cell))
+        self.assertIn("出处待核", str(reason_cell))
 
     def test_export_header_has_seven_columns(self):
         """表头含七列统一口径。"""

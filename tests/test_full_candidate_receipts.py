@@ -39,7 +39,11 @@ def test_full_checks_every_candidate_and_citation_without_altering_the_legacy_co
     batch = {f"U{i}": unit(quote, i) for i in range(1, 24)}
     refs = [dict(id=key, quote=quote) for key in list(batch)[1:]]
     reason = "请核实文内表述的一致性。" * 24 + "\r\n并核对末句。"
-    rows = [item("该段")] * 105 + [item(quote, reason=reason, related=refs)]
+    # The short phrase occurs 40 times. Keep the high-volume fixture grounded
+    # at one explicit occurrence so this remains an ordinal/count test.
+    first = item("该段")
+    first["source"]["occurrence"] = 1
+    rows = [first] * 105 + [item(quote, reason=reason, related=refs)]
     text = json.dumps({"findings": rows, "receipts": []})
     with pytest.raises(ReviewFormatError, match="30"):
         parse_findings(text)
@@ -93,7 +97,9 @@ def test_detail_never_echoes_provider_fields_or_unsafe_content():
 def test_full_referrals_keep_their_ordinal_through_capture(tmp_path, monkeypatch, fail_at):
     method = "本节记录了各分析步骤。" * 40 + "分析采用 PBPK 模型。"
     reason = "请核实所用模型的版本说明。" * 25
-    rows = [item("本节")] * 105 + [item(method, key="U2", reason=reason, category="报告遗漏"), item("未匹配")]
+    first = item("本节")
+    first["source"]["offset"] = 0
+    rows = [first] * 105 + [item(method, key="U2", reason=reason, category="报告遗漏"), item("未匹配")]
     targets = [Target(k, "main", (k,)) for k in ("U1", "U2")]
     receipts = {"U1": {"verdict": "issue"}, "U2": {"verdict": "uncertain"}}
     result = semantic.verify_candidates(rows, {"U1": unit(method), "U2": unit(method, 2)}, {},

@@ -119,7 +119,9 @@
 .chat-context > div:last-child {border-bottom:1px solid var(--line)}
 .chat-context .is-target {background:#fff8e3}
 .chat-context small {color:var(--secondary);display:block;font-size:12px}
-.chat-context p {white-space:pre-wrap}
+.chat-context p {white-space:pre-wrap;overflow-wrap:anywhere}
+.chat-context mark {background:#ffda83;color:#342500;font-weight:650;padding:0 .04em;border-radius:.12em}
+.chat-quote {overflow-wrap:anywhere}
 .chat-cells {display:flex;gap:4px;overflow:auto}
 .chat-cells > div {flex:1 0 min(112px,85%);border:1px solid var(--line);padding:6px;background:white;overflow-wrap:anywhere}
 .chat-cells .is-target {border-color:#e1be6e;background:#fff0bc;font-weight:600}

@@ -1,13 +1,15 @@
 # 文档自查　Mac 双架构发布
 
-## 3034 独立试用
+## 3035 独立试用
 
-本工程使用 `coverage_trial.py` 构建「文档自查·覆盖引导试用」，沿用 3033 的独立应用标识、试用资料库与钥匙串服务。请准备 Python 3.12 及锁定的离线依赖。以下命令分别在全新输出路径生成两种应用，并校验实际随包脚本。
+本工程使用 `coverage_trial.py` 构建「文档自查·覆盖引导试用」，沿用 3034 的独立应用标识、试用资料库与钥匙串服务。请准备 Python 3.12 及锁定的离线依赖。以下命令分别在全新输出路径生成两种应用，并校验实际随包脚本。
 
 ```sh
-python3.12 -EB scripts/release/coverage_trial.py --arch arm64 --cache "$CACHE" --output "$OUT/arm64"
-python3.12 -EB scripts/release/coverage_trial.py --arch x86_64 --cache "$CACHE" --output "$OUT/x86_64"
+python3.12 -EB scripts/release/coverage_trial.py --require-git --arch arm64 --cache "$CACHE" --output "$OUT/arm64"
+python3.12 -EB scripts/release/coverage_trial.py --require-git --arch x86_64 --cache "$CACHE" --output "$OUT/x86_64"
 ```
+
+版本由 Git 管理。发布时在当前提交的干净工作树内运行上述命令，将 OUT 设为仓库 outputs 下的新目录。构建器会核对当前提交包含的每一份构建输入。任一构建文件未提交或内容变更时，发布检查会停止。可从应用的 Contents/Resources/build.json 读取 gitCommit，或在 Contents/Info.plist 查看 PapercheckCommit。两份包必须指向同一提交。个人项目、模型设置、安装包和本机验收输出均由 .gitignore 隔离。
 
 本机在请求前标记原文位置，AI 负责审查判断与合并。问题清单与两种导出附带短上下文。旧结果按原来源回看。操作与迁移请看[安装说明](安装与回退.txt)。下文记录常用版独立发布通道及历史专属脚本，涉及历史版的断言按其对应工程执行。
 

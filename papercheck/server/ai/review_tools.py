@@ -1,86 +1,121 @@
 """Read-only tools for the full review. Every operand must come from this request."""
 from __future__ import annotations
 
-from decimal import Decimal, DecimalException, localcontext
-from math import prod
+from decimal import DecimalException
 import re
 
 from . import semantic
+from .review_lookup import MAX_READS, limit_lookup, lookup as _lookup
+from .verified_math import OPERATIONS, InvalidCalculation, evaluate, locate_value
 
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,31}")
-_NUMBER = re.compile(r"[+\-−]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
-_OPERATIONS = ("sum", "subtract", "multiply", "divide", "percent", "mean")
 MAX_TOOL_REQUESTS = 12
-MAX_READS = 12
 MAX_ROUNDS = 3
 
 
-def _operand(ref, evidence):
-    semantic._evidence(ref, evidence)
-    quote = ref["quote"]
-    raw = ref.get("value", quote.strip())
-    if (not isinstance(raw, str) or len(raw) > 48 or not _NUMBER.fullmatch(raw)
-            or raw not in quote or not semantic._intact_number(raw, quote)):
+def instructions():
+    """The full-review tool protocol. Positions and identifiers are assigned locally."""
+    return """
+需要更多证据时在根层 lookups 数组中逐项请求。例 {"targetId":"目标编号","query":"分析集"}、{"targetId":"目标编号","near":"U3","radius":2}、{"targetId":"目标编号","file":1,"position":"统计!B2"}。可用 ids 数组按原编号读取。file 为 0 主稿或附件序号，省略时检索全部获准材料。可按 page 页、section 章、sheet 工作表限定，按 nextOffset 传 offset 续查。lookupResults 给出命中编号及缺口，matches 可查每个命中在片段内的起点和长度，对应文字见 units 和 context。遇到跨片命中时按 matches 中 segments 的次序逐片引用，核实所有片段齐全后再判断。
+发现可能的计算差异、准备据此提出意见时，只要所需原始数字齐全、下述操作适用，请先请求复算，就算是简单四则运算也如此。仅对照两个已给出的数字、原文没有计算疑点时无需复算。工具请求和 receipts、findings 并列写在根层，后两者本批为空也请给 []。
+复算用 calculations 数组。例 {"targetId":"目标编号","id":"k1","operation":"percent","digits":1,"operands":[{"id":"U1","quote":"完成 7 人","value":"7"},{"id":"M1R2","column":2,"quote":"8","value":"8"}]}。按顺序给来源、逐字引文和完整数值，表格加实际列号。同一引文重复时用 occurrence 选第几次或 offset 指定起点（普通文本相对片段，表格相对 column 所指单元格，偏移从 0 起）。同一数值在引文中重复时用 valueOffset 指定它在引文内的起点。digits 可选 0 至 12 位小数。sum 求和、subtract 相减、multiply 乘积、divide 或 ratio 相除、percent 分子除以分母乘百、percent_change 按基线和末次求相对变化率、mean 平均、weighted_mean 值和非负权重交替给出、geometric_mean 几何均值、median 中位数、sd 样本标准差、cv 样本标准差除以均值乘百。
+请求工具的目标留待下一轮回答，其余照常给出回执，保留 findings 数组。复算前核对口径和单位。对已经取得成功 calculationResults 的该项直接作出判断，勿重复请求，意见用 calculationIds 数组（如 ["k1"]）引用已返回的计算，说明数据来源、算法和结果。证据不足或工具失败时说明缺口。
+"""
+
+
+def calculation_index(results):
+    """Calculation IDs are scoped to a target. Never choose between conflicting replies."""
+    index, conflicts = {}, set()
+    for answer in results:
+        if answer.get("status") != "completed":
+            continue
+        key = answer["targetId"], answer["id"]
+        if key in index and index[key] != answer:
+            conflicts.add(key)
+        else:
+            index[key] = answer
+    for key in conflicts:
+        index.pop(key)
+    return index
+
+
+def _position(plan, ref, column):
+    """Project the precomputed index, never a provider-supplied label or path."""
+    key=ref.partition("P")[0]
+    src=plan.sources[key]
+    marker=plan.marker(ref)
+    if column is not None:
+        if "!" in src.marker and (src.addresses or {}).get(column):
+            marker=src.marker.rpartition("!")[0]+"!"+src.addresses[column]
+        else:
+            marker=src.marker+f" 第 {column} 列"
+    if key.startswith("M"):
+        return f"佐证 {int(key[1:].partition('R')[0])} · {marker}"
+    return marker
+
+
+def _operand(ref, evidence, plan):
+    if (not isinstance(ref,dict) or set(ref)-{"id","quote","value","valueOffset","offset",
+                                             "occurrence","column","page","pageNo","line","lineNo"}
+            or "valueOffset" in ref and type(ref["valueOffset"]) is not int):
         raise ValueError("operand")
-    return ({"id": ref["id"], "quote": quote, "value": raw,
-             **({"column": ref["column"]} if "column" in ref else {})},
-            Decimal(raw.replace("−", "-").replace(",", "")))
+    key,quote=ref["id"],ref["quote"]
+    if not isinstance(quote,str) or len(quote)>1200:
+        raise ValueError("quote")
+    anchor=semantic._evidence(ref,evidence)
+    unit,_=evidence[key]
+    column=None
+    if unit.cells:
+        uid=anchor["unitId"]
+        column=unit.cell_positions[uid][1]+1
+        text=next(v for k,v in unit.cells if k==uid)
+    else:
+        text=unit.text
+    start=anchor.get("offset")
+    if start is None:
+        # Older text and table anchors may lack offsets. Use only an exact
+        # unique occurrence. Never let another occurrence justify this one.
+        start=text.find(quote)
+        if start<0 or text.find(quote,start+1)>=0:
+            raise InvalidCalculation("原始数值的引文有多处吻合，请补充上下文、列号或准确偏移。")
+    raw=ref.get("value",quote.strip())
+    value_at=locate_value(text,start,quote,raw,ref.get("valueOffset"))
+    selected={"id":key,"quote":quote,"value":raw}
+    if column is not None:
+        selected["column"]=column
+    for name in ("offset","occurrence","valueOffset"):
+        if name in ref:
+            selected[name]=ref[name]
+    if plan is not None:
+        # Some compact contexts supply only a short quotation. Rebase it to
+        # the original fragment for durable replay, not to another identical
+        # word in the full passage. Cell offsets are always cell-relative.
+        offset = start if column is not None else start - plan.offsets[key]
+        selected.pop("occurrence", None)
+        selected.update(position=_position(plan,key,column),valueOffset=value_at,offset=offset)
+    return selected
 
 
-def calculate(request, evidence):
-    """Perform only arithmetic named by the model. No formula language or executable text."""
-    key, op = request.get("id"), request.get("operation")
-    if not isinstance(key, str) or not _ID.fullmatch(key) or op not in _OPERATIONS:
-        return {"status": "unavailable", "reason": "无法识别计算编号或运算。"}
-    result = {"id": key, "operation": op, "status": "unavailable"}
-    args = request.get("operands")
-    if not isinstance(args, list) or not 1 <= len(args) <= 32:
-        return {**result, "reason": "缺少可核实的原始输入或输入项过多。"}
-    if op in ("subtract", "divide", "percent") and len(args) != 2:
-        return {**result, "reason": "缺少分子或分母。" if op != "subtract" else "需要两个操作数。"}
+def calculate(request, evidence, plan=None):
+    """Perform bounded operations only over original values verified in this exact packet."""
+    key,op=request.get("id"),request.get("operation")
+    if not isinstance(key,str) or not _ID.fullmatch(key) or not isinstance(op,str) or op not in OPERATIONS:
+        return {"status":"unavailable","reason":"无法识别计算编号或运算。"}
+    base={"id":key,"operation":op,"status":"unavailable"}
+    args=request.get("operands")
+    if set(request)-{"id","operation","operands","digits","targetId"}:
+        return {**base,"reason":"请只提供已支持的计算字段。"}
+    if not isinstance(args,list) or not 1<=len(args)<=32:
+        return {**base,"reason":"缺少可核实的原始输入或输入项过多。"}
+    if "digits" in request and type(request["digits"]) is not int:
+        return {**base,"reason":"小数位数须为 0 至 12 的整数。"}
     try:
-        inputs, numbers = zip(*(_operand(r, evidence) for r in args))
-        result["operands"] = list(inputs)
-        if op in ("divide", "percent") and numbers[1] == 0:
-            return {**result, "reason": "分母为零，未取得结果。"}
-        with localcontext() as ctx:
-            ctx.prec = 50
-            if op == "sum":
-                value = sum(numbers)
-            elif op == "subtract":
-                value = numbers[0] - numbers[1]
-            elif op == "multiply":
-                value = prod(numbers)
-            elif op == "mean":
-                value = sum(numbers) / len(numbers)
-            else:
-                value = numbers[0] * (100 if op == "percent" else 1) / numbers[1]
-            result.update(status="completed", value=format(value, "f"), unit="%" if op == "percent" else "")
-    except (ValueError, TypeError, KeyError, DecimalException):
-        result.update(reason="原始数值或位置未通过核验，请补充对应的逐字引文和列号。")
-    return result
-
-
-def _lookup(request, plan):
-    """Literal search over the approved immutable index. Never opens paths or other documents."""
-    keys = request.get("ids")
-    query = request.get("query")
-    if (isinstance(keys, list) and query is None and 0 < len(keys) <= MAX_READS
-            and all(isinstance(k, str) and k in plan.fragments for k in keys)):
-        return {"status": "completed", "ids": list(dict.fromkeys(keys))}
-    if not keys and isinstance(query, str) and query.strip() and len(query) <= 160:
-        try:
-            semantic.safe_text(query)
-        except semantic.EvidenceError:
-            return {"status": "unavailable", "ids": [], "reason": "请限定在本轮原文中查找。"}
-        matches = []
-        for key in (*plan.main_parts, *plan.material_parts):
-            if query in plan.fragments[key][1]:
-                matches.append(key)
-                if len(matches) > MAX_READS:
-                    break
-        return {"status": "completed", "ids": matches[:MAX_READS], "more": len(matches) > MAX_READS}
-    return {"status": "unavailable", "ids": [], "reason": "请提供本轮有效编号或一段查找原文。"}
+        inputs=[_operand(r,evidence,plan) for r in args]
+        return {**base,**evaluate(op,inputs,request.get("digits"))}
+    except InvalidCalculation as exc:
+        return {**base,"reason":str(exc)}
+    except (ValueError,TypeError,KeyError,DecimalException,StopIteration):
+        return {**base,"reason":"原始数值或位置未通过核验，请补充对应的逐字引文和列号。"}
 
 
 def resolve(data, targets, evidence, plan):
@@ -103,7 +138,7 @@ def resolve(data, targets, evidence, plan):
                     key = next((k for k in keys if isinstance(k, str) and k in known), None)
             if not isinstance(key, str) or key not in known:
                 raise ValueError("target")
-            result = _lookup(row, plan) if field == "lookups" else calculate(row, evidence)
+            result = _lookup(row, plan) if field == "lookups" else calculate(row, evidence, plan)
             by_target.setdefault(key, {}).setdefault(field, []).append({**result, "targetId": key})
     return by_target
 
