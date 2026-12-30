@@ -45,7 +45,7 @@ class LocalStandIn(SyntheticModel):
         self._reply({"choices":[dict(finish_reason="stop",message=dict(content=text))]})
 
 
-def sample(folder, revision):
+def sample(folder, revision, *, report=None):
     folder.mkdir()
     claim = [
         "研究编号 CL-101。","研究结果","本研究共纳入118例受试者。",
@@ -56,8 +56,13 @@ def sample(folder, revision):
     rows = [columns,["CL-101",108,105,128,4,98]]
     if revision:
         rows = [columns,["CL-101",118,100,129,4,None]]
-    (folder/"临床试验报告.docx").write_bytes(word("临床试验报告",claim))
+    # Only the workbook changes in this scenario. Re-serialising identical
+    # Word content can change the ZIP timestamps and create a second version.
+    if report is None:
+        report = word("临床试验报告",claim)
+    (folder/"临床试验报告.docx").write_bytes(report)
     (folder/"附表.xlsx").write_bytes(workbook(rows))
+    return report
 
 
 def run(args):
@@ -67,8 +72,10 @@ def run(args):
         data,home,workspace = base/"data",base/"home",base/"合成试验项目"
         for d in (data,home,workspace):
             d.mkdir(mode=0o700)
-        sample(base/"first",False)
-        sample(base/"second",True)
+        same_report = sample(base/"first",False)
+        sample(base/"second",True,report=same_report)
+        assert (base/"first"/"临床试验报告.docx").read_bytes() == (base/"second"/"临床试验报告.docx").read_bytes()
+        assert (base/"first"/"附表.xlsx").read_bytes() != (base/"second"/"附表.xlsx").read_bytes()
         model.calls = []
         Thread(target=model.serve_forever,daemon=True).start()
         runs = {}
@@ -89,6 +96,8 @@ def run(args):
         assert runs["first"]["counts"]==runs["reopen"]["counts"]
         assert len(list((workspace/"审查结果").glob("*/*.xlsx")))==2
         assert len(list((workspace/"审查结果").glob("*/*.docx")))==2
+        assert (workspace/"项目资料"/"临床试验报告.docx").read_bytes() == same_report
+        assert not (workspace/"项目资料"/"修订版 2"/"临床试验报告.docx").exists()
         assert (workspace/"项目资料"/"附表.xlsx").read_bytes()==(base/"first"/"附表.xlsx").read_bytes()
         assert (workspace/"项目资料"/"修订版 2"/"附表.xlsx").read_bytes()==(base/"second"/"附表.xlsx").read_bytes()
         runs.update(modelCalls=model.calls,automaticPairs=2,source="bundle" if args.app else "workspace")
