@@ -33,12 +33,17 @@ class Wire:
         self.headers["Content-Length"]=str(len(raw))
 
 
-def intake(tmp_path, entries, plans=None, *, config="rules-only", kind="zip"):
+def intake(tmp_path, entries, plans=None, *, config="server-env", kind="zip"):
     store=Store(tmp_path/"store")
     service=SnapshotService(store)
     service.create_project("pilot")
     batches=MaterialBatches(service)
     view=batches.preview(Wire(envelope(entries,kind)))
+    if plans is None and "共用/共用说明.docx" in entries:
+        # These choices belong to the test operator. The preview must never
+        # infer their association from the report or worksheet contents.
+        plans=[{"main":p, "references":[p.rsplit("/",1)[0]+"/附表.xlsx", "共用/共用说明.docx"]}
+               for p in ("01-临床/临床试验报告.docx", "02-药理/群体药代动力学报告.pdf")]
     if plans is None:
         plans=[{"main":r["path"],"references":[a["path"] for a in r["references"]]} for r in view["reports"]]
     try:
@@ -72,32 +77,17 @@ def citation(store,t,f):
                      "findingId":[f["id"]]})
 
 
-def inject(monkeypatch, call):
-    monkeypatch.setenv("PAPERCHECK_BASE_URL","http://127.0.0.1:51999/v1")
-    monkeypatch.setenv("PAPERCHECK_MODEL","sample-model")
-    def complete(gateway,key,payload):
-        assert key=="server-env"
-        system,user=payload["messages"]
-        assert "佐证" in system["content"]
-        data=json.loads(user["content"])
-        assert "/Users/" not in user["content"] and "文件夹" not in user["content"]
-        return {"content":json.dumps({"findings":call(data)},ensure_ascii=False)}
-    monkeypatch.setattr(adapters.LocalModelGateway,"complete",complete)
-
-
 def test_two_reports_assigned_to_right_sheets_and_actual_export(tmp_path,monkeypatch):
+    from records_3033 import configure, result
+    from chat_review_fixture import read_packet
     requests=[]
-    def reply(data):
+    def simulated(self, config, payload):
+        data=read_packet(payload)
+        assert config=="server-env" and "/Users/" not in str(data)
         requests.append(data)
-        lines=data["units"]
-        main=next(u for u in lines if "本研究共纳入" in u["text"])
-        ref=next(r for r in data["context"] if "纳入人数（例）=" in r["text"])
-        if "72" in main["text"]:
-            return []
-        return [{"category":"前后矛盾","source":{"id":main["id"],"quote":main["text"]},
-                 "related":[{"id":ref["id"],"quote":ref["text"]}],"reason":"请核对报告与附表的人数差异。"}]
-    inject(monkeypatch,reply)
-    service,tasks=intake(tmp_path,examples(),config="server-env")
+        return result(data)
+    configure(monkeypatch,simulated)
+    service,tasks=intake(tmp_path,examples())
     assert not requests and len(tasks)==2
     for i,task in enumerate(tasks,1):
         m=task["materials"]
@@ -109,14 +99,22 @@ def test_two_reports_assigned_to_right_sheets_and_actual_export(tmp_path,monkeyp
     dispatcher=queue(service)
     dispatcher.invoke("pilot",tasks[0]["taskId"])
     await_idle(dispatcher)
-    assert len(requests)==2
-    assert "108" in str(requests[0]["context"]) and "PK-202" not in str(requests[0])
-    assert "CL-101" not in str(requests[1]) and "72" in str(requests[1]["context"])
+    groups=[]
+    for req in requests:
+        kind=req["targets"][0]["kind"]
+        if kind=="main":
+            groups.append([])
+        groups[-1].append(req)
+    assert len(groups)==2
+    assert all({"material","main","relation","synthesis"} <= {r["targets"][0]["kind"] for r in entries} for entries in groups)
+    assert "108" in str(groups[0]) and "PK-202" not in str(groups[0])
+    assert "CL-101" not in str(groups[1]) and "72" in str(groups[1])
+    before=len(requests)
     reopened=Store(tmp_path/"store")
     first,second=reopened.load_tasks("pilot")
     assert all(t["status"]=="completed" and t["coverage"]["materials"]["checked"]==2 for t in [first,second])
     hit,=first["findings"]
-    assert hit["ruleId"]=="MATERIAL-VALUE"
+    assert hit["ruleId"]=="MODEL-MATERIAL"
     assert second["findings"]==[]
     proof=citation(reopened, first, hit)
     assert proof["source"]["found"] and "118" in proof["source"]["excerpt"]
@@ -139,40 +137,59 @@ def test_two_reports_assigned_to_right_sheets_and_actual_export(tmp_path,monkeyp
             for text in [excel,msword]:
                 for token in ["118","108","01-临床/附表.xlsx","入组统计!B2"]:
                     assert token in text
-    assert len(requests)==2
+    assert len(requests)==before
     assert len(SnapshotService(reopened).get_doc_history("pilot"))==2
 
 
 @pytest.mark.parametrize("kind",["files","folder","zip"])
-def test_assigned_references_stay_local_without_model(tmp_path,kind):
+def test_assigned_references_stay_private_without_a_model(tmp_path,kind,monkeypatch):
+    from records_3033 import configure
+    from chat_review_fixture import read_packet,reply
     items={"报告.docx":word("临床研究报告",["本研究共纳入118例受试者。"]),
            "计数.xlsx":workbook([["指标","人数"],["纳入",108]]),
            "忽略.xlsx":workbook([["指标","人数"],["纳入",509]])}
-    service, jobs=intake(tmp_path,items,[{"main":"报告.docx","references":["计数.xlsx"]}],kind=kind)
+    requests=[]
+    def capture(self,config,payload):
+        body=read_packet(payload)
+        requests.append(body)
+        return reply(body)
+    configure(monkeypatch,capture)
+    opts=[{"main":"报告.docx","references":["计数.xlsx"]}]
+    for old in ("rules-only","",None):
+        with pytest.raises(ApiError):
+            intake(tmp_path/("empty-"+str(old)), items,opts,config=old,kind=kind)
+    assert not requests
+    service,jobs=intake(tmp_path,items,opts,kind=kind)
     task=queue(service).invoke("pilot",jobs[0]["taskId"])
-    assert task["status"]=="completed"
-    hits=[f for f in task["findings"] if f["ruleId"]=="MATERIAL-VALUE"]
-    assert len(hits)==1
-    assert hits[0]["related"][0]["materialPath"]=="计数.xlsx"
-    assert "509" not in str(hits)
-    assert task["coverage"]["materials"]["modelExcerpts"]==0
+    assert task["status"]=="completed" and not task["findings"]
+    # Only the elected references appear, even though a former rule would raise an error.
+    assert task["coverage"]["materials"]["modelExcerpts"]==2
+    assert any("108" in r["text"] for b in requests for r in b["units"])
+    assert not any("509" in r["text"] for b in requests for r in b["units"]+b["context"])
 
 
 def test_model_only_pair_and_unverifiable_quote(tmp_path,monkeypatch):
-    def reply(data):
-        main=next(s for s in data["units"] if "双盲" in s["text"])
-        ref=next(s for s in data["context"] if "开放" in s["text"])
+    from records_3033 import configure
+    from chat_review_fixture import read_packet,reply
+    def deliver(self,cfg,payload):
+        data = read_packet(payload)
+        if data["targets"][0]["kind"]!="relation":
+            return reply(data)
+        main=next(s for s in data["context"] if "双盲" in s["text"])
+        ref=next(s for s in data["units"] if "开放" in s["text"])
+        target=next(t["id"] for t in data["targets"] if ref["id"] in t["refs"])
         def f(quote):
-            return {"category":"前后矛盾","source":{"id":main["id"],"quote":main["text"]},
+            return {"category":"前后矛盾","targetId":target,"severity":"Warning","minTier":"standard",
+                    "source":{"id":main["id"],"quote":main["text"]},
                     "related":[{"id":ref["id"],"quote":quote}],"reason":"请核对试验设计和盲态描述。"}
-        return [f(ref["text"]),f("没有来源的虚构文字")]
-    inject(monkeypatch,reply)
+        return reply(data,issues=[target],findings=[f(ref["text"]),f("没有来源的虚构文字")])
+    configure(monkeypatch,deliver)
     entries={"报告.docx":word("临床研究报告",["本研究试验设计采用双盲方式。"]),
              "附件.docx":word("研究方案",["本研究试验设计采用开放方式。"])}
     service,tasks=intake(tmp_path,entries,[{"main":"报告.docx","references":["附件.docx"]}],config="server-env")
     task=queue(service).invoke("pilot",tasks[0]["taskId"])
-    hits=[f for f in task["findings"] if f.get("ruleId")=="MODEL-MATERIAL"]
-    assert len(hits)==1 and hits[0]["severity"]=="Warning",task.get("coverage")
+    hits=[f for f in task.get("findings",[]) if f.get("ruleId")=="MODEL-MATERIAL"]
+    assert len(hits)==1 and hits[0]["severity"]=="Warning"
     proof=citation(service.store,task,hits[0])
     assert "附件.docx" in proof["related"][0]["displayText"]
     assert "开放" in proof["related"][0]["excerpt"]
@@ -180,6 +197,8 @@ def test_model_only_pair_and_unverifiable_quote(tmp_path,monkeypatch):
 
 
 def test_shared_reference_is_pinned_and_rechecked(tmp_path,monkeypatch):
+    from records_3033 import configure
+    configure(monkeypatch)
     service,jobs=intake(tmp_path,examples())
     q=queue(service)
     q.invoke("pilot",jobs[0]["taskId"])

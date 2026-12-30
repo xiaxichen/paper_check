@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import diagnostic_log as diag
 from .. import progress
+from ..review_diagnostics import diagnostic
 from ..store import atomic_write_json, read_json
 from ..adapters import SubtaskDispatcher
 
@@ -57,8 +59,13 @@ def fingerprint(value: Any) -> str:
 def _run(worker, item):
     start = time.time_ns()
     try:
-        data = worker(item)
-        status = data.get("status", "completed")
+        with diag.step("review.batch") as info:
+            data = worker(item)
+            status = data.get("status", "completed")
+            if status in ("completed", "failed", "partial", "skipped"):
+                info.update(status=status, outcome="ok" if status == "completed" else status)
+            if isinstance(data.get("diagnostic"), dict):
+                info["code"] = diagnostic(data["diagnostic"].get("code"))["code"]
     except ReviewPaused:
         raise
     except TimeoutError:
@@ -176,8 +183,10 @@ class ChapterReview(SubtaskDispatcher):
         running = {}
         deferred = False
 
-        def run(item, retry):
-            with self.scope(), progress.batch(role, task=self.task, retry=retry):
+        def run(item, attempt):
+            with (self.scope(), progress.batch(role, task=self.task, retry=attempt > 1),
+                  diag.context(taskRef=diag.ref(self.task["taskId"]), role=role,
+                               batch=item.number, attempt=attempt, workers=workers)):
                 pause_before_request()
                 return _run(worker, item)
 
@@ -203,7 +212,7 @@ class ChapterReview(SubtaskDispatcher):
                         finished[item.number] = {"status":"skipped", "reason":"服务未就绪，本分组暂停",
                                                  "calls":len(row["attempts"])}
                         continue
-                    running[pool.submit(run, item, bool(row["attempts"]))] = item
+                    running[pool.submit(diag.bind(run), item, len(row["attempts"])+1)] = item
                 if record["skipped"] != skipped:
                     self.save("chapters_skipped", {"role":role, "skipped":record["skipped"]})
                 if not running:
@@ -259,52 +268,3 @@ class ChapterReview(SubtaskDispatcher):
         if pending or deferred or self.paused():
             raise ReviewPaused()
         return [finished[j.number] for j in jobs]
-
-
-def run_text_chapters(doc, dispatcher: ChapterReview):
-    """Local chapter agents check words. Fragment boundaries remain a whole-document pass."""
-    from .ai02_text import TextChecker
-    from .findings import CheckResult
-    from .rules import first_defined_terms
-    from .units import KIND_HEADING, TEXTUAL_KINDS
-
-    groups, group = [], []
-    length = 0
-    for unit in doc.units:
-        if group and (length+len(unit.text)>12000 or len(group)>=100 or
-                      (unit.kind==KIND_HEADING and length>4000)):
-            groups.append(group)
-            length, group = 0, []
-        group.append(unit)
-        length+=len(unit.text)
-    if group:
-        groups.append(group)
-    if len(groups)<2:
-        return TextChecker().check(doc)
-    terms = first_defined_terms("\n".join(u.text for u in doc.units))
-    chunks = [Assignment(n,g[0].page,g[-1].page,g,fingerprint(
-        ["text:v1",[(u.unit_id,u.kind,u.text) for u in g], sorted(terms)]))
-        for n,g in enumerate(groups,1)]
-
-    def examine(job):
-        check = TextChecker()
-        partial = CheckResult("AI02")
-        for u in job.work:
-            if u.kind in TEXTUAL_KINDS and not u.unread:
-                check._check_unit(u,terms,partial)
-        for f in partial.findings:
-            f["localId"]=f"ch{job.number}-"+f["localId"]
-        return partial.to_dict()
-
-    receipts=dispatcher.execute("text",chunks,examine)
-    result=CheckResult("AI02")
-    if not any(r["status"]=="completed" for r in receipts):
-        raise RuntimeError("各章文字审查均未完成")
-    for i, receipt in enumerate(receipts,1):
-        if receipt["status"]=="completed":
-            result.findings.extend(receipt.get("findings",[]))
-        else:
-            result.restricted_gaps.append({"reason":f"第 {i} 组文字审查受限"})
-    TextChecker()._check_fragment(doc,result)
-    result.notes.append(f"文字审查分 {len(groups)} 组，残句按原稿顺序跨章回查。")
-    return result

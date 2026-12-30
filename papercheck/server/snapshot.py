@@ -16,7 +16,7 @@ import os
 import re
 import stat
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from . import progress
@@ -80,7 +80,7 @@ def detect_format(source: Path) -> str:
     if suffix not in SUPPORTED_FORMATS:
         raise ApiError(
             ErrorCode.UNSUPPORTED_FORMAT,
-            f"不支持的文件格式：.{suffix or '(无扩展名)'}。仅接受 PDF 或 DOCX 单文件",
+            f"不支持的文件格式：.{suffix or '(无扩展名)'}。请选择 PDF、DOC 或 DOCX 文件",
         )
     with reading(source) as fh:
         head = fh.read(8)
@@ -98,7 +98,7 @@ def _validate_source(path_text: str) -> Path:
         raise ApiError(ErrorCode.INVALID_REQUEST, "file 必须是非空的单一文件路径")
     # 文件和上级目录都可含逗号、分号。优先将现有路径作为一个整体处理。
     multiple = (path_text.lstrip().startswith("[") and path_text.rstrip().endswith("]")
-                or re.search(r"\.(?:docx|pdf)\s*[,;]\s*\S.*\.(?:docx|pdf)$", path_text, re.I))
+                or re.search(r"\.(?:docx?|pdf)\s*[,;]\s*\S.*\.(?:docx?|pdf)$", path_text, re.I))
     try:
         source = local_path(path_text)
         if not WINDOWS:
@@ -315,6 +315,7 @@ class SnapshotService:
         pdf_vision: bool = False,
         _recheck_from: dict | None = None,
         _retry_from: dict | None = None,
+        _retain_terms: bool = False,
     ) -> tuple[dict, bool]:
         """受理单文件审查请求。返回 (响应体, 是否新建)。
 
@@ -323,8 +324,8 @@ class SnapshotService:
         """
         _check_id(project_id, "projectId")
         _check_id(request_id, "requestId")
-        if not isinstance(model_call_limit,int) or model_call_limit not in (24,96,240):
-            raise ApiError(ErrorCode.INVALID_REQUEST,"单稿语义请求上限可选 24、96 或 240 次。")
+        if model_call_limit != "all" and (type(model_call_limit) is not int or model_call_limit not in (24,96,240)):
+            raise ApiError(ErrorCode.INVALID_REQUEST,"请确认全量审查范围或原有次数选项。")
         if type(pdf_vision) is not bool:
             raise ApiError(ErrorCode.INVALID_REQUEST, "pdfVision 必须使用布尔值。")
         self.ensure_project(project_id)
@@ -338,14 +339,17 @@ class SnapshotService:
         parent = _recheck_from
         is_ai = model_config_id == "server-env" or (
             isinstance(model_config_id, str) and model_config_id.startswith("session-"))
-        fields = {}
-        if is_ai or parent is not None or pdf_vision:
-            try:
-                fields = model_task_fields(model_config_id, require_verified=parent is not None or pdf_vision,
-                                           pdf_vision=pdf_vision)
-            except ValueError as exc:
-                raise ApiError(ErrorCode.INVALID_REQUEST, str(exc)) from None
-            fields["modelCallLimit"] = model_call_limit
+        if not is_ai:
+            raise ApiError(ErrorCode.INVALID_REQUEST, "请先选用有效的 AI 模型再审查文件。")
+        try:
+            fields = model_task_fields(model_config_id,
+                                       require_verified=model_config_id.startswith("session-") or pdf_vision,
+                                       pdf_vision=pdf_vision, inherit=_retry_from if _retain_terms else None)
+        except ValueError as exc:
+            raise ApiError(ErrorCode.INVALID_REQUEST, str(exc)) from None
+        if not fields.get("modelBinding"):
+            raise ApiError(ErrorCode.INVALID_REQUEST, "AI 模型不可用，请在模型设置中重新选用。")
+        fields.update(modelCallLimit=model_call_limit, reviewMode="ai-only")
         if parent is not None:
             fields["recheckOf"] = {k: parent[k] for k in ("taskId", "resultId", "documentVersion")}
         if _retry_from is not None:
@@ -359,6 +363,19 @@ class SnapshotService:
             list(reference_sources(self.store, previous_round))
             fields["materials"] = dict(previous_round["materials"])
         source_stamp = _file_stamp(source)
+        if source.suffix.lower() == ".doc" and previous_round is None:
+            from tempfile import TemporaryDirectory
+            from .materials import stage_doc
+            from .docxparse import DocxParseEngine
+            _check_size(source)
+            with TemporaryDirectory(prefix="papercheck-legacy-upload-") as stage:
+                copy = stage_doc(source, uploaded_name or source.name, Path(stage).resolve())
+                DocxParseEngine(self.store).validate_snapshot(copy["file"])
+                if _file_stamp(source) != source_stamp:
+                    raise ApiError(ErrorCode.IO_ERROR, "DOC 转换期间原文件发生变化，请重新选稿。")
+                return self.create_review(
+                    project_id, request_id, str(copy["file"]), model_config_id,
+                    uploaded_name=copy["path"], model_call_limit=model_call_limit, pdf_vision=pdf_vision)
         fmt = detect_format(source)
         if pdf_vision and fmt != "pdf":
             raise ApiError(ErrorCode.INVALID_REQUEST, "仅 PDF 稿件可开启页面图像审查。")
@@ -373,11 +390,12 @@ class SnapshotService:
                 raise ApiError(ErrorCode.REQUEST_CONFLICT,"该审查已移入回收站，请从回收站恢复。",409)
             if previous.get("sourceSha256") != source_sha:
                 raise ApiError(ErrorCode.REQUEST_CONFLICT, "requestId 已绑定另一份稿件，请另建请求号。", 409)
-            if (previous.get("pdfVision", False) is not pdf_vision
+            if ((previous.get("modelCallLimit") == "all") != (fields.get("modelCallLimit") == "all")
+                    or previous.get("pdfVision", False) is not pdf_vision
                     or previous.get("recheckOf") != fields.get("recheckOf")
                     or previous.get("retryOf") != fields.get("retryOf")
                     or previous.get("materials") != fields.get("materials")
-                    or (parent is not None or pdf_vision) and (
+                    or (
                         previous.get("modelConfigId") != model_config_id
                         or any(previous.get(k) != v for k, v in fields.items()))):
                 raise ApiError(ErrorCode.REQUEST_CONFLICT, "requestId 已绑定另一轮审查或模型配置。", 409)
@@ -411,6 +429,7 @@ class SnapshotService:
         snapshot_dir.mkdir(parents=True, exist_ok=False)
         committed = False
         created_file = None
+        term_cleanup = ExitStack()
         try:
             copied_sha, created_file = _copy_snapshot(source, snapshot_path)
             copy_stamp = _file_stamp(snapshot_path)
@@ -424,6 +443,10 @@ class SnapshotService:
                 from .project_outputs import attach_submission
                 attach_submission(self.store,item,snapshot_path,previous_round)
             # The task list can change while the new file is being hashed and copied.
+            from .review_terms import bind_terms
+            bind_terms(self.store, project_id, [item], term_cleanup, inherit=_retry_from if _retain_terms else None)
+            from .review_scope import bind_limited
+            bind_limited(item)
             with self.store.edit_tasks(project_id) as current:
                 self.store.ensure_new_request(project_id,request_id)
                 other = next((t for t in current if t["requestId"] == request_id), None)
@@ -435,7 +458,7 @@ class SnapshotService:
                     old = next((t for t in current if t["taskId"] == previous_round["taskId"]), None)
                     if old != previous_round or (parent is not None and self._recheck_source(old) != source):
                         raise ApiError(ErrorCode.INVALID_REQUEST, "原有审查记录已变更，请重开清单。")
-                if (parent is not None or pdf_vision) and not verified_model_matches(item):
+                if (model_config_id.startswith("session-") or pdf_vision) and not verified_model_matches(item):
                     raise ApiError(ErrorCode.INVALID_REQUEST, "所选模型配置已变更，请重新验证。")
                 item["progress"] = progress.initial()
                 current.append(item)
@@ -444,6 +467,7 @@ class SnapshotService:
             raise storage_error(exc) from None
         finally:
             if not committed:
+                term_cleanup.close()
                 with suppress(OSError):
                     if created_file is not None:
                         remove_owned(snapshot_path, created_file)
@@ -652,7 +676,7 @@ class SnapshotService:
                 entry.pop("comparisonId",None)
                 entry.pop("comparisonUnavailable",None)
                 entry.update(status=task["status"], requestId=task.get("requestId"), resultId=task.get("resultId"),
-                             modelConfigId=task.get("modelConfigId") or "rules-only",
+                             modelConfigId=task.get("modelConfigId") or "",
                              progress=progress.snapshot(task), sequence=task.get("sequence", 1))
                 entry.pop("pdfVision", None)
                 entry.update(review_model_fields(task))
@@ -686,6 +710,12 @@ class SnapshotService:
                 model = coverage.get("modelReview")
                 if isinstance(model, dict) and type(model.get("calls")) is int:
                     summary["modelReview"] = {"calls": model["calls"]}
+                    usage = model.get("usage")
+                    if isinstance(usage, dict):
+                        public = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                                  if type(usage.get(k)) is int and 0 <= usage[k] < 2 ** 53}
+                        if public:
+                            summary["modelReview"]["usage"] = public
                     from . import review_summary
                     entry.update(review_summary.summary(task))
                     details = review_summary.progress_coverage(coverage)["modelReview"].get("diagnostic")

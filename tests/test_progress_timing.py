@@ -12,7 +12,9 @@ from docx import Document
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters, progress
 from server.ai.chapters import Assignment, ChapterReview
-from server.ai.pipeline import DIRECTIONS, ReviewPipeline
+from server.ai.full_review import FullReview
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.docxparse import DocxParseEngine
 from server.orchestrator import Orchestrator
 from server.results import ResultService
@@ -29,13 +31,14 @@ def setup(tmp_path, monkeypatch):
     now = [10_000]
     monkeypatch.setattr(progress, "_now_ms", lambda: now[0])
     monkeypatch.setattr(adapters, "_profiles", {})
-    model = adapters.register_session_model("http://localhost:45111/v1", "offline", "")
+    model = fixed.profile()
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete", fixed.clear)
 
     def no_transport(*args, **kwargs):
         pytest.fail("Offline tests must stub the model")
     monkeypatch.setattr(adapters.LocalModelGateway, "_post", no_transport)
 
-    def create(count=1, *, rules=False, source=None, vision=False):
+    def create(count=1, *, source=None, vision=False):
         if source is None:
             doc = Document()
             for i in range(count):
@@ -43,7 +46,7 @@ def setup(tmp_path, monkeypatch):
             source = tmp_path / "sample.docx"
             doc.save(source)
         task, _ = snapshots.create_review("demo", "once", str(source),
-                                          "rules-only" if rules else model, pdf_vision=vision)
+                                          model, pdf_vision=vision)
         snapshots.record_doc_history(task)
         return task["taskId"]
 
@@ -51,12 +54,12 @@ def setup(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["manual", "exit"])
-def test_parallel_elapsed_pause_and_reuse(setup, monkeypatch, kind):
-    """Three simultaneous requests cost 20 seconds, two minutes paused cost zero."""
+def test_inflight_elapsed_pause_and_reuse(setup, monkeypatch, kind):
+    """One active model call costs 20 seconds, two minutes paused cost zero."""
     create, runner, snapshots, now = setup
     monkeypatch.setenv("PAPERCHECK_PARALLELISM", "3")
-    task_id = create(320)
-    arrived = threading.Barrier(4, timeout=8)
+    task_id = create(130)
+    arrived = threading.Barrier(2, timeout=8)
     release = threading.Event()
     calls, events = [], []
     runner.on_progress = lambda t: events.append((t["sequence"], progress.snapshot(t)))
@@ -65,13 +68,14 @@ def test_parallel_elapsed_pause_and_reuse(setup, monkeypatch, kind):
         return runner.get_progress("demo", task_id)["progress"]
 
     def complete(self, config, payload):
-        calls.append(json.loads(payload["messages"][1]["content"])["units"][0]["id"])
-        if len(calls) <= 3:
+        packet = fixed.read_packet(payload)
+        calls.append(packet["targets"][0]["id"])
+        if len(calls) == 1:
             arrived.wait()
             assert release.wait(8)
         else:
             now[0] += 1_000
-        return {"content": '{"findings":[]}'}
+        return fixed.reply(packet)
     monkeypatch.setattr(adapters.LocalModelGateway, "complete", complete)
     queued = current()
     assert queued["phase"] == "queued" and queued["elapsedMs"] == 0
@@ -81,7 +85,7 @@ def test_parallel_elapsed_pause_and_reuse(setup, monkeypatch, kind):
             arrived.wait()
             start = current()
             assert start["phase"] == "ai" and start["step"] == "semantic"
-            assert start["inFlight"] == 3 and start["processed"] == 0 and start["total"] == 4
+            assert start["inFlight"] == 1 and not start["processed"]
             now[0] += 20_000
             live = current()
             assert live["elapsedMs"] == live["stageMs"]["ai"] == 20_000
@@ -96,17 +100,20 @@ def test_parallel_elapsed_pause_and_reuse(setup, monkeypatch, kind):
     paused = current()
     assert saved["status"] == "interrupted" and paused["interruptKind"] == kind
     assert paused["inFlight"] == 0 and not paused["pauseRequested"]
-    assert paused["processed"] == paused["completed"] == 3 and paused["total"] == 4
+    assert paused["processed"] == paused["completed"] == 1 and paused["total"] == 3
     now[0] += 120_000
     assert current() == paused == snapshots.get_doc_history("demo")[0]["progress"]
     resumed = Orchestrator(Store(runner.store.root), on_progress=runner.on_progress)
     done = resumed.resume_review("demo", task_id)
-    assert sorted(calls) == ["U1", "U101", "U201", "U301"]
+    assert [c for c in calls if c.startswith("U")] == ["U1","U65","U129"]
+    assert all(c.startswith("S") for c in calls[3:]) and len(calls) > 3
     assert done["status"] == "completed" and done["progress"] == current()
     assert current()["phase"] == "finished" and current()["interruptKind"] is None
-    assert current()["elapsedMs"] == current()["stepMs"]["semantic"] == 21_000
-    assert any(p["phase"] == "ai" and p["reused"] == p["processed"] == 3 for _, p in events)
-    assert all(p["total"] == len(DIRECTIONS) for _, p in events if p["phase"] == "local")
+    assert current()["elapsedMs"] == current()["stepMs"]["semantic"] == 20_000 + 1000*(len(calls)-1)
+    assert done["coverage"]["modelReview"]["calls"] == len(calls)
+    first = done["coverage"]["fullReview"]["items"][0]
+    assert first["attempts"] == 1 and first["status"] == "confirmed"
+    assert not any(p["phase"] == "local" and p["step"] == "checking" for _, p in events)
     assert all(p["total"] is None for _, p in events if p["phase"] == "saving")
     assert [seq for seq, _ in events] == sorted(seq for seq, _ in events)
     assert [p["revision"] for _, p in events] == sorted(p["revision"] for _, p in events)
@@ -117,7 +124,8 @@ def test_short_request_retry_and_failure_stay_indeterminate(setup, monkeypatch):
     task_id = create()
     observed = []
 
-    def timeout(*args):
+    def timeout(self, config, payload):
+        fixed.read_packet(payload)
         now[0] += 32_000
         observed.append(runner.get_progress("demo", task_id)["progress"])
         raise TimeoutError()
@@ -126,7 +134,10 @@ def test_short_request_retry_and_failure_stay_indeterminate(setup, monkeypatch):
     assert failed["status"] == "failed" and not failed.get("resultId")
     assert [p["retrying"] for p in observed] == [0, 1, 1]
     assert [p["elapsedMs"] for p in observed] == [32_000, 64_000, 96_000]
-    assert all(p["inFlight"] == 1 and p["processed"] is p["total"] is None for p in observed)
+    assert all(p["inFlight"] == 1 and p["completed"] == 0 for p in observed)
+    assert observed[0]["processed"] is observed[0]["total"] is None
+    assert [p["processed"] for p in observed[1:]] == [1,2]
+    assert failed["coverage"]["modelReview"]["calls"] == 3
     assert failed["progress"]["phase"] == "ai" and not failed["progress"]["inFlight"]
     now[0] += 40_000
     assert runner.get_progress("demo", task_id)["progress"] == failed["progress"]
@@ -134,10 +145,10 @@ def test_short_request_retry_and_failure_stay_indeterminate(setup, monkeypatch):
 
 def test_failed_save_preserves_stage_times_and_no_early_success(setup, monkeypatch):
     create, runner, snapshots, now = setup
-    task_id = create(rules=True)
+    task_id = create()
     seen = []
     original_parse = DocxParseEngine.parse_document
-    original_run = ReviewPipeline.run
+    original_run = FullReview.run
 
     def parse(*args, **kwargs):
         now[0] += 200
@@ -157,21 +168,21 @@ def test_failed_save_preserves_stage_times_and_no_early_success(setup, monkeypat
 
     runner.on_progress = observe
     monkeypatch.setattr(DocxParseEngine, "parse_document", parse)
-    monkeypatch.setattr(ReviewPipeline, "run", check)
+    monkeypatch.setattr(FullReview, "run", check)
     monkeypatch.setattr(runner.result_service, "finalize", fail)
     task = runner.start_review("demo", task_id)
     p = task["progress"]
     assert task["status"] == "failed" and p["phase"] == "saving" and p["total"] is None
-    assert p["stageMs"] == {"reading": 200, "local": 900, "ai": 0, "saving": 800}
-    assert p["elapsedMs"] == 1900 and snapshots.get_doc_history("demo")[0]["progress"] == p
+    assert p["stageMs"] == {"reading": 200, "local": 0, "ai": 100, "saving": 800}
+    assert p["elapsedMs"] == 1100 and snapshots.get_doc_history("demo")[0]["progress"] == p
     assert seen and not any(s["phase"] == "finished" for s in seen)
-    assert {s["processed"] for s in seen if s["phase"] == "local"} == set(range(10))
+    assert not any(s["step"]=="checking" for s in seen)
     assert all(s["unit"] is None for s in seen if s["phase"] == "reading")
 
 
 def test_power_loss_only_recovers_same_checkpoint(setup, monkeypatch):
     create, runner, snapshots, now = setup
-    task_id = create(rules=True)
+    task_id = create()
     monkeypatch.setattr(progress, "_HEARTBEAT_SECONDS", .01)
     heartbeat = threading.Event()
     original_write = progress.atomic_write_json
@@ -240,7 +251,7 @@ def test_pdf_read_counts_are_physical_pages(setup, tmp_path):
             if n != 1:
                 page.insert_text((72, 72), "Equipment station log.")
         pdf.save(path)
-    task_id = create(rules=True, source=path)
+    task_id = create(source=path)
     seen = []
     runner.on_progress = lambda t: seen.append(t["progress"])
     result = runner.start_review("demo", task_id)
@@ -277,8 +288,7 @@ def test_pdf_replans_text_after_transcription_and_has_separate_step_timers(setup
         remote=True, verified=True,
     )
     path = tmp_path / "synthetic.pdf"
-    # 60–100 lines fit in one preliminary text batch. The visual plan splits
-    # the same page after transcription, keeping independent anchored receipts.
+    # The page transcription, image-bound checks and synthesis have distinct receipts.
     table = {"kind": "table", "label": "Table 1. Stations", "columns": ["Zone", "Count"],
              "rows": [["North", "11"], ["South", "31"]]}
     with pymupdf.open() as pdf:
@@ -297,31 +307,36 @@ def test_pdf_replans_text_after_transcription_and_has_separate_step_timers(setup
     task_id = create(source=path, vision=True)
     observed = []
 
-    def reply(profile, request, timeout, *, pdf_vision=False):
-        view = runner.get_progress("demo", task_id)["progress"]
-        observed.append(view)
-        if pdf_vision and "checkedPages 应为" not in request["messages"][0]["content"]:
+    def reply(gateway, config, payload, images=None, **kwargs):
+        packet = fixed.read_packet(payload)
+        observed.append(runner.get_progress("demo", task_id)["progress"])
+        if not packet.get("targets"):
+            assert images
             now[0] += 64_000
-            result = {"pages": [{"id": "U1", "status": "ok", "blocks": [table]}]}
+            result = {"pages":[{"id":"U1", "status":"ok", "pageRole":"table","blocks":[table]}]}
         else:
             now[0] += 8_000
-            result = {"findings": [], "checkedPages": [1]}
-        return {"content": json.dumps(result)}
-    monkeypatch.setattr(adapters.LocalModelGateway, "_post", staticmethod(reply))
+            result = fixed.answer(packet)
+            if images:
+                result["checkedPages"] = packet["imagePages"]
+        return {"content":json.dumps(result)}
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete_pdf", reply)
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete", reply)
     task = runner.start_review("demo", task_id)
-    assert [(p["step"], p["processed"], p["total"]) for p in observed] == [
-        ("vision", 0, 1), ("semantic", 0, 2), ("semantic", 1, 2),
-    ]
+    assert observed[0]["step"] == "vision" and observed[0]["total"] == 1
+    assert len(observed) >= 3 and all(p["step"] == "semantic" for p in observed[1:])
     assert all(p["inFlight"] == 1 for p in observed)
-    assert observed[1]["planAdjusted"] and task["coverage"]["modelReview"]["calls"] == 3
-    assert task["progress"]["stepMs"] == {"vision": 64_000, "semantic": 16_000}
-    assert task["progress"]["stageMs"]["ai"] == task["progress"]["elapsedMs"] == 80_000
+    assert task["coverage"]["modelReview"]["calls"] == len(observed)
+    assert task["coverage"]["pdfVision"]["reviewedPages"] == [1]
+    semantic_ms = (len(observed)-1)*8_000
+    assert task["progress"]["stepMs"] == {"vision":64_000,"semantic":semantic_ms}
+    assert task["progress"]["stageMs"]["ai"] == task["progress"]["elapsedMs"] == 64_000+semantic_ms
 
 
 def test_pause_write_failure_keeps_recovery_marker(setup, monkeypatch):
     from server.models import ApiError
     create, runner, _, _ = setup
-    task_id = create(rules=True)
+    task_id = create()
     original = runner.store.replace_task
 
     def pause(task):
@@ -351,28 +366,31 @@ def test_group_progress_one_receipt_per_batch_during_retry_and_stop(setup, monke
     runner.on_progress = lambda t: saved.append(t["progress"])
 
     def complete(self, config, payload):
-        calls.append(json.loads(payload["messages"][1]["content"])["units"][0]["id"])
+        packet = fixed.read_packet(payload)
+        calls.append(packet["targets"][0]["id"])
         observed.append(runner.get_progress("demo", task_id)["progress"])
         if len(calls) == 2:
             if failure == "timeout":
                 raise TimeoutError
             raise adapters.ModelRequestError("HTTP 401")
-        return {"content": '{"findings":[]}'}
-
-    monkeypatch.setattr(adapters.LocalModelGateway, "complete", complete)
-    done = runner.start_review("demo", task_id)
+        return fixed.reply(packet)
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",complete)
+    done = runner.start_review("demo",task_id)
     final = [p for p in saved if p["phase"] == "ai"][-1]
-    assert final["total"] == 4 and final["processed"] == final["completed"] + final["restricted"]
+    assert final["processed"] == final["completed"] + final["restricted"]
+    assert all(p["inFlight"] == 1 for p in observed)
+    assert final["processed"] == len(calls)
     if failure == "timeout":
-        assert calls == ["U1", "U101", "U201", "U301", "U101"]
-        assert [p["processed"] for p in observed] == [0, 1, 1, 2, 3]
-        assert [p["retrying"] for p in observed] == [0, 0, 0, 0, 1]
-        assert final["processed"] == final["completed"] == 4
+        assert calls[:6] == ["U1","U65","U65","U129","U193","U257"]
+        assert all(c.startswith("S") for c in calls[6:]) and len(calls)>6
+        assert [i for i,p in enumerate(observed) if p["retrying"]] == [2]
+        assert done["coverage"]["fullReview"]["groups"]["main"]["confirmed"] == 320
+        assert done["status"] == "completed"
     else:
-        assert calls == ["U1", "U101"]
-        assert final["processed"] == final["skipped"] == 2
+        assert calls == ["U1","U65"]
         assert final["completed"] == final["restricted"] == 1
         assert done["status"] == "partial"
+        assert done["coverage"]["fullReview"]["groups"]["main"]["sent"] == 128
     assert done["coverage"]["modelReview"]["calls"] == len(calls)
 
 
@@ -399,7 +417,7 @@ def test_interrupted_round_requires_explicit_resume_and_original_model(setup, mo
 
     def complete(self, config, payload):
         calls.append(config)
-        return {"content": '{"findings":[]}'}
+        return fixed.reply(fixed.read_packet(payload))
 
     def pause(task):
         if task["status"] == "indexing":
@@ -414,16 +432,16 @@ def test_interrupted_round_requires_explicit_resume_and_original_model(setup, mo
         runner.start_review("demo", task_id)
     assert duplicate.value.http_status == 409
     adapters._forget_profile(paused["modelConfigId"])
-    other = adapters.register_session_model("http://localhost:45112/v1", "offline", "")
+    other = fixed.profile("http://localhost:45112/v1")
     with pytest.raises(ApiError, match="继续审查"):
         runner.start_review("demo", task_id)
     for selected in (None, other):
         with pytest.raises(ApiError, match="原有"):
             runner.resume_review("demo", task_id, selected)
     assert not calls and snapshots.load_tasks("demo") == [paused]
-    restored = adapters.register_session_model("http://localhost:45111/v1", "offline", "")
+    restored = fixed.profile()
     done = runner.resume_review("demo", task_id, restored)
-    assert done["status"] == "completed" and calls == [restored]
+    assert done["status"] == "completed" and calls == [restored,restored]
     assert done["documentVersion"] == paused["documentVersion"] and done["taskId"] == task_id
 
 
@@ -433,7 +451,7 @@ def test_interrupted_round_requires_explicit_resume_and_original_model(setup, mo
     (["timeout", "timeout", "timeout"], [1, 2], "failed"),
     (["timeout", "ok"], [2], "completed"),
     (["ok"], [1], "completed"),
-    (["denied"], [1], "failed"),
+    (["denied","ok"], [1], "completed"),
 ])
 def test_short_text_pauses_before_repairs_and_keeps_attempts_across_restarts(
         setup, monkeypatch, replies, pause_at, status):
@@ -442,6 +460,9 @@ def test_short_text_pauses_before_repairs_and_keeps_attempts_across_restarts(
     attempts, views = [], []
 
     def respond(self, model, payload):
+        packet = fixed.read_packet(payload)
+        if packet["targets"][0]["kind"] == "synthesis":
+            return fixed.reply(packet)
         attempts.append(runner._pause.is_set())
         views.append(runner.get_progress("demo", task_id)["progress"])
         now[0] += 2000
@@ -452,7 +473,7 @@ def test_short_text_pauses_before_repairs_and_keeps_attempts_across_restarts(
             raise TimeoutError
         if reply == "denied":
             raise adapters.ModelRequestError("HTTP 401")
-        return {"content": '{"findings":[]}'}
+        return fixed.reply(packet)
 
     monkeypatch.setattr(adapters.LocalModelGateway, "complete", respond)
     task = runner.start_review("demo", task_id)
@@ -466,12 +487,12 @@ def test_short_text_pauses_before_repairs_and_keeps_attempts_across_restarts(
         runner = Orchestrator(Store(runner.store.root))
         task = runner.resume_review("demo", task_id)
     assert attempts == [False] * len(replies)
-    assert all(p["inFlight"] == 1 and p["total"] is p["processed"] is p["unit"] is None for p in views)
+    assert all(p["inFlight"] == 1 and p["completed"] == 0 for p in views)
     assert [p["retrying"] for p in views] == [0] + [1] * (len(attempts) - 1)
-    assert task["status"] == status and task["coverage"]["modelReview"]["calls"] == len(attempts)
+    assert task["status"] == status and task["coverage"]["modelReview"]["calls"] == len(attempts) + int(status=="completed")
     assert task["progress"]["elapsedMs"] == len(attempts) * 2000
     if replies[-1] == "ok" and len(attempts) in pause_at:
-        assert task["coverage"]["chapterReview"]["semantic"]["reused"] == 1
+        assert task["coverage"]["fullReview"]["items"][0]["attempts"] == len(attempts)
 
 
 @pytest.mark.parametrize("step", ["vision", "semantic"])
@@ -501,9 +522,9 @@ def test_pdf_pause_before_gateway_defers_unsent_request(setup, tmp_path, monkeyp
                 page.insert_text((55 + 140 * j, 149 + 30 * i), value)
         pdf.save(source)
     task_id = create(source=source, vision=True)
-    render = PDFReview._images
-    save = pdf_review.atomic_write_json
-    reserve = RequestMeter.reserve
+    from server.ai import full_review
+    render, reserve = PDFReview.images, RequestMeter.reserve
+    save_meter, save_receipt, prepare = pdf_review.atomic_write_json, full_review.atomic_write_json, FullReview._payload
     sent, accepted = [], []
 
     def maybe_pause(stage):
@@ -517,40 +538,55 @@ def test_pdf_pause_before_gateway_defers_unsent_request(setup, tmp_path, monkeyp
         return images
 
     def pause_reserving(path, data):
-        save(path, data)
+        save_meter(path, data)
         if point == "reserving" and data.get("items"):
-            maybe_pause(data["items"][-1]["role"])
+            maybe_pause("vision")
 
-    def pause_reserved(self, role, *args, **kwargs):
-        granted = reserve(self, role, *args, **kwargs)
+    def pause_reserved(self, *args, **kwargs):
+        granted = reserve(self, *args, **kwargs)
         if point == "reserved" and granted:
-            maybe_pause(role)
+            maybe_pause("vision")
         return granted
 
-    def reply(profile, request, timeout, *, pdf_vision=False):
-        if pdf_vision and "checkedPages 应为" not in request["messages"][0]["content"]:
-            sent.append("vision")
-            result = {"pages": [{"id": "U1", "status": "ok", "blocks": [table]}]}
-        else:
-            sent.append("semantic")
-            result = {"findings": [], "checkedPages": [1]}
-        return {"content": json.dumps(result)}
+    def pause_receipt(path,data):
+        save_receipt(path,data)
+        if point == "reserving" and data.get("state",{}).get("history"):
+            maybe_pause("semantic")
 
-    monkeypatch.setattr(PDFReview, "_images", pause_render)
+    def pause_payload(self,*args):
+        result = prepare(self,*args)
+        if point == "reserved":
+            maybe_pause("semantic")
+        return result
+
+    def reply(gateway, config, payload, images=None, **kwargs):
+        packet = fixed.read_packet(payload)
+        if not packet.get("targets"):
+            sent.append("vision")
+            result={"pages":[{"id":"U1","status":"ok","pageRole":"table","blocks":[table]}]}
+        else:
+            sent.append(packet["targets"][0]["kind"])
+            result = fixed.answer(packet)
+            if images:
+                result["checkedPages"] = packet["imagePages"]
+        return {"content":json.dumps(result)}
+
+    monkeypatch.setattr(PDFReview, "images", pause_render)
     monkeypatch.setattr(pdf_review, "atomic_write_json", pause_reserving)
+    monkeypatch.setattr(full_review, "atomic_write_json", pause_receipt)
+    monkeypatch.setattr(FullReview, "_payload", pause_payload)
     monkeypatch.setattr(RequestMeter, "reserve", pause_reserved)
-    monkeypatch.setattr(adapters.LocalModelGateway, "_post", staticmethod(reply))
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete_pdf", reply)
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete", reply)
     task = runner.start_review("demo", task_id)
-    assert accepted == [True] and task["status"] == "interrupted"
-    assert sent == ([] if step == "vision" else ["vision"])
-    retained_reservation = int(point == "reserved")
-    assert task["coverage"]["modelReview"]["calls"] == len(sent) + retained_reservation
-    assert task["coverage"]["chapterReview"][step]["attempts"] == 0
-    assert task["progress"]["step"] == step and task["progress"]["processed"] == 0
+    assert accepted == [True] and task["status"] == "interrupted", (accepted,sent,task["status"])
+    assert sent == ([] if step=="vision" else ["vision"])
+    assert task["coverage"]["modelReview"]["calls"] == len(sent)
+    assert task["progress"]["step"] == step and not task["progress"]["processed"]
     runner = Orchestrator(Store(runner.store.root))
     done = runner.resume_review("demo", task_id)
-    assert sent == ["vision", "semantic"]
-    assert done["coverage"]["modelReview"]["calls"] == 2 + retained_reservation
+    assert sent == ["vision","main","synthesis"], (sent,done.get("failureReason"))
+    assert done["coverage"]["modelReview"]["calls"] == len(sent)
     assert done["coverage"]["pdfVision"]["reviewedPages"] == [1]
 
 

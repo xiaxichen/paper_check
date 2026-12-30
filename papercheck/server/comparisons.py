@@ -1,7 +1,7 @@
-"""Opt-in, project-local report comparisons over immutable review indexes.
+"""Consented, model-only report comparisons over immutable indexes.
 
-One durable receipt per segment and one immutable result per member set. The
-comparison path has no model, native file chooser or external data provider.
+A prior local-only authorization never grants permission to send data to a model.
+Old saved results can still be inspected and exported offline.
 """
 from __future__ import annotations
 
@@ -12,12 +12,9 @@ import threading
 
 from .local_files import check_id
 from .models import ApiError, ErrorCode
-from .round_evidence import actual_report, evidence_for, fact_source, main_rows, stored_indexes
+from .round_evidence import actual_report, evidence_for
 from .store import atomic_write_json, read_json, utc_now_iso
 
-_SEGMENT = 500
-_FACT_LIMIT = 50_000
-_REV = "cmp-2"
 _READY = {"completed","partial","failed"}
 _LISTS = ("findings","agreements","pending")
 _LOCK = threading.RLock()
@@ -135,6 +132,9 @@ class _Group:
     def view(self):
         obj = self.saved()
         if obj:
+            from .context_view import comparison_contexts
+            rows = [item for k in _LISTS for item in obj[k]]
+            obj["contexts"] = comparison_contexts(self.store, self.tasks, rows)
             if self.tasks[0].get("archive"):
                 receipt = _sealed(self.receipt,self.key)
                 if not receipt:
@@ -145,6 +145,10 @@ class _Group:
                 obj["archive"] = receipt
             return obj
         view = self.base()
+        if any(t.get("comparisonMode") != "ai" or t.get("reviewMode") != "ai-only" for t in self.tasks):
+            return dict(view, status="unverified", message="这是旧版仅本机互查。请重新选择主报告并确认 AI 互查范围。")
+        view.update(reviewMode="ai-only", modelIdentity=self.tasks[0].get("modelIdentity",{}),
+                    thinkingMode=self.tasks[0].get("thinkingMode"))
         if not self.ready:
             missing = [actual_report(t) for t in self.tasks if t["status"] not in _READY]
             view.update(status="waiting",done=len(self.tasks)-len(missing),
@@ -166,121 +170,13 @@ class _Group:
         atomic_write_json(_safe(self.progress), dict(key=self.key,done=done,message=message,segments=segments,
                           reused=reused,limitations=list(limitations),failure=failure))
 
-    def run(self,stop):
-        from .ai.comparison_facts import compare_facts, extract_segment
+    def run(self,stop,model_id=None):
+        from .ai.cross_reports import compare
         self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
-        facts,limits = [],[]
-        done = reused = segments = readable = 0
-        for member,task in enumerate(self.tasks,1):
-            label = actual_report(task)
-            if stop.is_set():
-                return
-            self.save_progress(done,"正在提取 · "+label,segments,reused,limits)
-            if task["status"]=="failed":
-                limits.append(label+" · 逐稿审查失败，本次未核实。")
-                done += 1
-                continue
-            if task["status"]=="partial":
-                model = task.get("coverage",{}).get("modelReview",{})
-                extra = ""
-                if model.get("status")=="partial":
-                    extra = f"模型已调用 {model.get('calls',0)} 次。"
-                    if "上限" in str(model.get("reason","")):
-                        extra += "已达到本轮上限，后续原文未完成模型复核。"
-                limits.append(label+" · 逐稿审查受限，仅核对可读范围。"+extra)
-            try:
-                data,query = stored_indexes(self.store,task)
-                rows,lookup,spans = main_rows(data,query)
-            except (ValueError,TypeError,KeyError,IndexError,OSError,RuntimeError,ApiError):
-                limits.append(label+" · 快照或索引校验失败，请重新选稿。")
-                done += 1
-                continue
-            if not rows:
-                limits.append(label+" · 未读到可核实的正文或表格。")
-                done += 1
-                continue
-            if len(facts)>=_FACT_LIMIT:
-                limits.append(f"{label} · 已达到 {_FACT_LIMIT} 条事实的核对上限，本稿未核实。")
-                done += 1
-                continue
-            context = {}
-            good = False
-            for offset in range(0,len(rows),_SEGMENT):
-                if stop.is_set():
-                    return
-                chunk = rows[offset:offset+_SEGMENT]
-                final = offset+len(chunk)==len(rows)
-                key = _digest([_REV,self.key,member,task["documentVersion"],task["resultId"],
-                               offset,context,chunk,final])
-                path = self.root / f"m{member:02}-s{offset:08}.json"
-                receipt = _sealed(path,key)
-                if receipt is None:
-                    found = extract_segment(chunk,context,final=final)
-                    receipt = {"facts":found[:_FACT_LIMIT+1],"context":context}
-                    _save(path,key,receipt)
-                else:
-                    context = receipt["context"]
-                    reused += 1
-                segments += 1
-                remaining = _FACT_LIMIT-len(facts)
-                for fact in receipt["facts"][:remaining]:
-                    try:
-                        source = fact_source(task,fact,lookup,spans,query)
-                    except (ValueError,KeyError,TypeError):
-                        problem = label+" · 有数据缺少原文定位，已从互查中排除。"
-                        if problem not in limits:
-                            limits.append(problem)
-                        continue
-                    facts.append({**fact, "taskId":task["taskId"], "reportPath":label,
-                                  "documentVersion":task["documentVersion"], "source":source})
-                good = True
-                self.save_progress(done,f"{label} · 已读 {offset+len(chunk)} / {len(rows)} 个单元",
-                                   segments,reused,limits)
-                if len(receipt["facts"])>remaining or (len(facts)==_FACT_LIMIT and not final):
-                    limits.append(f"{label} · 达到 {_FACT_LIMIT} 条事实上限，第 {offset+1} 单元起部分数据待核。")
-                    break
-            readable += int(good)
-            done += 1
-            del rows,lookup,data,query
-        if stop.is_set():
+        obj=compare(self,stop,model_id)
+        if obj is None:
             return
-        self.save_progress(done,"正在按研究与统计口径汇总。",segments,reused,limits)
-        output = compare_facts(facts) if readable>=2 else {}
-        verified_members = {f["taskId"] for f in facts}
-        for t in self.tasks:
-            if t["taskId"] not in verified_members and not any(note.startswith(actual_report(t)+" ·") for note in limits):
-                limits.append(actual_report(t)+" · 未抽取到可用于互查的明确数据，请核对范围。")
-        obj = self.base()
-        for category, prefix in zip(_LISTS, ("F","A","P")):
-            for i,item in enumerate(output.get(category,[]),1):
-                # Show every member before its repeated occurrences. Keep every
-                # occurrence available for exact source navigation.
-                proof, extra, distinct = [], [], set()
-                for fact in item.get("evidence",[]):
-                    if anchor := fact.get("source"):
-                        target = proof if anchor["taskId"] not in distinct else extra
-                        target.append(anchor)
-                        distinct.add(anchor["taskId"])
-                proof.extend(extra)
-                if not proof:
-                    if item.get("reason"):
-                        limits.append(item["reason"])
-                    continue
-                obj[category].append({"id":f"{prefix}{i:02d}","ruleId":"CROSS-REPORT",
-                    "comparisonKey":item["key"],"reason":item["reason"],"severity":item["severity"],
-                    "category":"前后矛盾" if category=="findings" else "一致" if category=="agreements" else "待确认",
-                    "source":proof[0],"related":proof[1:],"checkedScope":[],"references":[],
-                    "minTier":"relaxed" if item["severity"]=="Error" else "standard"})
-        if len(verified_members)<2 or readable<2:
-            status,message = "unverified","可核实的主报告不足两份，本次未核实。"
-            obj["findings"] = []
-        elif limits:
-            status,message = "partial","已在可读范围完成互查，另有受限材料。"
-        else:
-            status,message = "completed","已完成本机互查。"
-        obj.update(status=status,message=message,done=done,segments=segments,reused=reused,
-                   limitations=list(dict.fromkeys(limits)),savedAt=utc_now_iso(),factCount=len(facts),
-                   resultId="cross-"+self.key[:32],modelCalls=0)
+        obj.update(savedAt=utc_now_iso(), resultId="cross-"+self.key[:32])
         if stop.is_set():
             return
         # No late receipt can mutate another round or an already published result.
@@ -300,7 +196,12 @@ class _Group:
         rows = [_export_row(f) for f in obj["findings"]
                 if TIER_ORDER.index(f["minTier"])<=TIER_ORDER.index(tier)]
         errors = sum(f["severity"]=="Error" for f in rows)
-        scope = f"仅本机互查 · {len(names)} 份主报告 · " + "、".join(names)
+        origin = "旧版本机互查"
+        if obj.get("reviewMode") == "ai-only":
+            identity = obj.get("modelIdentity") or {}
+            origin = (f"AI 互查 · {identity.get('model','')} · 发起 {obj.get('modelCalls',0)} 次 · "
+                      f"确认 {obj.get('confirmedSegments',0)}/{obj.get('plannedSegments',0)} 组")
+        scope = f"{origin} · {len(names)} 份主报告 · " + "、".join(names)
         scope += f"。一致 {len(obj['agreements'])} 项，待确认 {len(obj['pending'])} 项。"
         notes = list(obj["limitations"])
         if obj["status"]!="completed":
@@ -313,7 +214,9 @@ class _Group:
         header = {"originalName":"主报告互查","documentVersion":self.id,"tier":tier,
                   "checkedScope":scope,"restrictedNote":notes_text,
                   "errorCount":errors,"warningCount":len(rows)-errors}
+        from .context_view import comparison_contexts
         return {"header":header,"findings":rows,"findingsCount":len(rows),
+                "contexts":comparison_contexts(self.store, self.tasks, rows),
                 "errorCount":errors,"warningCount":len(rows)-errors}
 
     @staticmethod
@@ -405,13 +308,19 @@ class Comparisons:
         try:
             group = self.group(project,task["comparisonId"])
             if group.ready:
-                self.start(group)
+                from .adapters import model_binding
+                # A later member may have been resumed with a new session for the
+                # original binding, while earlier immutable results keep an expired id.
+                selected = next((t["modelConfigId"] for t in group.tasks
+                                 if t.get("modelBinding") and model_binding(t.get("modelConfigId"))==t["modelBinding"]),None)
+                if selected:
+                    self.start(group,selected)
         except (ApiError,OSError,ValueError,KeyError,RuntimeError):
             # Single-report results are already saved. The group view offers
             # independent recovery even if the worker could not be launched.
             return
 
-    def start(self,group):
+    def start(self,group,model_id=None):
         _require(group.ready,"请先完成或恢复组内逐稿审查。")
         with _LOCK:
             # A delayed resume may have been queued before its project or one
@@ -422,11 +331,17 @@ class Comparisons:
             group = live
             if group.active_key in _ACTIVE or group.saved():
                 return
+            from .review_scope import require_permission, require_comparison
+            for task in group.tasks:
+                require_comparison(task)
+                _require(task.get("comparisonMode") == "ai" and task.get("reviewMode") == "ai-only",
+                         "旧版互查仅支持回看，请重新勾选并授权 AI 互查。")
+                require_permission({**task,"modelConfigId":model_id or task["modelConfigId"]})
             stop = threading.Event()
             _ACTIVE[group.active_key] = stop
             def work():
                 try:
-                    group.run(stop)
+                    group.run(stop,model_id) if model_id is not None else group.run(stop)
                 except Exception:
                     try:
                         last = _read(group.progress)
@@ -440,15 +355,16 @@ class Comparisons:
                         if _ACTIVE.get(group.active_key) is stop:
                             _ACTIVE.pop(group.active_key)
             try:
-                threading.Thread(target=work,daemon=True,name="papercheck-local-comparison").start()
+                threading.Thread(target=work,daemon=True,name="papercheck-ai-comparison").start()
             except Exception:
                 _ACTIVE.pop(group.active_key,None)
                 raise
 
-    def command(self,project,cid,action,rid=None):
+    def command(self,project,cid,action,rid=None,*,model_id=None):
         group = self.group(project,cid)
         if action=="resume":
-            self.start(group)
+            _require(model_id is None or isinstance(model_id, str),"请重新选择本轮使用的模型。",400)
+            self.start(group,model_id) if model_id is not None else self.start(group)
         elif action=="pause":
             with _LOCK:
                 if stop:=_ACTIVE.get(group.active_key):

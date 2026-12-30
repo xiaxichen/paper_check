@@ -273,11 +273,20 @@ def _validate_index(data):
         _material_path(logical)
         _relative(row["path"])
         _material_path(row["target"])
+        origin = row.get("legacySource")
+        if origin is not None:
+            _require(_material_path(origin).lower().endswith(".doc") and
+                     row["target"].casefold() == f"{MATERIALS}/{materials.doc_copy_name(origin)}".casefold(),
+                     _INVALID)
         _require(row.get("role", "uncertain") in _ROLES and row["active"] in row["copies"], _INVALID)
         for path, copy in row["copies"].items():
             _material_path(path)
             _require(path.casefold() not in claimed and _digest_valid(copy)
                      and isinstance(copy["stamp"], list), _INVALID)
+            if "legacyName" in copy:
+                old_name = _relative(copy["legacyName"], single=True)
+                _require(old_name.lower().endswith(".doc") and
+                         materials.doc_copy_name(old_name).casefold() == Path(path).name.casefold(), _INVALID)
             claimed.add(path.casefold())
         removed = row.get("removed")
         if removed is not None:
@@ -363,6 +372,8 @@ def _active(data):
         path = row["active"]
         item = row["copies"][path]
         rows.append({"path": row["path"], "logicalPath": logical, "archivedPath": path,
+                     **({"legacySource":row["legacySource"]} if row.get("legacySource") else {}),
+                     **({"legacyName":item["legacyName"]} if item.get("legacyName") else {}),
                      "size": item["size"], "sha256": item["sha256"],
                      "expandedSize": item.get("expandedSize", 0),
                      "role": row.get("role", "uncertain"), "roleExplicit": "role" in row})
@@ -395,6 +406,8 @@ def inactive_paths(root, identity, project_id) -> set[str]:
         for row in ws.data["materials"].values():
             if "removed" in row:
                 excluded.update(row["copies"])
+                if row.get("legacySource"):
+                    excluded.add(row["legacySource"])
                 continue
             for path, copy in row["copies"].items():
                 if path == row["active"]:
@@ -650,7 +663,16 @@ def archive_materials(root, identity, project_id, items, *, kind: str, container
                      "材料清单缺少有效的临时文件或内容摘要，请重新导入。", 400)
             name = names.add(_relative(item.get("path")))
             _require(name not in roles or roles[name] in _ROLES, "请重新选择材料用途。", 400)
-            if in_place or name in existing:
+            # Old Word originals stay untouched, even when selected inside the
+            # workspace. Pin the source, then publish the separate DOCX copy.
+            origin = item.get("convertedFrom") if in_place or name in existing else None
+            if origin:
+                source = _material_path(origin["path"] if in_place else existing[name])
+                _require(source.lower().endswith(".doc") and materials.doc_copy_name(origin["path"]) == name)
+                original = _matches(ws, source, origin)
+                _require(original, "工作目录内的 DOC 原件已移动或被修改，请重新导入。")
+                ws.pending[source] = _stamp(original)
+            if (in_place or name in existing) and not origin:
                 target = _material_path(name if in_place else existing[name])
                 canonical = _directory_spelling(spellings, target)
                 logical, path = owners.get(target.casefold(), (canonical, canonical))
@@ -663,7 +685,8 @@ def archive_materials(root, identity, project_id, items, *, kind: str, container
                 target = path
                 disposition = "existing"
             else:
-                target = _directory_spelling(spellings, _material_path(prefix + name))
+                copy_name = materials.doc_copy_name(source) if origin else name
+                target = _directory_spelling(spellings, _material_path(prefix + copy_name))
                 logical = targets.get(target.casefold())
                 row = records.get(logical)
                 if row:
@@ -684,11 +707,18 @@ def archive_materials(root, identity, project_id, items, *, kind: str, container
                          "该材料已从项目移除，请在回收站恢复或单独选择文件重新提交。")
                 del row["removed"]
                 row["active"] = path
+            if origin and row.get("legacySource") != source:
+                row["legacySource"] = source
+                changed = True
             previous = row["copies"].get(path)
             prior_size = (previous.get("expandedSize", 0)
                           if previous and previous["sha256"] == item["sha256"] else 0)
             copy = {"size": item["size"], "sha256": item["sha256"], "stamp": list(_stamp(info)),
                     "expandedSize": item.get("expandedSize", prior_size)}
+            if item.get("convertedFrom"):
+                copy["legacyName"] = Path(item["convertedFrom"]["path"]).name
+            elif previous and previous["sha256"] == item["sha256"] and previous.get("legacyName"):
+                copy["legacyName"] = previous["legacyName"]
             if previous != copy:
                 changed = True
                 historical = any(old["sha256"] == copy["sha256"] and key != row["active"]

@@ -67,10 +67,19 @@ def review_model_fields(record: dict) -> dict:
     if (isinstance(identity, dict) and isinstance(identity.get("model"), str)
             and isinstance(identity.get("host"), str) and isinstance(identity.get("remote"), bool)):
         fields["modelIdentity"] = {k: identity[k] for k in ("model", "host", "remote")}
+    if record.get("reviewMode") == "ai-only":
+        fields["reviewMode"] = "ai-only"
+    if record.get("thinkingMode") in ("enabled", "disabled", "service"):
+        fields["thinkingMode"] = record["thinkingMode"]
     if record.get("pdfVision") is True:
         fields["pdfVision"] = True
     limit = record.get("modelCallLimit")
-    if type(limit) is int and limit in (24, 96, 240):
+    if record.get("fullReview"):
+        fields["fullReview"] = True
+        fields["includeHidden"] = bool(record.get("includeHidden"))
+        if record.get("repairOf"):
+            fields["repairOf"] = record["repairOf"]
+    if limit == "all" or type(limit) is int and limit in (24, 96, 240):
         fields["modelCallLimit"] = limit
     return fields
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import stat
@@ -28,7 +29,8 @@ MAX_FILES = 200
 MAX_ENTRIES = 3000
 MAX_DEPTH = 64
 _CHUNK = 1024 * 1024
-_FORMATS = (".pdf", ".docx", ".xlsx")
+_FORMATS = (".pdf", ".doc", ".docx", ".xlsx")
+DOC_COPY_SUFFIX = "（转换）.docx"
 _ARCHIVES = (".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".tgz")
 _ENCRYPTED = 0x0001 | 0x0040 | 0x2000
 _PACKAGES = (".app", ".bundle", ".framework", ".plugin", ".pkg", ".mpkg", ".appex", ".kext",
@@ -53,6 +55,14 @@ def _path(name: str) -> str:
             or any(unicodedata.category(c) in ("Cf", "Cc", "Cs", "Zl", "Zp") for c in value)):
         raise _invalid("材料路径无效，请使用安全的相对路径，检查目录跳转、盘符和特殊字符。")
     return value
+
+
+def doc_copy_name(path: str) -> str:
+    """Keep e.g. report.doc and report.docx distinct without trusting any client-supplied alias."""
+    value = path + DOC_COPY_SUFFIX
+    if len(value) > 1024 or len(Path(value).name.encode("utf-8")) > 255:
+        raise _invalid("DOC 转换副本的文件名过长，请缩短原文件名后重试。")
+    return _path(value)
 
 
 class _Paths:
@@ -86,7 +96,7 @@ def _skip_reason(path: str, size: int) -> str:
     if path.lower().endswith(_ARCHIVES):
         return "压缩包内的材料请单独解压后导入"
     if Path(path).suffix.lower() not in _FORMATS:
-        return "仅支持 PDF、DOCX 和 XLSX"
+        return "仅支持 PDF、DOC、DOCX 和 XLSX"
     return ""
 
 
@@ -232,6 +242,8 @@ class _Batch:
         self.items = []
         self.skipped = []
         self.office_bytes = 0
+        self.conversions = 0
+        self.total_bytes = 0
 
     def _document_error(self, file: Path) -> str:
         with reading(file) as stream:
@@ -269,12 +281,38 @@ class _Batch:
         label = "".join(c if c.isprintable() else "�" for c in label)
         self.skipped.append({"path": label, "reason": reason[:160]})
 
-    def add(self, stream, path: str, size: int, *, verify=None):
+    def add(self, stream, path: str, size: int, *, verify=None, strict=False):
         reason = _skip_reason(path, size)
-        if reason or self.selected is not None and path not in self.selected:
+        origin = None
+        legacy = Path(path).suffix.lower() == ".doc"
+        selected = self.selected is None or path in self.selected or (
+            legacy and path + DOC_COPY_SUFFIX in self.selected)
+        if reason or not selected:
             for _ in _chunks(stream, size):
                 pass
         else:
+            if legacy:
+                # The parser, read-only previews and repeat reviews all use the
+                # same converted file. Never write beside the user's original.
+                from .legacy_word import convert_doc
+                self.conversions += 1
+                if self.conversions > MAX_FILES:
+                    raise _limit("单批最多转换 200 份 DOC，请分批导入。")
+                raw = b"".join(_chunks(stream, size))
+                if verify is not None:
+                    verify()
+                try:
+                    alias = doc_copy_name(path)
+                    converted = convert_doc(raw)
+                except ApiError as exc:
+                    if strict or exc.code == ErrorCode.TOO_LARGE:
+                        raise
+                    self.skip(path, exc.message)
+                    return
+                origin = {"path": path, "size": size, "sha256": hashlib.sha256(raw).hexdigest()}
+                del raw
+                path, size, stream = alias, len(converted), io.BytesIO(converted)
+            _check_size(size, self.total_bytes + size)
             target = self.folder / f"material-{len(self.items) + 1:03d}{Path(path).suffix.lower()}"
             digest = hashlib.sha256()
 
@@ -297,10 +335,13 @@ class _Batch:
             if reason:
                 remove_owned(target, identity)
             else:
+                self.total_bytes += size
                 self.items.append({"path": path, "size": size, "sha256": digest.hexdigest(),
                                    "file": target,"expandedSize":self.office_bytes-prior_office_bytes})
+                if origin:
+                    self.items[-1]["convertedFrom"] = origin
         if reason:
-            self.skip(path, reason)
+            self.skip(origin["path"] if origin else path, reason)
 
     def read_zip(self, stream):
         start = stream.tell()
@@ -317,6 +358,15 @@ class _Batch:
             raise ApiError(ErrorCode.CORRUPT_FILE, "ZIP 损坏或数据不完整，请重新压缩后导入。") from None
 
     def result(self, kind: str, main: str = "") -> dict:
+        if self.conversions:
+            # User-provided DOCX files can already have an auto-generated name.
+            # Check converted and original paths together before building a map.
+            outputs = _Paths()
+            for entry in self.items:
+                try:
+                    outputs.add(entry["path"])
+                except ApiError:
+                    raise _invalid("DOC 转换副本与现有材料重名，请改名后重新导入。") from None
         result = {"kind": kind, "items": self.items, "fingerprint":batch_fingerprint(self.items,main)}
         if self.selected is None:
             result["skipped"] = self.skipped
@@ -331,6 +381,18 @@ def batch_fingerprint(items,main=""):
     contents=sorted((i["path"], i["size"], i["sha256"]) for i in items)
     key=json.dumps([main,contents],ensure_ascii=False,separators=(",",":"))
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def stage_doc(source: Path, path: str, folder: Path) -> dict:
+    """Apply the same conversion and OOXML validation for single-file APIs."""
+    batch = _Batch(folder)
+    with reading(source) as stream:
+        size = os.fstat(stream.fileno()).st_size
+        _check_size(size, size)
+        batch.add(stream, _path(path), size, strict=True)
+    if not batch.items:
+        raise ApiError(ErrorCode.CORRUPT_FILE, batch.skipped[0]["reason"])
+    return batch.items[0]
 
 
 def _archive_hash(stream, size: int) -> str:
@@ -351,6 +413,7 @@ def preview_zip(archive: Path) -> dict:
             fingerprint = _archive_hash(stream, size)
             batch = _Batch(Path(folder))
             batch.read_zip(stream)
+            batch.result("zip")
             return {"files": [{"path": item["path"], "size": item["size"]} for item in batch.items],
                     "skipped": batch.skipped, "fingerprint": fingerprint}
     except OSError as exc:
@@ -413,12 +476,17 @@ def _unpack(source: Path, folder: Path, *, preview: bool) -> dict:
                     raise _invalid("请勾选 1 至 200 份材料，并指定主稿。")
                 names = _Paths()
                 selected = {names.add(path) for path in included}
-                if main not in selected or Path(main).suffix.lower() not in (".pdf", ".docx"):
-                    raise _invalid("请选择一份已勾选的 PDF 或 DOCX 作为主稿。")
+                if main not in selected or Path(main).suffix.lower() not in (".pdf", ".doc", ".docx"):
+                    raise _invalid("请选择一份已勾选的 PDF、DOC 或 DOCX 作为主稿。")
+                def alias(path):
+                    return doc_copy_name(path) if Path(path).suffix.lower() == ".doc" else path
+                outputs = _Paths()
+                selected = {outputs.add(alias(path)) for path in selected}
+                main = alias(main)
                 if kind == "zip":
                     if data.get("fingerprint") != _archive_hash(stream, entries[0][1]):
                         raise _invalid("ZIP 和预检时的文件不一致，请重新预检。")
-                elif data.get("fingerprint", "") != "" or selected != {path for path, _ in entries}:
+                elif data.get("fingerprint", "") != "" or selected != {alias(path) for path, _ in entries}:
                     raise _invalid("上传文件与勾选清单不一致，请重新选择。")
             batch = _Batch(folder, selected)
             if kind == "zip":

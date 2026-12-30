@@ -173,7 +173,7 @@ def test_invalid_or_missing_snapshot_only_returns_safe_limit(tmp_path, name):
         assert str(tmp_path) not in str(result) and "private-real-path" not in str(result)
 
 
-def test_distinct_reports_associate_multiple_supports_by_content_and_number(tmp_path):
+def test_names_and_content_do_not_assign_roles_or_relationships(tmp_path):
     items = [
         _file(tmp_path, "结果一.docx", "群体药代动力学分析报告", "研究编号 SY-101", "分析结果汇总见表14.2.1。"),
         _file(tmp_path, "模拟.pdf", "PBPK study report", "Study No. SY-102", "See Table 14.2.1."),
@@ -190,91 +190,111 @@ def test_distinct_reports_associate_multiple_supports_by_content_and_number(tmp_
         _file(tmp_path, "备忘录.docx", "交接时间待定。"),
     ]
     plan = plan_materials(items)
-    assert _refs(plan) == {
-        "结果一.docx": {"表格/协变量.xlsx", "附件/表14.2.1.docx"},
-        "模拟.pdf": {"表格/参数.xlsx", "附件/附表.pdf"},
-        "临床/定稿.docx": {"表格/数据.xlsx", "临床/方案.docx"}}
-    roles = {f["path"]: f["role"] for f in plan["files"]}
-    assert roles["备忘录.docx"] == "uncertain"
-    assert roles["临床/病例报告表.docx"] == "support"
-    assert all(f["reason"] for f in plan["files"])
-    assert all(r["reason"] for p in plan["reports"] for r in p["references"])
-    assert "private-copy-" not in json.dumps(plan, ensure_ascii=False)
-    assert _refs(plan_materials(list(reversed(items)))) == _refs(plan)
+    expected = {f["path"]: set() for f in items if not f["path"].endswith(".xlsx")}
+    assert _refs(plan) == expected == _refs(plan_materials(list(reversed(items))))
+    assert [f["path"] for f in plan["files"]] == [item["path"] for item in items]
+    for info in plan["files"]:
+        assert info["role"] == ("support" if info["path"].endswith(".xlsx") else "report")
+        assert not info["studyIds"] and not info["roleLocked"]
+        assert "格式" in info["reason"] and "待确认" in info["reason"]
+    public = json.dumps(plan, ensure_ascii=False)
+    assert all(token not in public for token in ("private-copy-", "SY-101", "SY-102", "SY-103", "SY-404"))
 
 
-def test_single_narrative_with_embedded_reference_is_report(tmp_path):
+def test_one_candidate_can_preselect_all_selected_excel_files_by_format(tmp_path):
     report = _file(tmp_path, "工作稿.docx", "本研究共纳入118例，详见附件“随机数据.xlsx”。")
     evidence = _file(tmp_path, "来源/随机数据.xlsx", ["人数", 108])
     unrelated = _file(tmp_path, "数据.xlsx", ["项目预算", 1000])
-    assert _refs(plan_materials([report, evidence, unrelated])) == {
-        "工作稿.docx": {"来源/随机数据.xlsx"}}
+    plan = plan_materials([report, evidence, unrelated])
+    assert _refs(plan) == {"工作稿.docx": {"来源/随机数据.xlsx", "数据.xlsx"}}
+    assert all("按 Excel 格式" in r["reason"] and "待确认" in r["reason"]
+               for r in plan["reports"][0]["references"])
 
 
-def test_cited_relative_path_outweighs_nearby_same_name(tmp_path):
-    report = _file(tmp_path, "研究/初稿/主报告.docx", "详见 ..\\终稿\\数据.xlsx。")
-    near = _file(tmp_path, "研究/初稿/数据.xlsx", ["入组人数", 118])
-    correct = _file(tmp_path, "研究/终稿/数据.xlsx", ["入组人数", 108])
-    plan = plan_materials([report, near, correct])
-    assert _refs(plan) == {report["path"]: {correct["path"]}}
-    assert "路径" in plan["reports"][0]["references"][0]["reason"]
+def test_cited_relative_path_never_hides_another_selected_file(tmp_path):
+    report = _file(tmp_path, "研究/初稿/主报告.docx", "详见 ../终稿/数据.xlsx。")
+    a = _file(tmp_path, "研究/初稿/数据.xlsx", ["入组人数", 118])
+    b = _file(tmp_path, "研究/终稿/数据.xlsx", ["入组人数", 108])
+    plan = plan_materials([report, a, b])
+    assert _refs(plan) == {report["path"]: {a["path"], b["path"]}}
+    assert all("引用" not in v["reason"] for v in plan["reports"][0]["references"])
 
 
-def test_same_name_needs_a_distinguishing_clue(tmp_path):
-    report = _file(tmp_path, "临床报告.docx", "详见数据.xlsx。")
-    first = _file(tmp_path, "甲/数据.xlsx", ["纳入人数", 118])
-    second = _file(tmp_path, "乙/数据.xlsx", ["纳入人数", 108])
-    plan = plan_materials([report, first, second])
-    assert not plan["reports"][0]["references"]
-    assert any("同名" in msg for msg in plan["files"][0]["limited"])
+def test_identical_basenames_keep_both_paths_and_no_guessed_links(tmp_path):
+    first = _file(tmp_path, "甲/报告.docx", "试验编号 XG-001。参见观察.xlsx。")
+    second = _file(tmp_path, "乙/报告.docx", "试验编号 XG-002。参见观察.xlsx。")
+    a = _file(tmp_path, "甲/观察.xlsx", ["试验编号", "XG-001"])
+    b = _file(tmp_path, "乙/观察.xlsx", ["试验编号", "XG-002"])
+    plan = plan_materials([first, second, a, b])
+    assert _refs(plan) == {first["path"]: set(), second["path"]: set()}
+    assert {r["path"] for r in plan["files"]} == {first["path"], second["path"], a["path"], b["path"]}
 
 
-def test_study_number_outweighs_adjacency_and_blocks_wrong_trial(tmp_path):
+def test_spreadsheet_headers_or_study_codes_never_gate_manual_selection(tmp_path):
     report = _file(tmp_path, "甲/临床报告.docx", "试验编号 XG-002。参见观察.xlsx。")
     wrong = _file(tmp_path, "甲/观察.xlsx", ["试验编号", "XG-001"])
     correct = _file(tmp_path, "乙/观察.xlsx", ["试验编号", "XG-002"])
-    assert _refs(plan_materials([report, wrong, correct])) == {report["path"]: {correct["path"]}}
-    assert _refs(plan_materials([report, wrong])) == {report["path"]: set()}
+    assert _refs(plan_materials([report, wrong, correct])) == {report["path"]: {wrong["path"], correct["path"]}}
+    assert _refs(plan_materials([report, wrong])) == {report["path"]: {wrong["path"]}}
 
 
-def test_adjacent_supports_are_scoped_to_the_closest_report(tmp_path):
+def test_adjacent_supports_remain_unassigned_with_multiple_reports(tmp_path):
     first = _file(tmp_path, "甲/报告.docx", "方法和结果")
     second = _file(tmp_path, "乙/报告.docx", "方法和结果")
     first_attachment = _file(tmp_path, "甲/佐证/数据.xlsx", ["指标", 123])
     second_attachment = _file(tmp_path, "乙/佐证/数据.xlsx", ["指标", 77])
     common = _file(tmp_path, "附件/数据.xlsx", ["指标", 88])
     assert _refs(plan_materials([first, second, first_attachment, second_attachment, common])) == {
-        first["path"]: {first_attachment["path"]}, second["path"]: {second_attachment["path"]}}
+        first["path"]: set(), second["path"]: set()}
 
 
-def test_sheet_reference_and_explicitly_shared_material(tmp_path):
+def test_sheet_and_text_citations_never_override_explicit_roles(tmp_path):
     a = _file(tmp_path, "甲/报告.docx", "详见工作表“随机序列表”，参照独立说明.docx。")
     b = _file(tmp_path, "乙/报告.docx", "见独立说明.docx。")
     xlsx = _file(tmp_path, "材料/源表.xlsx", ["序号", "分组"], [1, "A"], sheet="随机序列表")
     shared = _file(tmp_path, "材料/独立说明.docx", "模拟数据来源记录。")
-    assert _refs(plan_materials([a, b, xlsx, shared])) == {
-        a["path"]: {xlsx["path"], shared["path"]}, b["path"]: {shared["path"]}}
+    roles = {a["path"]: "support", shared["path"]: "report", xlsx["path"]: "uncertain"}
+    plan = plan_materials([a, b, xlsx, shared], roles=roles)
+    assert _refs(plan) == {b["path"]: set(), shared["path"]: set()}
+    for row in plan["files"]:
+        assert row["roleLocked"] == (row["path"] in roles)
+        if row["roleLocked"]:
+            assert row["role"] == roles[row["path"]] and "手动" in row["reason"]
 
 
-def test_cited_excerpt_with_research_narrative_is_an_attachment(tmp_path):
+def test_cited_word_record_remains_an_adjustable_candidate_until_confirmed(tmp_path):
     report = _file(tmp_path, "主报告.docx", "本研究共纳入118例。详见原始核对.docx。")
     record = _file(tmp_path, "原始核对.docx", "本研究共纳入108例受试者。")
     plan = plan_materials([report, record])
-    assert _refs(plan) == {report["path"]: {record["path"]}}
-    assert plan["files"][1]["role"] == "support"
+    assert _refs(plan) == {report["path"]: set(), record["path"]: set()}
+    manual = plan_materials([report, record], roles={record["path"]: "support"})
+    assert _refs(manual) == {report["path"]: set()}
+    assert manual["files"][1]["role"] == "support" and manual["files"][1]["roleLocked"]
 
 
-def test_packaging_suffixes_and_clinical_column_do_not_hide_study_identifier(tmp_path):
+def test_packaging_suffixes_do_not_choose_between_spreadsheets(tmp_path):
     report = _file(tmp_path, "AB-101-PPK报告.docx", "群体药代动力学报告")
     evidence = _file(tmp_path, "数据/AB_101-v2.xlsx", ["受试者人数", 108])
     wrong = _file(tmp_path, "数据/AB_102-v2.xlsx", ["受试者人数", 118])
     plan = plan_materials([report, evidence, wrong])
-    assert _refs(plan) == {report["path"]: {evidence["path"]}}
-    assert "AB-101" in plan["reports"][0]["references"][0]["reason"]
+    assert _refs(plan) == {report["path"]: {evidence["path"], wrong["path"]}}
+    assert "AB-101" not in plan["reports"][0]["references"][0]["reason"]
 
 
-def test_all_attachments_remain_supports_without_a_report(tmp_path):
-    plan = plan_materials([_file(tmp_path, "附表1.xlsx", ["人数", 108]),
-                           _file(tmp_path, "研究方案.docx", "研究目的", "研究方法", "试验方案"),
-                           _file(tmp_path, "附件.pdf", "Table 14.1")])
-    assert not plan["reports"] and all(f["role"] == "support" for f in plan["files"])
+def test_all_explicit_supports_remain_without_a_report(tmp_path):
+    items = [_file(tmp_path, "附表1.xlsx", ["人数", 108]),
+             _file(tmp_path, "研究方案.docx", "研究目的", "研究方法", "试验方案"),
+             _file(tmp_path, "附件.pdf", "Table 14.1")]
+    plan = plan_materials(items, roles={row["path"]: "support" for row in items})
+    assert not plan["reports"] and all(f["role"] == "support" and f["roleLocked"] for f in plan["files"])
+
+
+def test_empty_or_corrupt_file_keeps_its_format_choice_and_an_extraction_gap(tmp_path):
+    doc = _file(tmp_path, "研究方案.docx", "")
+    book = _file(tmp_path, "明细.XLSX")
+    bad = _file(tmp_path, "演练.pdf", "empty")
+    bad["file"].write_bytes(b"broken")
+    plan = plan_materials([doc, book, bad])
+    assert all(f["limited"] for f in plan["files"])
+    assert _refs(plan) == {doc["path"]: set(), bad["path"]: set()}
+    assert "private-copy-" not in str(plan)

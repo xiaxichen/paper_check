@@ -36,6 +36,8 @@ internal sealed class DesktopOrigin
         // Allow the byte-based workbench commands only. The legacy POST /api/reviews
         // and /export accept operating-system paths and are never desktop commands.
         return path is "/api/projects" or "/api/model/session" or "/api/model/catalog" or
+            "/api/review-terms" or "/api/materials/preview" or "/api/materials/release" or
+            "/api/reviews/materials" or
             "/api/model/test" or "/api/model/forget" or "/api/model/release" or
             "/api/reviews/upload" or "/api/reviews/retry" or "/api/reviews/recheck" or
             "/api/reviews/start" or "/api/reviews/resume" or "/api/reviews/interrupt" or

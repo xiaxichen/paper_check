@@ -7,7 +7,8 @@ import { readFileSync } from 'node:fs'
 const [port, fixture, out, playwright, executable] = process.argv.slice(2)
 const { chromium } = createRequire(import.meta.url)(playwright)
 const origin = 'http://127.0.0.1:' + port
-const browser = await chromium.launch({ headless: true, executablePath: executable || undefined })
+const browser = await chromium.launch({ headless: true, executablePath: executable || undefined,
+  args:['--use-mock-keychain','--password-store=basic','--disable-background-networking','--no-proxy-server'] })
 const context = await browser.newContext({ viewport: {width:1440,height:935},
   acceptDownloads:true, serviceWorkers: 'block', locale:'zh-CN' })
 const {session, local, target} = JSON.parse(readFileSync(0, 'utf8'))
@@ -44,6 +45,7 @@ async function submit(name) {
   if (await page.locator('#pending-name').textContent() !== name)
     await page.locator('#file-input').setInputFiles(join(fixture,name))
   await click('btn-start-review')
+  await click('scope-confirm')
   await page.waitForFunction(name =>
     document.getElementById('results-file').textContent === name &&
     document.getElementById('results-count').textContent.includes('条') &&

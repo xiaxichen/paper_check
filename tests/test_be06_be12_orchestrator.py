@@ -39,6 +39,8 @@ sys.path.insert(0, str(REPO_ROOT / "papercheck"))
 
 import pymupdf  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.app import make_handler  # noqa: E402
 from server.models import (  # noqa: E402
     STATUS_QUEUED,
@@ -52,7 +54,9 @@ from server.models import (  # noqa: E402
     ApiError,
     ErrorCode,
 )
-from server.orchestrator import Orchestrator, MAX_ATTEMPTS  # noqa: E402
+from unittest.mock import patch
+from server import adapters
+from server.orchestrator import Orchestrator  # noqa: E402
 from server.snapshot import SnapshotService  # noqa: E402
 from server.store import Store  # noqa: E402
 
@@ -80,11 +84,13 @@ class OrchestratorTestCase(unittest.TestCase):
         self.store = Store(self.tmp / "data")
         self.service = SnapshotService(self.store)
         self.orchestrator = Orchestrator(self.store)
+        self.enterContext(patch.object(adapters.LocalModelGateway,"complete",fixed.clear))
         self.service.create_project(project_id="proj-a", name="项目A")
         self.service.create_project(project_id="proj-b", name="项目B")
         # 创建测试任务
         self.src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(self.src)
         )
         self.task_id = self.record["taskId"]
@@ -171,17 +177,24 @@ class OrchestratorTestCase(unittest.TestCase):
     def test_zero_findings_still_completes(self):
         """零发现也完成回执。"""
         result = self.orchestrator.start_review(self.project_id, self.task_id)
-        # V1 规则层占位返回零发现
+        # 固定模型明确逐项核对后返回零条意见。
         self.assertEqual(len(result.get("findings", [])), 0)
         # 但任务仍应完成
         self.assertIn(result["status"], (STATUS_COMPLETED, STATUS_PARTIAL))
 
     def test_retry_limit_max_3_attempts(self):
         """重试上限：初次 + 2 次（TL02 §3.1）。"""
-        self.assertEqual(MAX_ATTEMPTS, 3)
-        # 验证常量值
-        from server.orchestrator import MAX_ATTEMPTS as MA
-        self.assertEqual(MA, 3)
+        seen = []
+        def transient(gateway, model_id, payload):
+            packet = fixed.read_packet(payload)
+            seen.append([t["id"] for t in packet["targets"]])
+            raise TimeoutError()
+        with patch.object(adapters.LocalModelGateway,"complete",transient):
+            result = self.orchestrator.start_review(self.project_id,self.task_id)
+        self.assertEqual(result["status"], STATUS_FAILED)
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(seen,[seen[0]]*3)
+        self.assertEqual(result["coverage"]["modelReview"]["calls"], 3)
 
     # ---- 4. coverage 统计 --------------------------------------------------
 
@@ -208,6 +221,7 @@ class OrchestratorTestCase(unittest.TestCase):
         # 创建新任务模拟中断场景
         src2 = make_pdf(self.tmp / "test2.pdf", "second document")
         record2, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-002", file_path=str(src2)
         )
         task_id2 = record2["taskId"]
@@ -230,6 +244,7 @@ class OrchestratorTestCase(unittest.TestCase):
         # 创建任务
         src = make_pdf(self.tmp / "version-test.pdf")
         record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-version", file_path=str(src)
         )
         task_id = record["taskId"]
@@ -291,47 +306,54 @@ class OrchestratorTestCase(unittest.TestCase):
 
     # ---- 7. 过期与重复回执 -------------------------------------------------
 
+    def _reject_bad_receipt(self, mutation, error):
+        replies = []
+        def respond(gateway, model_id, payload):
+            packet = fixed.read_packet(payload)
+            raw = fixed.answer(packet)
+            if packet["targets"][0]["kind"] == "main" and not replies:
+                mutation(raw)
+            replies.append(raw)
+            return {"content": json.dumps(raw)}
+        with patch.object(adapters.LocalModelGateway,"complete",respond):
+            done = self.orchestrator.start_review(self.project_id, self.task_id)
+        self.assertEqual(done["status"], STATUS_COMPLETED)
+        self.assertEqual(len(replies), 3)
+        cache = self.store.cache_dir(self.project_id) / done["documentVersion"] / "full-receipts.json"
+        history = json.loads(cache.read_text())["state"]["history"]
+        self.assertEqual(set(history[0]["issues"].values()),{error})
+        self.assertEqual(history[0]["ids"],history[1]["ids"])
+        self.assertEqual(history[1]["code"],"ok")
+        self.assertEqual(history[1]["attempt"],2)
+
     def test_expired_receipt_listed_separately(self):
-        """过期回执单列。"""
-        # 创建任务但不启动（单元未定义）
-        result = self.orchestrator.submit_receipt(
-            self.project_id, self.task_id, "unknown-unit", {"test": 1}
-        )
-        self.assertEqual(result["receiptType"], "expired")
+        """旧批次回执单列为技术问题，重试使用新的批次标识。"""
+        self._reject_bad_receipt(lambda raw: raw.update(batch="another-round"),"batch")
 
     def test_duplicate_receipt_listed_separately(self):
-        """重复回执单列。"""
-        # 先启动任务
-        self.orchestrator.start_review(self.project_id, self.task_id)
-        # 获取第一个单元
-        task = self.store.verify_task_ownership(self.project_id, self.task_id)
-        executions = task.get("executions", [])
-        if not executions:
-            self.skipTest("无执行单元")
-
-        unit_id = executions[0]["unitId"]
-        # 提交重复回执
-        result = self.orchestrator.submit_receipt(
-            self.project_id, self.task_id, unit_id, {"test": 2}
-        )
-        self.assertEqual(result["receiptType"], "duplicate")
-
-    # ---- 8. BE07 固化接口预留 ------------------------------------------------
+        """重复回执使该目标进入补查。"""
+        self._reject_bad_receipt(lambda raw: raw["receipts"].append(raw["receipts"][0]),"duplicate")
 
     def test_finalize_results_interface(self):
-        """BE07 固化结果接口预留。"""
-        self.orchestrator.start_review(self.project_id, self.task_id)
-        # 调用固化接口
-        findings = [{"id": "01", "severity": "Error", "category": "test"}]
-        result = self.orchestrator.finalize_results(
-            self.project_id, self.task_id, "result-001", findings
-        )
-        self.assertEqual(result["resultId"], "result-001")
-        self.assertEqual(result["findingsCount"], 1)
-        # 验证结果文件已写入
-        results_dir = self.store.results_dir(self.project_id)
-        result_file = results_dir / "result-001.json"
-        self.assertTrue(result_file.exists())
+        """只有模型给出的有效意见进入正式结果文件。"""
+        def respond(gateway, model_id, payload):
+            packet = fixed.read_packet(payload)
+            target = packet["targets"][0]
+            if target["kind"] != "main":
+                return fixed.reply(packet)
+            row = packet["units"][0]
+            finding = {"targetId":target["id"], "category":"测试类别","severity":"Error",
+                       "minTier":"standard","source":{"id":row["id"],"quote":row["text"]},
+                       "reason":"合成审查意见。"}
+            return fixed.reply(packet,issues=[target["id"]],findings=[finding])
+        with patch.object(adapters.LocalModelGateway,"complete",respond):
+            done = self.orchestrator.start_review(self.project_id,self.task_id)
+        result_file = self.store.results_dir(self.project_id) / (done["resultId"] + ".json")
+        result = json.loads(result_file.read_text())
+        self.assertEqual(result["findingsCount"],1)
+        self.assertEqual(result["findings"][0]["direction"],"semantic")
+        self.assertEqual(result["findings"][0]["minTier"],"standard")
+        self.assertEqual(result["taskId"],self.task_id)
 
 
 class ProjectIsolationTestCase(unittest.TestCase):
@@ -393,6 +415,7 @@ class ProjectIsolationTestCase(unittest.TestCase):
         """创建审查时自动记录文档历史。"""
         src = make_pdf(self.tmp / "history-test.pdf")
         record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-hist", file_path=str(src)
         )
         self.service.record_doc_history(record)
@@ -408,11 +431,13 @@ class ProjectIsolationTestCase(unittest.TestCase):
         src2 = make_pdf(self.tmp / "报告.pdf", "version two")
 
         r1, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-v1", file_path=str(src1)
         )
         self.service.record_doc_history(r1)
 
         r2, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-v2", file_path=str(src2)
         )
         self.service.record_doc_history(r2)
@@ -429,6 +454,7 @@ class ProjectIsolationTestCase(unittest.TestCase):
         """原任务与结果保留可回看。"""
         src = make_pdf(self.tmp / "preserve-test.pdf")
         r1, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-preserve", file_path=str(src)
         )
         # 原任务应保留
@@ -442,6 +468,7 @@ class ProjectIsolationTestCase(unittest.TestCase):
         """跨项目读取拒绝。"""
         src = make_pdf(self.tmp / "isolate-test.pdf")
         self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-iso", file_path=str(src)
         )
         # 项目B 不应看到项目A 的任务
@@ -452,6 +479,7 @@ class ProjectIsolationTestCase(unittest.TestCase):
         """跨项目文档历史隔离。"""
         src = make_pdf(self.tmp / "hist-iso.pdf")
         r1, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-hiso", file_path=str(src)
         )
         self.service.record_doc_history(r1)
@@ -464,6 +492,7 @@ class ProjectIsolationTestCase(unittest.TestCase):
         """任务归属校验。"""
         src = make_pdf(self.tmp / "owner-test.pdf")
         r1, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-owner", file_path=str(src)
         )
         # 正确项目可找到
@@ -483,6 +512,7 @@ class HTTPIntegrationTestCase(unittest.TestCase):
         self.store = Store(self.tmp / "data")
         self.service = SnapshotService(self.store)
         self.orchestrator = Orchestrator(self.store)
+        self.enterContext(patch.object(adapters.LocalModelGateway,"complete",fixed.clear))
         self.service.create_project(project_id="proj-http", name="HTTP项目")
         self.httpd = ThreadingHTTPServer(
             ("127.0.0.1", 0), make_handler(self.service, self.orchestrator)
@@ -549,7 +579,7 @@ class HTTPIntegrationTestCase(unittest.TestCase):
         src = make_pdf(self.tmp / "http-prog.pdf")
         status, record = self._post("/api/reviews", {
             "projectId": "proj-http",
-            "requestId": "req-prog",
+            "modelConfigId": fixed.case_profile(self), "requestId": "req-prog",
             "file": str(src),
         })
         self.assertEqual(status, 201)
@@ -568,7 +598,7 @@ class HTTPIntegrationTestCase(unittest.TestCase):
         src = make_pdf(self.tmp / "http-incr.pdf")
         status, record = self._post("/api/reviews", {
             "projectId": "proj-http",
-            "requestId": "req-incr",
+            "modelConfigId": fixed.case_profile(self), "requestId": "req-incr",
             "file": str(src),
         })
         task_id = record["taskId"]
@@ -590,7 +620,7 @@ class HTTPIntegrationTestCase(unittest.TestCase):
         src = make_pdf(self.tmp / "http-start.pdf")
         status, record = self._post("/api/reviews", {
             "projectId": "proj-http",
-            "requestId": "req-start",
+            "modelConfigId": fixed.case_profile(self), "requestId": "req-start",
             "file": str(src),
         })
         self.assertEqual(status, 201)
@@ -609,7 +639,7 @@ class HTTPIntegrationTestCase(unittest.TestCase):
         src = make_pdf(self.tmp / "http-resume.pdf")
         status, record = self._post("/api/reviews", {
             "projectId": "proj-http",
-            "requestId": "req-resume",
+            "modelConfigId": fixed.case_profile(self), "requestId": "req-resume",
             "file": str(src),
         })
         task_id = record["taskId"]

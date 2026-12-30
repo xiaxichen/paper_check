@@ -42,175 +42,181 @@ def result(api,cid):
     return wait_until(check)
 
 
-def test_qa30_paused_report_resumes_without_reprocessing_completed_model_jobs(api,monkeypatch):
-    body,jobs,cid,calls = batch(api,monkeypatch)
-    real = Orchestrator._execute_unit
-    interrupted = Event()
-    def pause_after_response(self,p,t,u):
-        output = real(self,p,t,u)
-        if t["taskId"]==jobs[1]["taskId"] and u["unitId"]=="semantic" and not interrupted.is_set():
-            self.request_interrupt(p,t["taskId"])
-            interrupted.set()
-        return output
-    monkeypatch.setattr(Orchestrator,"_execute_unit",pause_after_response)
+def test_pause_and_resume_only_remaining_documents(api,monkeypatch):
+    body,jobs,cid,calls=batch(api,monkeypatch)
+    real=Orchestrator._execute_model
+    pause=Event()
+    def once(self,t,p):
+        item=real(self,t,p)
+        if t["taskId"]==jobs[1]["taskId"] and not pause.is_set():
+            self.request_interrupt("alpha",t["taskId"])
+            pause.set()
+        return item
+    monkeypatch.setattr(Orchestrator,"_execute_model",once)
     api.start(jobs[0])
     wait_until(lambda: api.store.load_tasks("alpha")[1]["status"]=="interrupted")
-    assert interrupted.is_set() and len(calls)==2
+    assert pause.is_set() and len(calls)==4
     assert [r["status"] for r in api.store.load_tasks("alpha")]==["completed","interrupted","queued"]
-    assert group(api,cid)["status"]=="waiting" and group(api,cid)["limitations"]
+    assert group(api,cid)["status"]=="waiting"
     api.restart()
-    key = {"projectId":"alpha","taskId":jobs[1]["taskId"],"modelConfigId":body["modelConfigId"]}
+    key={"projectId":"alpha","taskId":jobs[1]["taskId"],"modelConfigId":body["modelConfigId"]}
     api.send("/api/reviews/resume",key)
     api.reject("/api/reviews/resume",key)
-    done = result(api,cid)
-    assert len(calls)==3 and len(done["findings"])==1
+    done=result(api,cid)
+    assert len(calls)==7 and done["modelCalls"]==1 and len(done["findings"])==1
     assert len(contents(api.results))==8
-    before = contents(api.results)
-    old = {"taskId":jobs[0]["taskId"], "documentVersion":jobs[0]["documentVersion"], "foreign":"STALE"}
-    record = Orchestrator(api.store).submit_receipt("alpha",jobs[1]["taskId"],"AI02",old)
-    assert record["receiptType"]=="expired" and "STALE" not in str(api.store.load_tasks("alpha"))
-    assert group(api,cid)==done and contents(api.results)==before and len(calls)==3
 
 
-@pytest.mark.parametrize("damage",[False,"bad","null","array"])
-def test_qa33_restart_reuses_only_intact_segments_and_latest_result(api,monkeypatch,damage):
-    body,jobs,cid,calls = batch(api,monkeypatch)
-    saved = Event()
-    allow = Event()
-    emitted = []
-    real = comparisons._save
-    def save(path,key,value,**kw):
+@pytest.mark.parametrize("damage",[None,b"not json",b"null",b"[]"])
+def test_reuse_only_valid_authorized_segments_after_pause(api,monkeypatch,damage):
+    body,jobs,cid,calls=batch(api,monkeypatch)
+    saved,release=Event(),Event()
+    real=comparisons._save
+    emitted=[]
+    def checkpoint(path,key,value,**kw):
         real(path,key,value,**kw)
-        if path.name.startswith("m"):
-            emitted.append(path.name)
-            if not saved.is_set():
+        if path.name.startswith("compare-"):
+            emitted.append(path)
+            if len(emitted)==1:
                 saved.set()
-                assert allow.wait(10)
-    monkeypatch.setattr(comparisons,"_save",save)
-    monkeypatch.setattr(comparisons,"_SEGMENT",2)
+                assert release.wait(10)
+    monkeypatch.setattr(comparisons,"_save",checkpoint)
     api.start(jobs[0])
-    assert saved.wait(10)
+    assert saved.wait(12)
     try:
-        assert len(calls)==3
-        view = group(api,cid)
-        assert view["status"]=="running"
+        assert len(calls)==7 and group(api,cid)["status"]=="running"
         api.send(route(cid)+"/pause",{"projectId":"alpha"})
     finally:
-        allow.set()
-    wait_until(lambda: group(api,cid)["status"]=="interrupted")
-    assert len(emitted)==1
-    directory = api.store.results_dir("alpha")/cid
-    first = directory/emitted[0]
+        release.set()
+    wait_until(lambda:group(api,cid)["status"]=="interrupted")
     if damage:
-        first.write_bytes({"bad":b'{"bad":"receipt"}',"null":b"null","array":b"[]"}[damage])
-        (directory/"state.json").write_bytes(b"{")
-    fingerprint = first.read_bytes()
+        emitted[0].write_bytes(damage)
     api.restart()
-    def resume():
-        return api.send(route(cid)+"/resume",{"projectId":"alpha"})
-    with ThreadPoolExecutor(2) as pool:
-        futures = [pool.submit(resume) for _ in range(2)]
-        assert all(f.result(timeout=10)["comparisonId"]==cid for f in futures)
-    done = result(api,cid)
-    assert done["reused"]==(0 if damage else 1) and done["segments"]==len(list(directory.glob("m*.json")))
-    assert len(emitted)==done["segments"]+int(bool(damage)) and (first.read_bytes()!=fingerprint)==bool(damage)
-    assert done["status"]=="completed" and len(done["findings"])==1
-    assert len(contents(api.results))==8 and len(calls)==3
-    assert len(done["findings"][0]["related"])==2
-    stable = contents(api.results)
-    assert resume()==done
-    assert api.send(wire.SUBMIT,body)["tasks"][0]["comparisonId"]==cid
-    api.restart()
-    assert group(api,cid)==done and contents(api.results)==stable and len(calls)==3
+    api.send(route(cid)+"/resume",{"projectId":"alpha","modelConfigId":body["modelConfigId"]})
+    done=result(api,cid)
+    assert done["reused"]==int(not damage)
+    assert len(calls)==7+int(bool(damage))
+    assert done["modelCalls"]==1+int(bool(damage)) and len(done["findings"])==1
+    published=contents(api.results)
+    api.send(route(cid)+"/resume",{"projectId":"alpha"})
+    assert group(api,cid)==done and contents(api.results)==published
 
 
-def test_qa32_read_limits_never_report_zero_as_an_all_clear(api,monkeypatch):
-    body,jobs,cid,calls = batch(api,monkeypatch)
-    monkeypatch.setattr(comparisons,"_FACT_LIMIT",1)
+def test_recheck_is_separate_and_never_reruns_the_group(api,monkeypatch):
+    body,jobs,cid,calls=batch(api,monkeypatch)
     api.start(jobs[0])
-    done = result(api,cid)
-    assert done["status"]=="unverified" and done["limitations"] and not done["findings"]
-    assert "上限" in str(done["limitations"])
-    assert len(calls)==3
-    for _ in range(2):
-        api.send(route(cid)+"/resume",{"projectId":"alpha"})
-    assert len(calls)==3 and group(api,cid)==done
-
-
-def test_pinned_recheck_does_not_reopen_group(api,monkeypatch):
-    body,jobs,cid,calls = batch(api,monkeypatch)
-    api.start(jobs[0])
-    done = result(api,cid)
-    source = api.store.load_tasks("alpha")[0]
-    request_body = {name:source[name] for name in ("projectId","taskId","resultId","documentVersion")}
-    request_body.update(requestId="repeat",modelConfigId=body["modelConfigId"])
-    again = api.send("/api/reviews/recheck",request_body,status=201)
-    assert "comparisonId" not in again and again["materials"]["groupId"]==source["materials"]["groupId"]
+    done=result(api,cid)
+    source=api.store.load_tasks("alpha")[0]
+    args={k:source[k] for k in ("projectId","taskId","resultId","documentVersion")}
+    again=api.send("/api/reviews/recheck",dict(args,requestId="repeat",modelConfigId=body["modelConfigId"]),status=201)
+    assert "comparisonId" not in again
+    prior=len(calls)
     api.start(again)
-    assert len(calls)==4 and group(api,cid)==done
+    assert len(calls)==prior+2 and group(api,cid)==done
     assert "comparisonId" not in api.store.load_tasks("alpha")[-1]
 
 
 @pytest.mark.parametrize("active",[1,2])
-def test_first_persisted_failure_continues_and_marks_unchecked_members(api,monkeypatch,active):
-    body,jobs,cid,calls = batch(api,monkeypatch)
-    real = Orchestrator.start_review
-    def reject_first(self, p, task_id):
-        if task_id in {j["taskId"] for j in jobs[:-active]}:
-            row = self.store.verify_task_ownership(p,task_id)
+def test_missing_members_and_failure_never_imply_success(api,monkeypatch,active):
+    body,jobs,cid,calls=batch(api,monkeypatch)
+    run=Orchestrator.start_review
+    def reject_first(self,p,t):
+        if t in {j["taskId"] for j in jobs[:-active]}:
+            row=self.store.verify_task_ownership(p,t)
             row.update(status="failed",failureReason="合成索引失败")
             self.store.replace_task(p,row)
             raise ApiError(ErrorCode.INVALID_REQUEST,"合成索引失败")
-        return real(self,p,task_id)
+        return run(self,p,t)
     monkeypatch.setattr(Orchestrator,"start_review",reject_first)
     assert api.start(jobs[0])["status"]=="failed"
-    output = result(api,cid)
-    assert output["status"]==("partial" if active==2 else "unverified")
-    assert not output["findings"] and output["limitations"] and len(calls)==active
-    assert output["members"] and len(contents(api.results))==2*(1+active)
+    done=result(api,cid)
+    assert done["status"]==("partial" if active==2 else "unverified")
+    assert not done["findings"] and done["limitations"]
+    assert len(calls)==2*active+int(active==2)
+    assert len(contents(api.results))==2*(1+active)
 
 
-def test_qa32_semantic_model_limit_and_no_extra_calls(api,monkeypatch):
-    api.bind()
-    model,calls = fake_profile(api,monkeypatch)
-    monkeypatch.setattr(semantic,"_MAX_BATCH_UNITS",1)
-    text = ["研究编号 CL-101。","同一批最终入组人数为118例。",*[
-        f"访视编号 {n} 日程说明见下文。" for n in range(30)]]
-    view = api.upload({MAIN[0]:word("临床试验报告",text),MAIN[1]:report(108,"second")})
-    body = request(view,MAIN[:2],MAIN[:2],model=model)
-    tasks = api.send(wire.SUBMIT,body,status=201)["tasks"]
-    cid = tasks[0]["comparisonId"]
-    api.start(tasks[0])
-    done = result(api,cid)
-    assert done["status"]=="partial" and "上限" in str(done["limitations"])
-    t,u = api.store.load_tasks("alpha")
-    assert t["coverage"]["modelReview"]["calls"]==24
-    used = len(calls)
-    assert used==24 + u["coverage"]["modelReview"]["calls"]
-    api.restart()
-    assert group(api,cid)==done
-    for tier in ("relaxed","standard","strict"):
-        api.result(t,tier)
-    assert len(calls)==used
+@pytest.mark.parametrize("invalid",["unknown","short","wrong","no-side","broken","extra"])
+def test_missing_pair_evidence_keeps_group_unconfirmed(api,monkeypatch,invalid):
+    from server import adapters
+    from chat_review_fixture import read_packet
+    from records_3033 import result as fixed
+    import json
+    body,jobs,cid,calls=batch(api,monkeypatch)
+    def fake(self,config,envelope):
+        packet=read_packet(envelope)
+        response=fixed(packet)
+        if packet.get("task")!="compare_reports":
+            return response
+        record=json.loads(response["content"])
+        if invalid=="unknown":
+            record["checked"][0]["id"]="foreign"
+        if invalid=="short":
+            record["checked"].pop()
+        if invalid=="wrong":
+            record["batch"]="wrong"
+        if invalid=="no-side":
+            record["items"][0]["evidence"]=[record["checked"][0]]*2
+        if invalid=="broken":
+            return {"content":"{"}
+        if invalid=="extra":
+            record["items"][0]["evidence"][0]["quote"]="虚构出处"
+        return {"content":json.dumps(record)}
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",fake)
+    api.start(jobs[0])
+    done=result(api,cid)
+    assert done["status"]=="unverified" and not done["findings"]
+    assert done["confirmedSegments"]==0 and done["modelCalls"]==2 and done["limitations"]
+
+
+def test_crosscheck_respects_remaining_budget(api,monkeypatch):
+    body,jobs,cid,calls=batch(api,monkeypatch)
+    real=comparisons.Comparisons.after_review
+    with monkeypatch.context() as frozen:
+        frozen.setattr(comparisons.Comparisons,"after_review",lambda *a:None)
+        api.start(jobs[0])
+        wait_until(lambda: all(t["status"]=="completed" for t in api.store.load_tasks("alpha")))
+        wait_until(lambda: not api.http.handler.report_queue.reserved) if hasattr(api.http.handler,"report_queue") else None
+    with api.store.edit_tasks("alpha") as rows:
+        rows[0]["coverage"]["modelReview"]["calls"]=rows[0]["modelCallLimit"]
+    previous=len(calls)
+    api.send(route(cid)+"/resume",{"projectId":"alpha"})
+    done=result(api,cid)
+    assert done["status"]=="unverified" and "上限" in str(done["limitations"])
+    assert not done["modelCalls"] and len(calls)==previous
 
 
 def test_mixed_word_pdf_proofs_and_study_cells(api,monkeypatch):
     from material_cases import portable
-    a,b = "临床报告.docx","试验报告.pdf"
-    files = {a:word("临床试验报告",["研究编号 CL-101。"],[["研究编号","入组人数（例）"],["CL-101",118]]),
-             b:portable(["CL-101", "CL-101 入组108例。"])}
+    from server import adapters
+    from chat_review_fixture import read_packet
+    from records_3033 import result as fixed
+    import json
+    def fake(self,config,envelope):
+        data=read_packet(envelope)
+        if data.get("task")!="compare_reports":
+            return fixed(data)
+        refs=[]
+        for side, n in (("L","118"),("R","108")):
+            row=next(x for x in data[side] if n in x["text"])
+            refs.append(dict(id=row["id"],quote=n))
+        return {"content":json.dumps(dict(batch=data["batch"],outcome="checked",checked=refs,items=[
+            dict(kind="findings",category="口径",evidence=refs,severity="Warning",minTier="strict",reason="请核对差异。")]))}
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",fake)
+    a,b="临床报告.docx","试验报告.pdf"
+    files={a:word("临床试验报告",["研究编号 CL-101。"],[["研究编号","入组人数（例）"],["CL-101",118]]),
+           b:portable(["CL-101", "CL-101 入组108例。"])}
     api.bind()
-    body = request(api.upload(files),[a,b],[a,b])
-    tasks = api.send(wire.SUBMIT,body,status=201)["tasks"]
-    cid = tasks[0]["comparisonId"]
-    api.start(tasks[0])
-    done = result(api,cid)
-    row, = done["findings"]
-    assert "118" in row["reason"] and "108" in row["reason"]
-    refs = [row["source"],*row["related"]]
+    jobs=api.send(wire.SUBMIT,request(api.upload(files),[a,b],[a,b]),status=201)["tasks"]
+    cid=jobs[0]["comparisonId"]
+    api.start(jobs[0])
+    done=result(api,cid)
+    item,=done["findings"]
+    assert item["severity"]=="Warning" and item["minTier"]=="strict"
+    refs=[item["source"],*item["related"]]
     assert any(s.get("row")==1 and s.get("col")==1 for s in refs)
     assert any(s.get("pageNo")==1 and "108" in s["excerpt"] for s in refs)
-    for n,source in enumerate(refs):
-        item = api.send(route(cid)+"/evidence?projectId=alpha&resultId="+done["resultId"]+
-                        "&findingId="+row["id"]+f"&index={n}")
-        assert item["found"] and item["reportPath"]==source["reportPath"]
+    for i,source in enumerate(refs):
+        proof=api.send(route(cid)+"/evidence?projectId=alpha&resultId="+done["resultId"]+
+                        "&findingId="+item["id"]+f"&index={i}")
+        assert proof["found"] and proof["reportPath"]==source["reportPath"]

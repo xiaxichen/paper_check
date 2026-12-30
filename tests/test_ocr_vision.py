@@ -24,6 +24,7 @@ from server.pdfparse import PDFParseEngine
 from server.results import ResultService
 from server.snapshot import SnapshotService
 from server.store import Store
+from read_3033_config_fixture import claim, review_model
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -41,19 +42,56 @@ def vision():
     assert any("246" in word.text for word in words)
 
 
-def _review(base, path):
+def _review(base, path, answers=None):
     before = path.read_bytes(), path.stat().st_mtime_ns
     store = Store(base / "isolated")
     snapshots = SnapshotService(store)
     snapshots.create_project("local")
-    record, _ = snapshots.create_review("local", "q", str(path))
-    service = ResultService(store)
-    task = Orchestrator(store, service).start_review("local", record["taskId"])
+    calls = []
+    with review_model(answers, calls) as model:
+        record, _ = snapshots.create_review("local", "q", str(path), model)
+        service = ResultService(store)
+        task = Orchestrator(store, service).start_review("local", record["taskId"])
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
-    assert task["coverage"]["modelReview"]["calls"] == 0
+    assert task["coverage"]["modelReview"]["calls"] == len(calls) >= 2
     idx = load_locator_index(store, "local", task["documentVersion"])
     assert not any(a["problems"] for a in validate_anchors(task["findings"], LocatorQuery(idx)))
     return store, service, task
+
+
+def _lighting_answers(packet):
+    """Known A-fixture positions. A separate B-fixture receives explicit clear receipts."""
+    if packet["targets"][0]["kind"] != "main":
+        return
+    units = packet["units"]
+    for row in units:
+        if row.get("cellQuotes",{}).get("3") == "84":
+            yield claim(row["id"], {"id":row["id"],"quote":"84","column":3},category="合计")
+    for text, category, reason in (
+            ("18/24", "合格率", "请核对原文中的合格率。"),
+            ("25%", "降幅", "请核对灯具降幅。"),
+            ("逐月下降", "趋势", "请回查 3 月至 4 月的图示变化。")):
+        source = next((u for u in units if text in u["text"].replace(" ","")), None)
+        if source:
+            yield claim(source["id"], {"id":source["id"],"quote":source["text"]},
+                        category=category, reason=reason)
+    caption = next((u for u in units if "用水量" in u["text"]), None)
+    axis = next((u for u in units if u.get("page") == 3 and "kWh" in u["text"]), None)
+    if caption and axis:
+        yield claim(caption["id"], {"id":caption["id"],"quote":caption["text"]},
+                    category="图题冲突", reason="图题标为用水量，纵轴标为 kWh。",
+                    related=[{"id":axis["id"],"quote":axis["text"]}])
+
+
+def _diagnostic_answer(packet):
+    if packet["targets"][0]["kind"] != "main":
+        return
+    caption = next((u for u in packet["units"] if "群体预测值" in u["text"]), None)
+    axis = next((u for u in packet["units"] if "IPRED" in u["text"]), None)
+    if caption and axis:
+        yield claim(caption["id"], {"id":caption["id"],"quote":caption["text"]},
+                    category="图题冲突", reason="题注写 PRED，横轴标为 IPRED。",
+                    related=[{"id":axis["id"],"quote":"IPRED"}])
 
 
 @pytest.mark.parametrize("text", [
@@ -126,8 +164,11 @@ def test_actual_table_and_plot_pixels(tmp_path, letter, dpi, pages, gray, qualit
     if not source.exists():
         pytest.skip("可选 QA02 合成照明稿未分发")
     path = _scan(source, tmp_path / "page-study.pdf", dpi, pages, gray, quality)
-    store, service, task = _review(tmp_path, path)
-    assert task["status"] == "completed", task.get("restrictedNote")
+    store, service, task = _review(tmp_path, path, _lighting_answers if letter == "A" else None)
+    # The text-only fixture saw the axes and table, not the graph pixels.
+    assert task["status"] == "partial", task.get("restrictedNote")
+    chart_gaps = [g for g in task["coverage"]["fullReview"]["gaps"] if "原图线条" in g["reason"]]
+    assert len(chart_gaps) == 1 and chart_gaps[0]["location"] == "第 3 页 · 图 1"
     idx = PDFParseEngine(store).load_index("local", task["documentVersion"])
     assert idx.coverage["ocrPages"] == pages
     assert idx.coverage["lineNumberFallbackPages"] == pages
@@ -147,18 +188,18 @@ def test_actual_table_and_plot_pixels(tmp_path, letter, dpi, pages, gray, qualit
     if letter == "B":
         assert task["findings"] == []
         return
-    by_rule = {f["ruleId"]: f for f in task["findings"]}
-    assert sum(f["ruleId"] == "AI04-CALC-SUM" for f in task["findings"]) == 1
-    assert {"AI04-CALC-SUM", "AI04-CALC-PCT", "AI04-CALC-CHANGE",
-            "AI05-CAPTION-OBJECT", "AI05-VISUAL-TREND"} <= by_rule.keys()
-    assert "3 月至 4 月" in by_rule["AI05-VISUAL-TREND"]["reason"]
-    table = _proof(store, service, task, by_rule["AI04-CALC-SUM"])["source"]
+    by_category = {f["category"]: f for f in task["findings"]}
+    assert all(f["ruleId"] == "MODEL-REVIEW" for f in task["findings"])
+    assert len(task["findings"]) == 5
+    assert set(by_category) == {"合计","合格率","降幅","图题冲突","趋势"}
+    assert "3 月至 4 月" in by_category["趋势"]["reason"]
+    table = _proof(store, service, task, by_category["合计"])["source"]
     assert table["excerpt"] == "84" and table["detail"]["pageNo"] == 2
     assert table["detail"]["bbox"] == t1.cellBboxes[4][2]
-    sample_row = by_rule["AI04-CALC-PCT"]
+    sample_row = by_category["合格率"]
     if pages:
         assert "lineNo" not in sample_row["source"] and "line" not in sample_row["source"]
-    cap = by_rule["AI05-CAPTION-OBJECT"]
+    cap = by_category["图题冲突"]
     assert cap["severity"] == "Error" and "纵轴" in cap["reason"] and "kWh" in cap["reason"]
     proof = _proof(store, service, task, cap)
     assert "用水量" in proof["source"]["excerpt"]
@@ -203,12 +244,12 @@ def test_diagnostic_title_vs_independent_axis_and_preview(tmp_path, fmt, axis_na
             p.insert_text((126, 371), caption, fontname="china-s", fontsize=12)
             p.insert_text((54, 424), statement, fontname="china-s", fontsize=12)
             doc.save(path)
-    store, service, task = _review(tmp_path, path)
+    store, service, task = _review(tmp_path, path, _diagnostic_answer if expected else None)
     hits = [f for f in task["findings"] if f["category"] == "图题冲突"]
     assert len(hits) == int(expected)
     if expected:
         hit, = hits
-        assert hit["severity"] == "Error" and hit["ruleId"] == "AI10-P04-AXIS-CONFLICT"
+        assert hit["severity"] == "Error" and hit["ruleId"] == "MODEL-REVIEW"
         proof = _proof(store, service, task, hit)
         assert "PRED" in proof["source"]["excerpt"]
         axis = proof["related"][0]

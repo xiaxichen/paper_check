@@ -30,6 +30,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "papercheck"))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.app import make_handler  # noqa: E402
 from server.models import ApiError, ErrorCode  # noqa: E402
 from server.orchestrator import Orchestrator  # noqa: E402
@@ -67,6 +69,7 @@ class SnapshotTestCase(unittest.TestCase):
         before_mtime = src.stat().st_mtime_ns
 
         record, created = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.assertTrue(created)
@@ -95,6 +98,7 @@ class SnapshotTestCase(unittest.TestCase):
         src = self.tmp / "稿B.docx"
         src.write_bytes(b"PK\x03\x04" + b"\x00" * 100)  # 最小 OOXML 容器头
         record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-002", file_path=str(src)
         )
         self.assertEqual(record["format"], "docx")
@@ -107,9 +111,11 @@ class SnapshotTestCase(unittest.TestCase):
     def test_idempotent_same_request_returns_original_task(self):
         src = make_pdf(self.tmp / "稿C.pdf")
         first, created1 = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-dup", file_path=str(src)
         )
         second, created2 = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-dup", file_path=str(src)
         )
         self.assertTrue(created1)
@@ -122,10 +128,12 @@ class SnapshotTestCase(unittest.TestCase):
         src1 = make_pdf(self.tmp / "稿D1.pdf", "first")
         src2 = make_pdf(self.tmp / "稿D2.pdf", "second-different-content")
         self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-conf", file_path=str(src1)
         )
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-conf", file_path=str(src2)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.REQUEST_CONFLICT)
@@ -135,9 +143,11 @@ class SnapshotTestCase(unittest.TestCase):
         """同名修订稿/同稿另开任务：新请求号 → 新 taskId 与新快照。"""
         src = make_pdf(self.tmp / "稿E.pdf")
         first, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-e1", file_path=str(src)
         )
         second, created = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-e2", file_path=str(src)
         )
         self.assertTrue(created)
@@ -153,6 +163,7 @@ class SnapshotTestCase(unittest.TestCase):
         fake.write_bytes(b"NOT A REAL PDF CONTENT")
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-x1", file_path=str(fake)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.CORRUPT_FILE)
@@ -162,6 +173,7 @@ class SnapshotTestCase(unittest.TestCase):
         empty.write_bytes(b"")
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-x2", file_path=str(empty)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.CORRUPT_FILE)
@@ -169,6 +181,7 @@ class SnapshotTestCase(unittest.TestCase):
     def test_reject_directory(self):
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-x3", file_path=str(self.tmp)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.DIRECTORY_INPUT)
@@ -177,6 +190,7 @@ class SnapshotTestCase(unittest.TestCase):
         src = make_pdf(self.tmp / "稿F.pdf")
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a",
                 request_id="req-x4",
                 file_path=f"{src};{src}",
@@ -186,6 +200,7 @@ class SnapshotTestCase(unittest.TestCase):
     def test_reject_missing_file(self):
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a",
                 request_id="req-x5",
                 file_path=str(self.tmp / "不存在.pdf"),
@@ -197,6 +212,7 @@ class SnapshotTestCase(unittest.TestCase):
         txt.write_bytes(b"%PDF-1.4 fake")
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-x6", file_path=str(txt)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.UNSUPPORTED_FORMAT)
@@ -209,6 +225,7 @@ class SnapshotTestCase(unittest.TestCase):
             fh.write(b"\x00")
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-x7", file_path=str(big)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.TOO_LARGE)
@@ -217,6 +234,7 @@ class SnapshotTestCase(unittest.TestCase):
         src = make_pdf(self.tmp / "稿G.pdf")
         with self.assertRaises(ApiError) as ctx:
             self.service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-nope", request_id="req-x8", file_path=str(src)
             )
         self.assertEqual(ctx.exception.code, ErrorCode.PROJECT_NOT_FOUND)
@@ -231,9 +249,11 @@ class SnapshotTestCase(unittest.TestCase):
         same_name_1 = make_pdf(d1 / "报告.pdf", "version one")
         same_name_2 = make_pdf(d2 / "报告.pdf", "version two")
         r1, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-cn1", file_path=str(same_name_1)
         )
         r2, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-b", request_id="req-cn1", file_path=str(same_name_2)
         )
         self.assertNotEqual(r1["taskId"], r2["taskId"])
@@ -246,6 +266,7 @@ class SnapshotTestCase(unittest.TestCase):
     def test_project_isolation(self):
         src = make_pdf(self.tmp / "稿H.pdf")
         self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-iso", file_path=str(src)
         )
         self.assertEqual(len(self.service.list_tasks("proj-a")), 1)
@@ -254,6 +275,7 @@ class SnapshotTestCase(unittest.TestCase):
         )
         # 项目B 的同 requestId 不冲突（幂等按项目隔离）
         record, created = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-b", request_id="req-iso", file_path=str(src)
         )
         self.assertTrue(created)
@@ -262,6 +284,7 @@ class SnapshotTestCase(unittest.TestCase):
     def test_snapshot_directories_are_project_scoped(self):
         src = make_pdf(self.tmp / "稿I.pdf")
         record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-scope", file_path=str(src)
         )
         snap = Path(record["snapshotPath"])
@@ -292,7 +315,7 @@ class SnapshotTestCase(unittest.TestCase):
 
             src = make_pdf(self.tmp / "稿HTTP.pdf")
             payload = json.dumps(
-                {"projectId": "proj-h", "requestId": "req-http", "file": str(src)}
+                {"projectId": "proj-h", "modelConfigId": fixed.case_profile(self), "requestId": "req-http", "file": str(src)}
             ).encode("utf-8")
 
             def post(path, body):
@@ -321,7 +344,7 @@ class SnapshotTestCase(unittest.TestCase):
             status, body3 = post(
                 "/api/reviews",
                 json.dumps(
-                    {"projectId": "proj-h", "requestId": "req-http",
+                    {"projectId": "proj-h", "modelConfigId": fixed.case_profile(self), "requestId": "req-http",
                      "file": str(other)}
                 ).encode("utf-8"),
             )
@@ -334,7 +357,7 @@ class SnapshotTestCase(unittest.TestCase):
             status, body4 = post(
                 "/api/reviews",
                 json.dumps(
-                    {"projectId": "proj-h", "requestId": "req-http-bad",
+                    {"projectId": "proj-h", "modelConfigId": fixed.case_profile(self), "requestId": "req-http-bad",
                      "file": str(fake)}
                 ).encode("utf-8"),
             )

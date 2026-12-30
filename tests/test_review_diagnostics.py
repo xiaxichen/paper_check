@@ -1,15 +1,20 @@
 """OPT-01. Synthetic content, isolated settings and in-memory HTTP responses."""
 import http.client
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
 
 import pytest
+from docx import Document
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters
-from server.ai import build_units, semantic
-from server.ai.chapters import Assignment
+from server import diagnostic_log as diag
+from server.orchestrator import Orchestrator
+from server.snapshot import SnapshotService
+from server.store import Store
+from chat_review_fixture import answer
 from server.models import ApiError
 from server.review_diagnostics import ReviewFormatError, diagnostic, parse_findings
 from test_model_settings import credentials, mock_connection, models
@@ -232,9 +237,10 @@ def test_short_connectivity_probe_does_not_claim_structured_output(
         mock_connection, models, credentials, message):
     catalog = mock_connection(200, {"data": [{"id": credentials["model"]}]})
     probe = mock_connection(200, {"choices": [{"finish_reason": "length", "message": message}]})
-    result = models.configure(credentials, activate=False)
-    assert result["ok"] and "仅检查接口连通性" in result["note"]
-    assert "审查格式" in result["note"] and PRIVATE not in repr(result)
+    with pytest.raises(ApiError) as failed:
+        models.configure(credentials, activate=False)
+    assert diagnostic("incomplete")["title"] in str(failed.value)
+    assert "稿件尚未发送" in str(failed.value) and PRIVATE not in repr(failed.value)
     assert not models.list() and not adapters._profiles
     catalog.request.assert_called_once()
     probe.request.assert_called_once()
@@ -253,38 +259,70 @@ def test_valid_nested_bom_and_empty_array_need_no_second_request(mock_connection
     connection.close.assert_called_once()
 
 
-@pytest.mark.parametrize("status, reply, code, retryable, stop", [
-    (401, {"error": PRIVATE}, "http_401", False, True),
-    (402, {"error": PRIVATE}, "http_402", False, True),
-    (403, {"error": PRIVATE}, "http_403", False, True),
-    (429, {"error": PRIVATE}, "http_429", True, False),
-    (503, {"error": PRIVATE}, "http_503", True, False),
-    (200, _reply(PRIVATE, "length"), "truncated", False, True),
-    (200, _reply(KEY), "sensitive", False, True),
-    (200, _reply(" \t"), "empty_text", False, False),
-    (200, _reply(PRIVATE + EMPTY), "invalid_json", False, False),
-    (200, _reply("{}"), "missing_findings", False, False),
-    (200, _reply('{"findings":1}'), "findings_type", False, False),
-    (200, _reply(json.dumps({"findings": [PRIVATE] * 31})), "too_many_findings", False, False),
-    (200, _reply("\ufeff" + FENCE + "JSON\n" + EMPTY + "\n" + FENCE), None, False, False),
+@pytest.mark.parametrize("status, reply, code, attempts", [
+    (401, {"error": PRIVATE}, "http_401", 1),
+    (402, {"error": PRIVATE}, "http_402", 1),
+    (403, {"error": PRIVATE}, "http_403", 1),
+    (400, {"error":{"param":"thinking","message":PRIVATE}}, "thinking_rejected", 1),
+    (429, {"error": PRIVATE}, "http_429", 3),
+    (503, {"error": PRIVATE}, "http_503", 3),
+    (200, {**_reply(PRIVATE, "length"),"usage":{"total_tokens":217, "comment":KEY}}, "truncated", 3),
+    (200, _reply(KEY), "sensitive", 1),
+    (200, _reply(" \t"), "empty_text", 3),
+    (200, _reply(PRIVATE + EMPTY), "invalid_json", 3),
+    (200, _reply("{}"), "missing_findings", 3),
+    (200, _reply('{"findings":1}'), "findings_type", 3),
+    # A 3033 full review needs an explicit receipt per target. The legacy
+    # 30-opinion envelope limit above still covers historical parsing.
+    (200, _reply(json.dumps({"findings": [PRIVATE] * 31})), "receipt", 3),
+    (200, _reply(EMPTY), "receipt", 3),
+    (200, None, None, 2),
 ])
-def test_review_receipt_carries_safe_diagnostic_without_an_extra_request(
-        mock_connection, monkeypatch, status, reply, code, retryable, stop):
+def test_review_round_uses_real_gateway_receipt_and_sanitized_attempt_records(
+        tmp_path, mock_connection, monkeypatch, status, reply, code, attempts):
     monkeypatch.setattr(adapters, "_profiles", {})
-    model = adapters.register_session_model("https://fake.invalid", "test-model", KEY)
-    connection = mock_connection(status, reply)
-    doc = build_units([{"text": PRIVATE, "page": 2}])
-    job = Assignment(2, 2, 2, (next(semantic._batches(doc)), {}), "synthetic")
-    result = semantic._check_batch(job, adapters.LocalModelGateway(), model)
-    assert PRIVATE not in repr(result) and KEY not in repr(result)
-    assert result["calls"] == 1
-    connection.request.assert_called_once()
-    connection.close.assert_called_once()
-    assert bool(result.get("retryable")) is retryable and bool(result.get("stop")) is stop
+    model = adapters.register_session_model("https://api.deepseek.com", "deepseek-flash", KEY)
+    adapters._activate_profile(model, replace(adapters._resolve(model), verified=True))
+    wires = [mock_connection(status, reply) for _ in range(attempts)]
+    if code is None:
+        def wrapped(_limit, *, wire):
+            request = json.loads(wire.request.call_args.kwargs["body"])
+            packet = json.loads(request["messages"][1]["content"])
+            text = "\ufeff" + FENCE + "JSON\n" + json.dumps(answer(packet)) + "\n" + FENCE
+            return json.dumps(_reply(text)).encode()
+        for conn in wires:
+            conn.getresponse.return_value.read.side_effect = lambda n, wire=conn: wrapped(n, wire=wire)
+    store = Store(tmp_path/"synthetic")
+    service = SnapshotService(store)
+    service.create_project("test")
+    doc = Document()
+    doc.add_paragraph("诊断合成稿。")
+    source = tmp_path/"test.docx"
+    doc.save(source)
+    task,_ = service.create_review("test","synthetic",str(source),model)
+    log = diag.DiagnosticLog(store.root)
+    runner = Orchestrator(store)
+    with log.operation("review.start",method="POST"):
+        result = runner.start_review("test",task["taskId"])
+    meta = result["coverage"]["modelReview"]
+    assert meta["calls"] == attempts
+    for wire in wires:
+        wire.request.assert_called_once()
+        wire.close.assert_called_once()
+        assert json.loads(wire.request.call_args.kwargs["body"])["thinking"] == {"type":"enabled"}
+    events = log.recent()["events"]
+    reopened = Orchestrator(Store(store.root)).get_progress("test",task["taskId"])
+    for record in (result, reopened, events):
+        assert PRIVATE not in repr(record) and KEY not in repr(record)
+    assert reopened["coverage"]["modelReview"]["calls"] == attempts
     if code:
-        assert result["status"] == "failed"
-        assert result["diagnostic"] == diagnostic(code) == diagnostic(result["reason"])
-        assert "第 2 批" in result["reason"]
+        assert result["status"] == "failed" and not result.get("resultId")
+        assert meta["diagnostic"] == diagnostic(code)
+        assert reopened["coverage"]["modelReview"]["diagnostic"]["code"] == code
+        if code == "truncated":
+            assert meta["usage"] == {"total_tokens":217*attempts}
+            metered = [e["total_tokens"] for e in events if e["stage"]=="model.text" and "total_tokens" in e]
+            assert metered == [217]*attempts
     else:
         assert result["status"] == "completed" and not result["findings"]
-        assert "diagnostic" not in result
+        assert "diagnostic" not in meta

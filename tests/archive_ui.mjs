@@ -1,5 +1,6 @@
 // node tests/archive_ui.mjs [playwright-package] [chromium-executable]
 // 全部桌面操作和接口由内存夹具模拟。浏览器离线，配置、截图和下载写入临时目录。
+import {scopeReply} from "../tests/coverage_fixture.mjs";
 import assert from "node:assert/strict";
 import {existsSync,mkdirSync,mkdtempSync,readdirSync,writeFileSync} from "node:fs";
 import {createRequire} from "node:module";
@@ -41,8 +42,9 @@ const row = (path,role) => ({path,role:role || (path.endsWith("xlsx") ? "support
 const zip = [row("组一/主报告.pdf","uncertain"),row("组二/主报告.docx"),row("组一/佐证.xlsx"),row("说明.pdf")];
 let serial = 0;
 function preview(p,kind,files,extra={}) {
-  const reports = files.filter(f => f.role==="report").map(f => ({path:f.path,
-    references:files.filter(r => r.role==="support" && r.path.includes("统计")).map(r => ({path:r.path,reason:"共同统计表"}))}));
+  const mains = files.filter(f => f.role==="report");
+  const reports = mains.map(f => ({path:f.path, references:mains.length===1 ?
+    files.filter(r=>r.role==="support" && r.path.endsWith(".xlsx")).map(r=>({path:r.path,reason:"单份报告的 Excel 候选"})) : []}));
   const previewId = "预览-"+(++serial);
   const result = {kind,previewId,files,reports,skipped:[],fingerprint:"指纹-"+serial,...extra};
   previews.set(previewId,{owner:p.projectId,...result});
@@ -177,6 +179,8 @@ await context.route("**/*",async route => {
       if (source.files[0].path==="延迟.xlsx") return fail("本批材料已归档。暂时无法合并预览，请打开「已提交材料」重试。");
       return reply(current(p,archive));
     }
+    if (["/api/reviews/scope","/api/reviews/authorize"].includes(path))
+      return reply(scopeReply(history,body,path.split("/").at(-1)));
     if (path==="/api/reviews/start") {
       const first = history.find(t => t.taskId===body.taskId);
       for (const t of history.filter(t => t.materials.groupId===first.materials.groupId)) {
@@ -320,7 +324,12 @@ try {
   await layout("已提交材料");
   noReview();
   await click("btn-material-match");
+  const shared = () => page.getByLabel("项目资料/统计.xlsx 作为本份报告的佐证",{exact:true});
+  assert.equal(await el("material-list").locator("input:checked").count(),0);
+  await shared().check();
   await click("btn-material-next");
+  assert.equal(await el("material-list").locator("input:checked").count(),0);
+  await shared().check();
   assert.equal(await el("material-list").locator("input:checked").count(),1);
   await setProject("p2");
   await hidden("archive-receipt");
@@ -332,10 +341,11 @@ try {
   noReview();
   await layout("逐份确认");
   await click("btn-start-review");
+  await click("scope-confirm");
   await has("results-archive","结果归档失败");
   const plans = post("/reviews/materials")[0].plans;
   assert.deepEqual(plans.map(p => p.references),[["项目资料/统计.xlsx"],["项目资料/统计.xlsx"]]);
-  assert.deepEqual(plans.map(p => p.modelCallLimit),[96,24]);
+  assert.deepEqual(plans.map(p => p.modelCallLimit),["all","all"]);
   assert.equal(post("/commit").length,5);
   console.log("PASS 多次补交、忽略过滤、改判、新版与原位置、两份报告共用佐证、项目草稿隔离");
 
@@ -379,17 +389,18 @@ try {
 
   await files("初稿.pdf");
   await has("pending-note","开始审查时将同时提交本稿");
-  await has("pending-note","96 次");
+  await has("pending-note","各页图像");
   await hidden("materials-panel");
   await layout("单稿");
   await click("btn-start-review");
+  await click("scope-confirm");
   await has("results-archive","已保存到");
   await has("btn-current-materials","1 份");
-  assert.deepEqual(post("/reviews/materials")[1].plans,[{main:"初稿.pdf",references:[],pdfVision:true,modelCallLimit:96}]);
+  assert.deepEqual(post("/reviews/materials")[1].plans,[{main:"初稿.pdf",references:[],pdfVision:true,modelCallLimit:"all"}]);
   assert.equal(post("/commit").length,5);
   await setProject("p3");
   await files("过期.docx");
-  await has("pending-note","24 次");
+  await has("pending-note","按实际内容安排请求");
   await click("btn-commit-materials");
   await has("material-expired","已过期");
   await hidden("btn-start-review");
@@ -414,7 +425,7 @@ try {
   await has("btn-current-materials","1 份");
   await has("pending-name","项目资料/先交.docx");
   await hidden("materials-panel");
-  await has("pending-note","24 次");
+  await has("pending-note","按实际内容安排请求");
   await layout("提交单稿");
   const [next] = await Promise.all([page.waitForEvent("filechooser"),click("btn-replace-file")]);
   await next.setFiles({name:"原表.xlsx",mimeType:"application/octet-stream",buffer:Buffer.from("TEST")});

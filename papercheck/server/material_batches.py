@@ -6,7 +6,7 @@ only the reports and explicitly assigned references become project snapshots.
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import hashlib
 import json
@@ -16,6 +16,7 @@ import secrets
 import tempfile
 import threading
 
+from . import diagnostic_log as diag
 from . import materials, progress, workspace, project_library
 from .adapters import model_task_fields, verified_model_matches
 from .local_files import check_id, remove_owned
@@ -42,6 +43,8 @@ class _Preview:
     project: str | None
     expiry: threading.Timer
     directory: tuple | None = None
+    excerpts: dict[str, str] = field(default_factory=dict, repr=False)
+    suggesting: bool = False
 
 
 class MaterialBatches:
@@ -130,8 +133,8 @@ class MaterialBatches:
                 envelope.unlink()
                 project_library.filter_rescan(directory,project,data)
             preview_id = "pv-" + secrets.token_hex(20)
-            result = (plan_materials(data["items"],roles=data["roles"]) if data.get("roles")
-                      else plan_materials(data["items"]))
+            excerpts = {}
+            result = plan_materials(data["items"], roles=data.get("roles"), excerpts=excerpts)
             response = {**result, "previewId": preview_id, "fingerprint": data["fingerprint"],
                         "kind": data["kind"], "skipped": data["skipped"]}
             if data.get("catalog"):
@@ -151,7 +154,7 @@ class MaterialBatches:
                              "读取期间项目或材料已变化，请重新导入。",409)
                 while len(self.previews) >= 5:
                     self.release(next(iter(self.previews)))
-                self.previews[preview_id] = _Preview(scratch, data, project, timer, directory)
+                self.previews[preview_id] = _Preview(scratch, data, project, timer, directory, excerpts)
                 timer.start()
                 scratch = None
             return response
@@ -159,6 +162,37 @@ class MaterialBatches:
             self._preparing.release()
             if scratch is not None:
                 scratch.cleanup()
+
+    def suggest(self, body):
+        """Use exactly this preview, without authorizing or creating a review."""
+        from .ai.material_suggestions import suggest, prepare
+
+        key = check_id(body.get("previewId"), "previewId")
+        project = body.get("projectId")
+        project = None if project in ("", None) else check_id(project, "projectId")
+        _require(body.get("confirmed") is True, "请先核对文件和发送范围，再让 AI 识别用途。")
+        with self.lock:
+            preview = self.previews.get(key)
+            _require(preview and project == preview.project and
+                     body.get("fingerprint") == preview.data["fingerprint"],
+                     "材料或项目已变更，请重新选择。", 409)
+            _require(not preview.suggesting, "AI 正在识别这批材料，请稍候。", 409)
+            if project:
+                _require(preview.directory == workspace.target(self.store,project),
+                         "工作目录已更换，请重新导入。", 409)
+            rows = project_library.validate_plan(preview.data["items"], body.get("included"), body.get("roles"))
+            roles = {p:r for p,r in preview.data.get("roles",{}).items() if p in body["included"]}
+            roles.update(body["roles"])
+            packet = prepare(rows, roles, preview.excerpts, body.get("modelConfigId"))
+            preview.suggesting = True
+        try:
+            result = suggest(*packet)
+            with self.lock:
+                _require(self.previews.get(key) is preview, "这组材料已更换，识别结果已作废。", 409)
+            return {**result, "previewId": key, "fingerprint": preview.data["fingerprint"]}
+        finally:
+            with self.lock:
+                preview.suggesting = False
 
     def commit(self,project,body):
         """Save one intake independently of model configuration and audit tasks."""
@@ -197,12 +231,12 @@ class MaterialBatches:
         if "comparison" in body:
             option = body["comparison"]
             _require(isinstance(option,dict) and set(option)=={"mode","members"} and
-                     option.get("mode")=="local", "请确认在本机互查选中的主报告。")
+                     option.get("mode")=="ai", "请重新确认允许所选 AI 模型互查这些主报告，可能增加用量。")
             members = option["members"]
             _require(isinstance(members,list) and 2 <= len(members) <= 10 and
                      all(isinstance(p,str) and p for p in members) and len(set(members))==len(members),
                      "主报告互查每组请选择 2–10 份不同的主报告。也可取消互查，继续逐份审查。")
-            request_data["comparison"] = {"mode":"local", "members":sorted(members)}
+            request_data["comparison"] = {"mode":"ai", "members":sorted(members)}
             plans = body.get("plans")
             if isinstance(plans,list) and all(isinstance(p,dict) and isinstance(p.get("main"),str) for p in plans):
                 request_data["plans"] = sorted(plans, key=lambda p:p["main"])
@@ -246,10 +280,15 @@ class MaterialBatches:
         from .pdfparse import PDFParseEngine
         choices = body.get("plans")
         _require(isinstance(choices,list) and 1 <= len(choices) <= materials.MAX_FILES, "请至少选择一份报告。")
+        # All members share one start action. A bounded request carries its
+        # visible-only grant at intake, while full review needs a later grant.
+        # Reject this incompatible combination before copying or queuing data.
+        _require(len({p.get("modelCallLimit",24) == "all" for p in choices if isinstance(p,dict)}) <= 1,
+                 "同一批报告请统一选择全量审查或限次审查。需要不同授权范围时，请分两次提交。")
         catalog = {f["path"]:f for f in prepared["items"]}
         seen = set()
         config = body.get("modelConfigId")
-        _require(isinstance(config,str) and config, "请先配置本次审查模型。")
+        _require(isinstance(config,str) and (config == "server-env" or config.startswith("session-")), "请先验证并选用 AI 模型。")
         # Nothing is persisted until *all* proposed memberships are validated.
         tasks, required = [], {}
         group = _new_id("group")
@@ -267,12 +306,14 @@ class MaterialBatches:
             limit = plan.get("modelCallLimit",24)
             vision = plan.get("pdfVision",False)
             fmt = Path(main).suffix[1:].lower()
-            _require(type(limit) is int and limit in (24,96,240) and type(vision) is bool
+            _require((limit == "all" or type(limit) is int and limit in (24,96,240)) and type(vision) is bool
                      and (not vision or fmt=="pdf"), "请核对本轮的审查范围和模型次数。")
             src = catalog[main]
             try:
-                fields = (model_task_fields(config, require_verified=config.startswith("session-") or vision,
-                                            pdf_vision=vision) if config!="rules-only" or vision else {})
+                fields = model_task_fields(config, require_verified=config.startswith("session-") or vision,
+                                           pdf_vision=vision)
+                _require(fields.get("modelBinding"), "请先选用有效的 AI 模型。")
+                fields["reviewMode"] = "ai-only"
             except ValueError as exc:
                 raise ApiError(ErrorCode.INVALID_REQUEST,str(exc)) from None
             engine = PDFParseEngine if fmt=="pdf" else DocxParseEngine
@@ -310,10 +351,17 @@ class MaterialBatches:
             selected = {t["materials"]["main"]: t for t in tasks if t["materials"]["main"] in members}
             manifest = [dict(path=p, **{k:selected[p][k] for k in ("taskId","documentVersion","sourceSha256")})
                         for p in members]
+            from .review_scope import comparison_grant
             for t in selected.values():
-                t.update(comparisonId=comparison_id, comparisonMembers=manifest)
+                t.update(comparisonId=comparison_id, comparisonMembers=manifest, comparisonMode="ai")
+                t["comparisonGrant"] = comparison_grant(t)
 
         with ExitStack() as rollback:
+            from .review_terms import bind_terms
+            bind_terms(self.store, project, tasks, rollback)
+            from .review_scope import bind_limited
+            for current in tasks:
+                bind_limited(current)
             def snapshot(folder, entry, target):
                 copied, info = _copy_snapshot(entry["file"], target)
                 rollback.callback(remove_owned, target, info)
@@ -402,6 +450,32 @@ class ReportQueue:
                 _require((project,receipt) not in self.reserved,"本组报告已经在审查队列中。",409)
             waiting = [r for r in rows if receipt and r.get("batchRequest")==receipt
                        and r["taskId"]!=task_id and r["status"]==STATUS_QUEUED]
+            # Rebind only still-queued members of this same, explicitly authorized
+            # job. Completed records keep their original profile and audit metadata.
+            if model_id is not None and first and first.get("reviewMode")=="ai-only":
+                from .review_scope import selected_profile, require_permission
+                _require(first.get("status")==("interrupted" if resume else "queued"),
+                         "本轮已经开始或结束，请刷新审查进度。",409)
+                selected_profile(first, model_id)
+                targets = waiting if resume else [first, *waiting]
+                changed = []
+                for record in targets:
+                    _require(record.get("reviewMode")=="ai-only","请从原稿另开 AI 审查。",409)
+                    selected_profile(record, model_id)
+                    require_permission({**record,"modelConfigId":model_id})
+                    if record["modelConfigId"] != model_id:
+                        changed.append(record)
+                if changed:
+                    with self.service.store.edit_tasks(project) as current:
+                        by_id={t["taskId"]:t for t in current}
+                        for record in changed:
+                            live=by_id.get(record["taskId"])
+                            _require(live and live.get("status")==STATUS_QUEUED and
+                                     live.get("scopeGrant")==record["scopeGrant"] and
+                                     live.get("modelConfigId")==record["modelConfigId"] and
+                                     live.get("documentVersion")==record["documentVersion"] and
+                                     not live.get("_trash"),"任务已更新，请核对后重试。",409)
+                            live["modelConfigId"]=record["modelConfigId"]=model_id
             if receipt:
                 self.reserved.add((project,receipt))
                 stack.callback(self._release,project,receipt)
@@ -426,7 +500,7 @@ class ReportQueue:
             if waiting and response.get("status") in ("completed","partial","failed"):
                 rest = stack.pop_all()
                 try:
-                    threading.Thread(target=self._continue, args=(project, waiting, rest),
+                    threading.Thread(target=diag.bind(self._continue), args=(project, waiting, rest),
                                      daemon=True,name="papercheck-report-queue").start()
                 except Exception:
                     rest.close()

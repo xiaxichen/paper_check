@@ -12,11 +12,11 @@
 coverage 统计（已核查单元、受限位置及原因）。
 中断恢复：应用退出后按保存点继续，恢复先核对文件版本（SHA-256），
 版本不符保留旧任务并提示另建。
-重试上限：初次 + 2 次（TL02 §3.1 裁决）。
+仅对未确认位置进行受限补查，不在任务级重复发送整稿。
 零发现也完成回执。
 
 持久化：任务与执行记录落盘到 tasks.json（JSON，与 BE02 一致）。
-各方向复用同一原文索引，AI07 回查证据，BE07 成功落盘后交付。
+AI 独立审查。保存完成后公布可回查的意见。
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import diagnostic_log as diag
 from . import progress, review_summary
 from .ai.chapters import ChapterReview, ReviewPaused
 from .adapters import LocalToolPermissionBroker, verified_model_matches
@@ -51,14 +52,11 @@ from .models import (
 )
 from .store import PROJECTS_DIR, TASKS_FILE, Store, atomic_write_json, read_json, utc_now_iso
 from .local_files import check_id, file_lock, local_path, reading
-from .ai.pipeline import DIRECTIONS, ReviewPipeline
-from .ai.review_skills import EXTRA_CHECKS, expand_receipts, extend_receipt
+from .ai.pipeline import ReviewPipeline
 from .results import ResultService, assign_ids
+from .review_diagnostics import diagnostic
 
 logger = logging.getLogger(__name__)
-
-# TL02 §3.1 裁决：同一检查单元最多初次执行 + 2 次自动重试，共 3 次尝试
-MAX_ATTEMPTS = 3  # 初次 + 2 次重试
 
 # 合法状态转换表（契约第 2 节）
 VALID_TRANSITIONS: dict[str, set[str]] = {
@@ -217,25 +215,42 @@ class Orchestrator:
 
     def _run_with_checkpoint(self, project_id: str, task: dict) -> None:
         """Only clear the marker on ordinary exit, after saving the terminal state."""
+        from .review_scope import require_permission
+        require_permission(task)
         atomic_write_json(self._active_file, {
             "projectId": project_id, "taskId": task["taskId"], "documentVersion": task["documentVersion"],
         })
-        with progress.running(task, self._active_file) as clock:
+        profile = task.get("modelConfigId")
+        with (diag.context(taskRef=diag.ref(task["taskId"]), profileRef=diag.ref(profile)),
+              diag.step("review.task") as info, progress.running(task, self._active_file) as clock):
             with self._control_lock:
                 self._pause.clear()
                 self._active = task
             try:
                 self._run_orchestration(project_id, task)
             except ReviewPaused:
-                self._handle_interrupt(project_id, task, "已按请求暂停，已完成的检查和分组回执均已保留",
-                                       interrupt_kind=clock.pause or "manual")
+                with diag.step("review.pause") as paused:
+                    self._handle_interrupt(project_id, task, "已按请求暂停，已完成的检查和分组回执均已保留",
+                                           interrupt_kind=clock.pause or "manual")
+                    paused["status"] = task["status"]
             except Exception as exc:
                 self._handle_interrupt(project_id, task, str(exc))
+                info["status"] = task["status"]
                 raise
             finally:
                 with self._control_lock:
                     self._active = None
                     self._pause.clear()
+            info["status"] = task["status"]
+            if task["status"] == STATUS_INTERRUPTED:
+                info["outcome"] = "cancelled"
+            elif task["status"] in (STATUS_FAILED, STATUS_PARTIAL):
+                info["outcome"] = task["status"]
+                review = task.get("coverage", {}).get("modelReview")
+                if isinstance(review, dict) and isinstance(review.get("diagnostic"), dict):
+                    info["code"] = diagnostic(review["diagnostic"].get("code"))["code"]
+            if isinstance(task.get("findings"), list):
+                info["count"] = len(task["findings"])
         self._active_file.unlink(missing_ok=True)
 
     def request_interrupt(self, project_id: str, task_id: str, interrupt_kind: str = "manual") -> dict:
@@ -495,7 +510,7 @@ class Orchestrator:
                 project_id=project_id,
                 document_version=document_version,
                 task_id=task_id,
-                **({"on_pages": pages_read} if fmt == "pdf" else {}),
+                **({"on_pages": pages_read} if fmt == "pdf" else ({"full_review": True} if task.get("fullReview") else {})),
             )
             task["coverage"] = index.coverage
             if (not index.coverage.get("readablePageCount", index.coverage.get("okPageCount"))
@@ -507,7 +522,7 @@ class Orchestrator:
                 "restrictedPages": len(index.coverage.get("restrictedPages", [])),
             })
             self._transition(task, STATUS_REVIEWING, "索引完成，进入审查")
-            progress.update(task, unit="checks", total=len(DIRECTIONS))
+            progress.update(task, phase="local", step="locating")
             task["coverage"] = self._compute_coverage(task)
             self._save_task(project_id, task)
         except Exception as exc:
@@ -517,7 +532,7 @@ class Orchestrator:
             raise
 
     def _phase_reviewing(self, project_id: str, task: dict) -> ReviewPipeline:
-        """按方向执行一次全稿检查。完整回执可恢复，旧版占位回执不复用。"""
+        """每轮只运行已授权的模型任务。恢复时只接受本轮同版本的 AI 回执。"""
         pipeline = ReviewPipeline(self.store, task)
         if task.get("materials"):
             self._read_materials(project_id, task, pipeline)
@@ -526,14 +541,16 @@ class Orchestrator:
             if pipeline.vision:
                 pipeline.vision.progress()
             role = detail.get("role") or detail.get("agentId", "").partition("-")[0]
+            if role == "vision" and pipeline.vision:
+                current = task["coverage"].setdefault("modelReview", {})
+                current["calls"] = max(current.get("calls", 0), pipeline.vision.meter.count())
             if role in ("vision", "semantic"):
                 group = task["coverage"]["chapterReview"][role]
                 # 恢复正文复核时会先加载已保存的读图回执，避免短暂退回读图。
                 restored = (role == "vision" and task["progress"]["step"] == "semantic"
                             and group["reused"] + group["restricted"] + group["skipped"] == group["total"])
                 if not restored:
-                    if role == "semantic" and not pipeline.vision:
-                        task["coverage"]["modelReview"]["calls"] = group["attempts"]
+                    # FullReview has already counted actual sends, excluding local preparation failures.
                     single_text = role == "semantic" and not pipeline.vision and group["total"] == 1
                     progress.update(task, phase="ai", step=role, unit=None if single_text else "batches",
                                     total=None if single_text else group["total"], completed=group["completed"],
@@ -553,40 +570,15 @@ class Orchestrator:
             self._save_task(project_id, task)
             raise ApiError(ErrorCode.INVALID_REQUEST, "整稿没有可审查文字或表格")
 
-        previous = {
-            e["unitId"]: e for e in self._get_executions(task)
-            if e.get("status") == "completed"
-            and e.get("documentVersion") == task["documentVersion"]
-            and e.get("taskId") == task["taskId"]
-            and e.get("result", {}).get("direction")
-        }
-        config_id = task.get("modelConfigId") or ""
-        if not isinstance(config_id, str):
-            raise ApiError(ErrorCode.INVALID_REQUEST, "模型配置标识应为字符串")
-        use_model = config_id == "server-env" or config_id.startswith("session-")
-        if use_model:
-            task["coverage"]["modelCallLimit"] = task.get("modelCallLimit",24)
-        directions = DIRECTIONS + (("semantic",) if use_model else ())
-        recorded_calls = (task["coverage"].get("modelReview") or {}).get("calls", 0)
-        task["coverage"]["modelReview"] = {
-            "status": "pending" if use_model else "disabled",
-            "calls": recorded_calls if use_model else 0, "reason": "" if use_model else "仅使用本机规则检查",
-        }
-        executions = [
-            previous.get(d) or UnitExecution(d, task["taskId"], task["documentVersion"]).to_dict()
-            for d in directions
-        ]
-        self._set_executions(task, executions)
-
-        def local_progress():
-            local = executions[:len(DIRECTIONS)]
-            progress.update(task, phase="local", unit="checks", total=len(local),
-                            completed=sum(e["status"] == "completed" for e in local),
-                            restricted=sum(e["status"] in ("failed", "retry_limit") for e in local),
-                            reused=sum(d in previous for d in DIRECTIONS))
-
-        if task["progress"]["phase"] != "ai" or any(d not in previous for d in DIRECTIONS):
-            local_progress()
+        prior = next((e for e in self._get_executions(task)
+                      if e.get("unitId") == "semantic" and e.get("status") == "completed"
+                      and e.get("documentVersion") == task["documentVersion"]
+                      and e.get("taskId") == task["taskId"]
+                      and e.get("result", {}).get("direction") == "semantic"), None)
+        task["coverage"]["modelCallLimit"] = task["modelCallLimit"]
+        task["coverage"].setdefault("modelReview", {"status": "pending", "calls": 0, "reason": ""})
+        self._set_executions(task, [prior or UnitExecution(
+            "semantic", task["taskId"], task["documentVersion"]).to_dict()])
         task["coverage"] = self._compute_coverage(task)
         task["coverage"]["permissions"] = LocalToolPermissionBroker().permission_snapshot(
             task["taskId"], pdf_vision=pipeline.vision is not None)
@@ -595,48 +587,28 @@ class Orchestrator:
               materialFingerprint=task["materials"]["fingerprint"], materialCount=len(task["materials"]["files"])-1)
         self._save_task(project_id, task)
 
-        for i, direction in enumerate(directions):
-            self._pause_if_requested()
-            if direction == "semantic" and task["progress"]["phase"] != "ai":
-                step = "vision" if pipeline.vision and pipeline.vision.plan else "semantic"
-                progress.update(task, phase="ai", step=step)
-                self._append_event(task, "ai_started", {"step": step})
-                self._save_task(project_id, task)
-                self._pause_if_requested()
-            if direction not in previous:
-                unit = {"unitId": direction, "pipeline": pipeline}
-                executions[i] = self._execute_unit(project_id, task, unit)
-                if direction != "semantic":
-                    local_progress()
-                else:
-                    progress.update(task)
-            elif direction != "semantic":
-                # Keep completed work across upgrades. Only fill missing local subchecks.
-                extend_receipt(pipeline,direction,executions[i]["result"])
-            if direction == "semantic":
-                task["coverage"]["modelReview"] = executions[i]["result"].get(
-                    "modelReview", {"status": "failed", "calls": 0, "reason": "模型复核失败"}
-                )
-            task["coverage"] = self._compute_coverage(task)
+        self._pause_if_requested()
+        if not prior:
+            step = "vision" if pipeline.vision and pipeline.vision.plan else "semantic"
+            progress.update(task, phase="ai", step=step)
+            self._append_event(task, "ai_started", {"step": step})
             self._save_task(project_id, task)
-
-        coverage = task["coverage"]
-        if coverage.get("modelReview", {}).get("allRequestsFailed"):
-            reason = coverage["modelReview"].get("reason") or "未收到有效的模型回执。"
+            prior = self._execute_model(task, pipeline)
+            self._set_executions(task, [prior])
+        model = prior["result"]["modelReview"]
+        task["coverage"]["modelReview"] = model
+        task["coverage"] = self._compute_coverage(task)
+        progress.update(task)
+        self._save_task(project_id, task)
+        if prior["status"] != "completed" or model.get("status") == "failed" or model.get("allRequestsFailed"):
+            reason = model.get("reason") or "没有收到有效的模型答复，请检查模型配置后重试。"
             with self._control_lock:
-                self._pause_if_requested()
-                self._transition(task, STATUS_FAILED, "本轮 AI 审查请求全部失败。" + reason)
+                self._transition(task, STATUS_FAILED, "本轮 AI 审查未能完成。" + reason)
             self._save_task(project_id, task)
             return pipeline
-        if not any(e["status"] == "completed" and e["unitId"] in DIRECTIONS for e in executions):
-            self._transition(task, STATUS_FAILED, "审查阶段无可交付结果")
-            self._save_task(project_id, task)
-            raise ApiError(ErrorCode.INVALID_REQUEST, "审查阶段无可交付结果")
         self._append_event(task, "reviewing_complete", {
-            "totalUnits": len(executions),
-            "completedUnits": coverage["completedUnits"],
-            "failedUnits": coverage["failedUnits"],
-            "hasFindings": any(r.get("findings") for r in expand_receipts([e["result"] for e in executions])),
+            "totalUnits": 1, "completedUnits": 1, "failedUnits": 0,
+            "hasFindings": bool(prior["result"].get("findings")),
         })
         with self._control_lock:
             self._pause_if_requested()
@@ -647,125 +619,63 @@ class Orchestrator:
         self._save_task(project_id, task)
         return pipeline
 
-    def _execute_unit(self, project_id: str, task: dict, unit: dict[str, Any]) -> dict[str, Any]:
-        """执行单个检查单元（含重试）。
+    def _execute_model(self, task: dict, pipeline: ReviewPipeline) -> dict:
+        """The model runner owns the call budget and retries. Never replay a whole manuscript here."""
+        from .ai.full_review import FullReview
+        from .review_scope import require_permission
+        from .triage import capture
 
-        重试上限：初次 + 2 次（TL02 §3.1）。
-        达上限后记入 coverage 覆盖缺口，其余单元继续。
-        """
-        unit_id = unit["unitId"]
-        task_id = task["taskId"]
-        document_version = task["documentVersion"]
-
-        execution = UnitExecution(
-            unit_id=unit_id,
-            task_id=task_id,
-            document_version=document_version,
-            attempt=1,
-            status="running",
-            started_at=utc_now_iso(),
-        )
-
-        last_error = ""
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            execution.attempt = attempt
+        record = UnitExecution("semantic", task["taskId"], task["documentVersion"],
+                               status="running", started_at=utc_now_iso())
+        with diag.context(unit="semantic", attempt=1), diag.step("review.unit") as info:
             try:
-                # 仅持久化回执，索引和检查器对象保留在本次任务内存中。
-                result = self._run_check_unit(task, unit)
-                execution.status = "completed"
-                execution.result = result
-                execution.completed_at = utc_now_iso()
-                model = result.get("modelReview") or {}
-                if unit_id == "semantic" and model.get("allRequestsFailed"):
-                    execution.status = "failed"
-                    execution.error = model.get("reason") or "语义审稿未获得有效回执"
-                    self._append_event(task, "unit_fail", {
-                        "unitId":unit_id, "calls":model.get("calls",0), "error":execution.error,
-                    })
-                    return execution.to_dict()
-
-                # 零发现也完成回执
-                self._append_event(task, "unit_complete", {
-                    "unitId": unit_id,
-                    "attempt": attempt,
-                    "findingsCount": len(result.get("findings", [])),
-                })
-                return execution.to_dict()
-
+                self._pause_if_requested()
+                require_permission(task)
+                with pipeline.dispatcher.scope():
+                    visual = {}
+                    if pipeline.vision:
+                        try:
+                            _, visual = pipeline.vision.review()
+                        finally:
+                            meter = task["coverage"].setdefault("modelReview", {})
+                            meter["calls"] = max(meter.get("calls", 0), pipeline.vision.meter.count())
+                    if task["progress"]["step"] != "semantic":
+                        progress.update(task, phase="ai", step="semantic")
+                        self._save_task(task["projectId"], task)
+                    self._pause_if_requested()
+                    runner = FullReview(pipeline, task)
+                    issue = visual.get("diagnostic") or {}
+                    if issue.get("code") in {"http_401","http_402","http_403","thinking_rejected"}:
+                        runner.stop = issue.get("title") or "请检查模型服务。"
+                    result, meta = runner.run()
+                capture(self.store, task, pipeline, meta)
+                receipt = result.to_dict()
+                if receipt.get("direction") != "semantic" or not task["coverage"].get("fullReview"):
+                    raise ValueError("缺少模型审查记录")
             except ReviewPaused:
                 raise
             except Exception as exc:
-                last_error = str(exc)
-                if attempt < MAX_ATTEMPTS:
-                    # 重试前记录
-                    self._append_event(task, "unit_retry", {
-                        "unitId": unit_id,
-                        "attempt": attempt,
-                        "error": last_error,
-                    })
-                else:
-                    # 达重试上限
-                    execution.status = "retry_limit"
-                    execution.error = f"达重试上限（{MAX_ATTEMPTS} 次）：{last_error}"
-                    execution.completed_at = utc_now_iso()
-                    self._append_event(task, "retry_limit", {
-                        "unitId": unit_id,
-                        "attempts": MAX_ATTEMPTS,
-                        "error": last_error,
-                    })
-
-        return execution.to_dict()
-
-    def _run_check_unit(self, task: dict, unit: dict[str, Any]) -> dict[str, Any]:
-        pipeline = unit["pipeline"]
-        direction = unit["unitId"]
-        if direction == "semantic":
-            from .ai.semantic import review_semantic
-            from .adapters import model_binding
-            if (task["modelConfigId"] == "server-env" or task.get("modelBinding")) and (
-                    task.get("modelBinding", "") != model_binding(task["modelConfigId"])):
-                return {"direction": "semantic", "modelReview": {
-                    "status": "failed", "calls": 0,
-                    "reason": "原模型或服务地址已变更，本轮未向新地址提交。请确认配置后另起审查。"}}
-            try:
-                # Use only series independently verified within this task.
-                # These receipts and the local cell map stay on the workstation.
-                profiles = tuple(
-                    f for e in task["executions"]
-                    if e["unitId"]=="AI13" and e["status"]=="completed"
-                    for extra in e["result"].get("additionalChecks", ())
-                    if extra.get("direction") in ("AI15","AI25","AI26","AI27","AI28","AI30") and not extra.get("failed")
-                    for f in extra.get("findings", ())
-                    if f.get("ruleId") in ("AI15-R01-PROFILE-REUSE","AI25-DIARY-REUSE","AI26-INDEPENDENT-DRAWS",
-                                           "AI27-COMPOSITE-REUSE","AI28-ARCHIVE-NAME","AI30-MEASURED-RUN")
-                )
-                # Professional omissions can be supported by a local guideline
-                # check from this version, even without a promise in the prose.
-                profiles += tuple(f for e in task["executions"]
-                                  if e["unitId"]=="AI12" and e["status"]=="completed"
-                                  for f in e["result"].get("findings", ()) if f.get("direction")=="AI12")
-                options = {"profiles":profiles} if profiles else {}
-                if getattr(pipeline,"materials",None):
-                    options["materials"] = pipeline.materials
-                if pipeline.vision:
-                    result, meta = pipeline.vision.review(profiles)
-                else:
-                    with pipeline.dispatcher.scope():
-                        result, meta = review_semantic(pipeline.doc, task["modelConfigId"], **options)
-                from .triage import capture
-                capture(self.store, task, pipeline, meta)
-                receipt = result.to_dict() if result is not None else {}
-            except ReviewPaused:
-                raise
-            except Exception:
-                # 保护已完成的本机核查。原始网络异常可能含配置或正文，不写到进度中。
-                receipt = {}
-                meta = (pipeline.vision.failure() if pipeline.vision else
-                        {"status": "failed", "calls": 0, "reason": "模型复核异常"})
-            return {**receipt, "direction": direction, "modelReview": meta}
-        previous = {e["unitId"]: e["result"] for e in task["executions"]
-                    if e["status"] == "completed"}
-        return pipeline.run(direction, previous)
+                # Never persist arbitrary upstream text or file paths in task records.
+                logger.warning("AI 审查未能交付，异常类型 %s", type(exc).__name__)
+                last = task["coverage"].get("modelReview", {})
+                meta = {"status":"failed", "calls":last.get("calls",0),
+                        "reason":"审查记录未能完整保存，请检查模型及存储后另开一轮。"}
+                receipt = {"direction":"semantic","findings":[]}
+            failed = meta.get("status") not in ("completed","partial") or meta.get("allRequestsFailed")
+            record.status = "failed" if failed else "completed"
+            record.completed_at = utc_now_iso()
+            record.result = {**receipt, "modelReview":meta}
+            if failed:
+                record.error = meta.get("reason") or "没有收到可核对的模型答复。"
+            count = len(receipt["findings"])
+            info.update(count=count, status=record.status,
+                        outcome="failed" if failed else ("partial" if meta["status"] == "partial" else "ok"))
+            if meta.get("diagnostic"):
+                info["code"] = diagnostic(meta["diagnostic"].get("code"))["code"]
+            self._append_event(task, "unit_fail" if failed else "unit_complete", {
+                "unitId":"semantic", "attempt":1, "calls":meta.get("calls",0), "findingsCount":count,
+            })
+        return record.to_dict()
 
     def _read_materials(self, project_id, task, pipeline):
         from .ai.material_review import MaterialReview
@@ -781,21 +691,19 @@ class Orchestrator:
 
     def _phase_aggregating(self, project_id: str, task: dict,
                            pipeline: ReviewPipeline | None = None) -> None:
-        """AI07 校验所有证据，BE07 保存成功后再公布完成状态。"""
+        """核实引用位置，保存成功后再公布结果。"""
         if pipeline is None:
             pipeline = ReviewPipeline(self.store, task)
             if task.get("materials"):
                 self._read_materials(project_id,task,pipeline)
         results = [e["result"] for e in self._get_executions(task)
-                   if e["status"] == "completed" and e.get("result", {}).get("direction")]
+                   if e["status"] == "completed" and e.get("result", {}).get("direction") == "semantic"
+                   and e.get("unitId") == "semantic" and e.get("taskId") == task["taskId"]
+                   and e.get("documentVersion") == task["documentVersion"]]
         if not results:
             # 早期版本在汇总前中断，旧占位回执需要重跑。
             self._transition(task, STATUS_FAILED, "缺少可回查的审查记录，请重新提交")
             return
-        for receipt in results:
-            # A checkpoint can also resume directly at aggregation on an older version.
-            if receipt["direction"] != "semantic":
-                extend_receipt(pipeline,receipt["direction"],receipt)
         coverage = self._compute_coverage(task)
         if (pipeline.vision and coverage.get("pdfVision",{}).get("status")=="partial" and
                 coverage.get("modelReview",{}).get("status")=="completed"):
@@ -811,17 +719,23 @@ class Orchestrator:
         material_gaps = coverage.get("materials",{}).get("limited",[])
         if material_gaps:
             limitations.append(f"{len(material_gaps)} 项关联材料读取或核对受限，请查看材料范围。")
-        for gap in [g for key in ("AI02", "AI05", "AI13", *EXTRA_CHECKS)
-                    for g in coverage.get("directions", {}).get(key, {}).get("restrictedGaps", [])]:
-            message = gap.get("reason") or "图形或实测数据复用检查受限"
-            if message not in limitations:
-                limitations.append(message)
         model = coverage.get("modelReview", {})
         if (any(r["direction"] == "semantic" for r in results)
                 and model.get("status") != "completed"):
-            limitations.append("模型复核受限：" + (model.get("reason") or "模型服务不可用"))
-        if summary["counts"]["dropped"] or coverage.get("unverifiedEvidence"):
+            limitations.append("AI 仍有未核实的内容。" + (model.get("reason") or "模型服务不可用"))
+        if summary.get("counts",{}).get("dropped") or coverage.get("unverifiedEvidence"):
             limitations.append("部分证据未能回查")
+        if task.get("fullReview"):
+            full = coverage.setdefault("fullReview", dict(status="partial", items=[], groups={},
+                candidates=[], gaps=[], excluded=[], calls=model.get("calls",0)))
+            if limitations:
+                full["status"] = "partial"
+                for reason in limitations:
+                    if reason.startswith("AI 仍有未核实的内容") and full["items"]:
+                        continue
+                    full["gaps"].append({"location": "整轮核查", "reason": reason})
+            elif full["status"] != "complete":
+                limitations.append("本轮还有待核对的位置。")
         status = STATUS_PARTIAL if limitations else STATUS_COMPLETED
         result_id = task.get("resultId") or task.get("pendingResultId") or f"result-{uuid.uuid4().hex[:12]}"
         service = self.result_service or ResultService(self.store)
@@ -1003,127 +917,3 @@ class Orchestrator:
         }
 
     # ---- BE07 固化接口 ---------------------------------------------------------
-
-    def finalize_results(
-        self,
-        project_id: str,
-        task_id: str,
-        result_id: str,
-        findings: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        """BE07 固化结果接口。
-
-        委托给 result_service.finalize（如已注入），否则回退到简单保存。
-        原子保存 resultId、项目与稿件版本、任务、全部明细和覆盖记录。
-        后端保存完成后方可交付。
-        """
-        with self._lock:
-            task = self._load_task(project_id, task_id)
-
-            if self.result_service is not None:
-                # 委托给 ResultService
-                return self.result_service.finalize(
-                    project_id=project_id,
-                    document_version=task.get("documentVersion", ""),
-                    task_id=task_id,
-                    result_id=result_id,
-                    findings=findings,
-                    coverage=task.get("coverage", {}),
-                    task_status=task.get("status", STATUS_COMPLETED),
-                    skip_anchor_check=True,
-                )
-
-            # 回退：简单保存（无 BE07 校验）
-            task["resultId"] = result_id
-            task["findings"] = findings
-            task["finalizedAt"] = utc_now_iso()
-
-            self._append_event(task, "results_finalized", {
-                "resultId": result_id,
-                "findingsCount": len(findings),
-            })
-            self._save_task(project_id, task)
-
-            results_dir = self.store.results_dir(project_id)
-            result_path = results_dir / f"{result_id}.json"
-            atomic_write_json(result_path, {
-                "resultId": result_id,
-                "projectId": project_id,
-                "taskId": task_id,
-                "documentVersion": task.get("documentVersion", ""),
-                "findings": findings,
-                "coverage": task.get("coverage", {}),
-                "savedAt": utc_now_iso(),
-                **review_model_fields(task),
-            })
-
-            return {
-                "resultId": result_id,
-                "projectId": project_id,
-                "taskId": task_id,
-                "documentVersion": task.get("documentVersion", ""),
-                "findingsCount": len(findings),
-            }
-
-    # ---- 过期与重复回执处理 ------------------------------------------------
-
-    def submit_receipt(
-        self,
-        project_id: str,
-        task_id: str,
-        unit_id: str,
-        receipt: dict[str, Any],
-    ) -> dict[str, Any]:
-        """提交单元回执（AI 模块调用）。
-
-        过期与重复回执单列，避免重复计数。
-        """
-        with self._lock:
-            task = self._load_task(project_id, task_id)
-            executions = self._get_executions(task)
-
-            # 查找已有执行记录
-            existing = self._find_execution(executions, unit_id)
-            # A completed job in an older round can share its unit name with
-            # a new job. Discard the body when an explicit scope disagrees.
-            foreign = any(k in receipt and receipt[k] != task.get(k)
-                          for k in ("projectId","taskId","documentVersion","comparisonId","resultId"))
-            if foreign:
-                receipt_type = "expired"
-                task.setdefault("expiredReceipts", []).append({
-                    "unitId":unit_id,"reason":"任务或版本已变化","receivedAt":utc_now_iso(),
-                })
-            elif existing is None:
-                # 未知单元，记录为过期回执
-                receipt_type = "expired"
-                task.setdefault("expiredReceipts", []).append({
-                    "unitId": unit_id,
-                    "receipt": receipt,
-                    "receivedAt": utc_now_iso(),
-                })
-            elif existing.get("status") == "completed":
-                # 重复回执
-                receipt_type = "duplicate"
-                task.setdefault("duplicateReceipts", []).append({
-                    "unitId": unit_id,
-                    "receipt": receipt,
-                    "receivedAt": utc_now_iso(),
-                })
-            else:
-                # 有效回执
-                receipt_type = "accepted"
-                existing["status"] = "completed"
-                existing["result"] = receipt
-                existing["completedAt"] = utc_now_iso()
-                self._append_event(task, "unit_receipt_accepted", {
-                    "unitId": unit_id,
-                    "attempt": existing.get("attempt", 1),
-                })
-
-            self._save_task(project_id, task)
-
-            return {
-                "unitId": unit_id,
-                "receiptType": receipt_type,
-                "taskId": task_id,
-            }

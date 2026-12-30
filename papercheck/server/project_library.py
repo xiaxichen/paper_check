@@ -112,6 +112,8 @@ def latest(bound,project,folder):
             continue
         item["archivedPath"]=item["path"]
         item["path"]=saved["logicalPath"]
+        if saved.get("legacyName"):
+            item["legacyName"]=saved["legacyName"]
         good.append(item)
         if saved.get("roleExplicit"):
             roles[item["path"]]=saved["role"]
@@ -126,7 +128,31 @@ def scan(bound, project, folder):
     older = disk.inactive_paths(*bound,project)
     data=materials.unpack_directory(bound[0],folder,identity=bound[1],excluded=RESERVED|older)
     data["inPlace"]=True
+    _filter_doc_copies(bound,project,data)
     return data
+
+
+def _filter_doc_copies(bound,project,data):
+    """Do not present both an in-place DOC and its managed derivative on rescan."""
+    origins = {_key(item["convertedFrom"]["path"]) for item in data["items"] if item.get("convertedFrom")}
+    if not origins:
+        return
+    root = _key(bound[0].name)
+    omit = set()
+    for row in disk.active_items(*bound,project):
+        if source := row.get("legacySource"):
+            for prefix in ("",root+"/"):
+                if prefix + _key(source) in origins:
+                    omit.add((prefix + _key(row["archivedPath"]),row["sha256"]))
+    if omit:
+        keep = []
+        for item in data["items"]:
+            if (_key(item["path"]),item["sha256"]) in omit:
+                data["skipped"].append({"path":item["path"],"reason":"已从同一 DOC 原稿转换，跳过归档副本。"})
+            else:
+                keep.append(item)
+        data["items"] = keep
+        data["fingerprint"] = materials.batch_fingerprint(data["items"])
 
 
 def filter_rescan(bound,project,data):
@@ -137,6 +163,7 @@ def filter_rescan(bound,project,data):
     """
     if data["kind"]!="folder" or not bound:
         return
+    _filter_doc_copies(bound,project,data)
     omitted=disk.excluded_copies(*bound,project)
     if not omitted:
         return
@@ -152,7 +179,7 @@ def filter_rescan(bound,project,data):
                     or ("/" in name and p.endswith("/"+name))),None)
         if exact:
             label="本项目已生成的审查清单" if exact.startswith("审查结果/") else "该文件已移除或已有后续修订，已跳过历史版本"
-            data["skipped"].append({"path":item["path"],"reason":label})
+            data["skipped"].append({"path":item.get("convertedFrom",item)["path"],"reason":label})
         else:
             keep.append(item)
     if len(keep)!=len(data["items"]):
@@ -198,7 +225,11 @@ def submit(bound, project, data, included, roles):
     elif data.get("inPlace") or data["kind"]=="zip":
         existing={}
     else:
-        existing=_already_here(bound,rows)
+        # Locate the original .doc, never another file already named like a
+        # converted copy. Keep these keys paired even for folder uploads.
+        inputs=[row.get("convertedFrom",row) for row in rows]
+        local=_already_here(bound,inputs)
+        existing={row["path"]:local[src["path"]] for row,src in zip(rows,inputs) if src["path"] in local}
     receipt=disk.archive_materials(*bound,project,rows,kind=data["kind"],container=data.get("container",""),
             in_place=bool(data.get("inPlace")),existing=existing,roles=roles,
             expected_revision=data.get("revision") if data.get("catalog") else None)

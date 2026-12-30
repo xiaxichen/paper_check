@@ -14,7 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -31,6 +31,7 @@ from server.orchestrator import Orchestrator
 from server.results import ResultService
 from server.snapshot import SnapshotService
 from server.store import Store
+from read_3033_config_fixture import review_model, paragraph_opinion
 
 SHUTDOWN = "/api/desktop/shutdown"
 
@@ -67,7 +68,22 @@ class PrivateService(unittest.TestCase):
         handler = app.make_handler(self.service, self.runner, self.frontend, ResultService(self.store),
                                    desktop_session=self.secret)
         server_type = app.WindowsHTTPServer if os.name == "nt" else ThreadingHTTPServer
-        self.server = self.enterContext(server_type(("127.0.0.1", 0), handler))
+        # Receiving a Content-Length response does not mean the request thread
+        # has finished its journal write and released the desktop busy gate.
+        # Observe that boundary explicitly, without relaxing the 202 assertion.
+        idle = self.idle = Condition()
+        outstanding = self.outstanding = set()
+        class ObservedHandler(handler):
+            def do_POST(self):
+                with idle:
+                    outstanding.add(self)
+                try:
+                    super().do_POST()
+                finally:
+                    with idle:
+                        outstanding.discard(self)
+                        idle.notify_all()
+        self.server = self.enterContext(server_type(("127.0.0.1", 0), ObservedHandler))
         self.port = self.server.server_port
         self.thread = Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
@@ -83,6 +99,9 @@ class PrivateService(unittest.TestCase):
         self.cookie = {"Cookie": headers["Set-Cookie"].split(";")[0]}
 
     def shutdown(self):
+        with self.idle:
+            self.assertTrue(self.idle.wait_for(lambda: not self.outstanding, timeout=5),
+                            "A preceding command did not complete")
         _, response = request(self.port, SHUTDOWN, 202, {}, **self.cookie)
         self.assertEqual(json.loads(response), {"accepted": True})
         self.thread.join(3)
@@ -114,8 +133,13 @@ class PrivateService(unittest.TestCase):
             transfer = pool.submit(request, self.port, "/api/projects", 201, {"projectId": "single"}, **self.cookie)
             try:
                 self.assertTrue(entered.wait(3))
-                _, response = request(self.port, SHUTDOWN, 409, {}, **self.cookie)
+                headers, response = request(self.port, SHUTDOWN, 409, {}, **self.cookie)
                 self.assertEqual(json.loads(response)["error"]["code"], "desktop_busy")
+                trace = headers["X-Papercheck-Trace"]
+                self.assertRegex(trace, r"^[a-f0-9]{16}$")
+                _,data = request(self.port,"/api/diagnostics?traceId="+trace,200,**self.cookie)
+                last = json.loads(data)["events"][0]
+                self.assertEqual((last["code"],last["localStatus"]),("desktop_busy",409))
             finally:
                 release.set()
             transfer.result(5)
@@ -123,6 +147,27 @@ class PrivateService(unittest.TestCase):
             request(self.port, SHUTDOWN, 409, {}, **self.cookie)
         self.shutdown()
         self.assertEqual(list(Store(self.store.root).load_registry()), ["single"])
+
+    def test_shutdown_after_rejected_response_waits_for_handler_finalization(self):
+        self.authorize()
+        entered, release = Event(), Event()
+        handler = self.server.RequestHandlerClass
+        route = handler._route
+        def hold(instance, method, parsed, **kwargs):
+            result = route(instance, method, parsed, **kwargs)
+            if parsed.path == "/api/reviews" and method == "POST":
+                entered.set()
+                self.assertTrue(release.wait(8))
+            return result
+        with patch.object(app, "WINDOWS", True), patch.object(handler, "_route", hold):
+            try:
+                request(self.port, "/api/reviews", 403, {}, **self.cookie)
+                self.assertTrue(entered.wait(3))
+                _, busy = request(self.port, SHUTDOWN, 409, {}, **self.cookie)
+                self.assertEqual(json.loads(busy)["error"]["code"], "desktop_busy")
+            finally:
+                release.set()
+        self.shutdown()
 
     def test_windows_private_service_requires_desktop_for_filesystem_paths(self):
         self.authorize()
@@ -140,7 +185,7 @@ class PrivateService(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"original")
         self.shutdown()
 
-    def test_binary_upload_dual_exports_and_history_without_any_model(self):
+    def test_binary_upload_requires_explicit_model_and_preserves_history_and_exports(self):
         self.authorize()
         request(self.port, "/api/projects", 201, {"projectId": "isolated"}, **self.cookie)
         name = "合成，报告；甲, 乙; 123.docx"
@@ -150,6 +195,9 @@ class PrivateService(unittest.TestCase):
         raw = stream.getvalue()
         params = {"X-Papercheck-Name": quote(name), "X-Papercheck-Project": "isolated",
                   "X-Papercheck-Request": "submit", "X-Papercheck-Model": "rules-only"}
+        request(self.port, "/api/reviews/upload", 400, raw, **self.cookie, **params)
+        self.assertEqual(self.store.load_tasks("isolated"), [])
+        params["X-Papercheck-Model"] = self.enterContext(review_model(paragraph_opinion("任务记录已复核。。")))
         _, response = request(self.port, "/api/reviews/upload", 201, raw, **self.cookie, **params)
         queued = json.loads(response)
         self.assertEqual(queued["originalName"], name)
@@ -165,8 +213,9 @@ class PrivateService(unittest.TestCase):
             self.assertEqual(headers.get_filename(), "review." + fmt)
             self.assertNotIn(self.secret.encode(), binary)
             if fmt == "docx":
-                first = Document(BytesIO(binary)).tables[-1].rows[0]
-                columns = [cell.text for cell in first.cells]
+                table, = [t for t in Document(BytesIO(binary)).tables if t.rows[0].cells[0].text == SEVEN_COLUMNS[0]]
+                columns = [cell.text for cell in table.rows[0].cells]
+                self.assertIn("任务记录已复核", " ".join(cell.text for cell in table.rows[1].cells))
             else:
                 workbook = load_workbook(BytesIO(binary), read_only=True)
                 columns = next(row for row in workbook.active.values if row[0] == SEVEN_COLUMNS[0])
@@ -203,7 +252,7 @@ class PrivateService(unittest.TestCase):
             page.insert_text((48, 88), "A synthetic report for the local review service. Trial count 108.")
             raw = source.tobytes()
         params = {"X-Papercheck-Name": quote("测试稿，甲; 乙.pdf"), "X-Papercheck-Project": "pdf",
-                  "X-Papercheck-Request": "review-pdf", "X-Papercheck-Model": "rules-only"}
+                  "X-Papercheck-Request": "review-pdf", "X-Papercheck-Model": self.enterContext(review_model())}
         _, receipt = request(self.port, "/api/reviews/upload", 201, raw, **self.cookie, **params)
         ids = {k: json.loads(receipt)[k] for k in ("projectId", "taskId")}
         _, response = request(self.port, "/api/reviews/start", 200, ids, **self.cookie)

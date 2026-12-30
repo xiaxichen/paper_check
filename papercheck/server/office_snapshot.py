@@ -48,7 +48,7 @@ def _verify_file(path: Path, entry: dict, *, collect=True) -> bytes:
 
 
 def _verify_word_anchor(data, loc):
-    """Check concrete body coordinates against the independent parse record."""
+    """Validate the exact coordinates. False denotes a navigation-only label."""
     detail = loc.detail
     if loc.kind == LOCATOR_SECTION_PARA and detail["paragraphNo"]:
         number = detail["paragraphNo"]
@@ -63,15 +63,26 @@ def _verify_word_anchor(data, loc):
         section = data["sections"][number-1]
         _require(section["sectionNo"]==number and section["heading"]==loc.excerpt)
         para = section["paragraphRange"][0]
-        if section.get("level") and para>=1:
-            _require(data["paragraphs"][para-1]["text"]==loc.excerpt)
-            detail["paragraphNo"] = para
+        if not section.get("level"):
+            return False
+        _require(type(para) is int and 1 <= para <= len(data["paragraphs"]))
+        paragraph = data["paragraphs"][para-1]
+        _require(paragraph["paragraphNo"] == para and paragraph["sectionNo"] == number)
+        # The parser uses this label when a Heading is empty (including a
+        # heading whose hidden runs were removed). A literal title with the
+        # same spelling still has to match the real paragraph below.
+        if (loc.excerpt == "(未命名)" and not paragraph["text"].strip()
+                and paragraph.get("style","").startswith("Heading")):
+            return False
+        _require(paragraph["text"] == loc.excerpt)
+        detail["paragraphNo"] = para
     elif loc.kind == LOCATOR_TABLE_CELL:
         number, row, col = detail["tableNo"], detail["row"], detail["col"]
         _require(number > 0 and row >= 0 and col >= 0
                  and loc.locationId == f"loc-docx-cell-{number}-{row}-{col}")
         table = data["tables"][number - 1]
         _require(table["tableNo"] == number and table["data"][row][col].strip() == loc.excerpt)
+    return True
 
 
 def _selection(store, task, body, files):
@@ -91,7 +102,7 @@ def _selection(store, task, body, files):
     if loc.kind != LOCATOR_MATERIAL:
         _require(key.startswith("loc-" + task["format"] + "-"))
         if task["format"] == "docx":
-            _verify_word_anchor(data, loc)
+            _require(_verify_word_anchor(data, loc), "该标题是目录导航标记，请选择有文字的原段落")
         return 0, loc
     # Archived display names can differ between revisions. The evidence key
     # is derived from the original logical path, just as in MaterialReview.

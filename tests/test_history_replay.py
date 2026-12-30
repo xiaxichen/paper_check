@@ -22,14 +22,15 @@ def test_http_replay_repairs_only_missing_history(route, tmp_path, request_local
     doc.save(source)
     data = source.read_bytes()
     monkeypatch.setattr(adapters, "_profiles", {})
-    model = adapters.register_session_model("http://127.0.0.1:48100/v1", "isolated", "")
+    from chat_review_fixture import profile,clear
+    model=profile("http://127.0.0.1:48100/v1","isolated")
     calls = []
     def simulated(gateway, config, body):
         calls.append(config)
-        return {"content": '{"findings":[]}'}
+        return clear(gateway,config,body)
     monkeypatch.setattr(adapters.LocalModelGateway, "complete", simulated)
     # A failed predecessor and a later task must keep their own states and ordering.
-    draft = {"projectId": PROJECT, "file": str(source), "modelConfigId": "rules-only"}
+    draft = {"projectId": PROJECT, "file": str(source), "modelConfigId": model}
     previous = send("/api/reviews", {**draft, "requestId": "earlier"}, expect=201)
     previous.update(status="failed", failureReason="合成失败回执")
     store.replace_task(PROJECT, previous)
@@ -65,7 +66,7 @@ def test_http_replay_repairs_only_missing_history(route, tmp_path, request_local
     assert not calls
     # The task may have progressed since the interrupted response.
     finished = send("/api/reviews/start", {"projectId": PROJECT, "taskId": task["taskId"]})
-    assert finished["status"] == "completed" and calls == [model]
+    assert finished["status"] == "completed" and calls == [model,model]
     later = send("/api/reviews", {**draft, "requestId": "later"}, expect=201)
     original_tasks = store.tasks_path(PROJECT).read_bytes()
     original_snapshots = set(store.snapshots_dir(PROJECT).iterdir())
@@ -80,4 +81,4 @@ def test_http_replay_repairs_only_missing_history(route, tmp_path, request_local
     assert set(store.snapshots_dir(PROJECT).iterdir()) == original_snapshots
     assert store.load_doc_history(PROJECT)[0] == prior_history[0]
     assert len(store.load_doc_history(PROJECT)) == 3
-    assert source.read_bytes() == data and calls == [model]
+    assert source.read_bytes() == data and calls == [model,model]

@@ -32,7 +32,8 @@ class ExportProtectionTest(unittest.TestCase):
         doc = Document()
         doc.add_paragraph("合成样稿")
         doc.save(str(self.source))
-        task, _ = service.create_review("p1", "req-1", str(self.source))
+        from chat_review_fixture import case_profile
+        task, _ = service.create_review("p1", "req-1", str(self.source), case_profile(self))
         task_id = task["taskId"]
         finalize_results(self.store, "p1", task["documentVersion"], task_id, "r1", [])
         self.args = (self.store, "p1", task_id, "r1", "standard")

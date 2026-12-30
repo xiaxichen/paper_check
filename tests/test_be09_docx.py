@@ -36,6 +36,8 @@ from docx import Document  # noqa: E402
 from docx.oxml.ns import qn  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.app import make_handler  # noqa: E402
 from server.exporter import (  # noqa: E402
     HEADER_LABELS,
@@ -165,6 +167,7 @@ class _ExportFixtureMixin:
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = record["taskId"]
@@ -707,6 +710,7 @@ class HTTPDocxExportTestCase(unittest.TestCase):
 
         src = make_pdf(self.tmp / "http-test.pdf")
         record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-http", request_id="req-http", file_path=str(src)
         )
         self.task_id = record["taskId"]

@@ -137,6 +137,7 @@ export function selectedMode(text: string, mode: string): boolean {
 /** Model steps require a user-authored path or an actual attachment of that message.
  * Explicit Host calls (without a model step) receive the picker value directly. */
 export function checkSelection(exec: ToolRunContext | undefined, path: string, mode: string) {
+  if (mode !== 'server-env' && mode !== 'dsh-agent') throw new ToolArgsError(['A model must be selected.'])
   if (!exec?.toolStep) return
   const request = latestRequest(exec.agent)
   const attachments = request?.content.filter(block => block.type === 'file')
@@ -148,7 +149,7 @@ export function checkSelection(exec: ToolRunContext | undefined, path: string, m
     return parts.some((part,i) => i < parts.length-1 && (!part || /[\s："“'\x60（(]$/.test(part))
       && (!parts[i+1] || /^[\s"'”\x60，。)）]/.test(parts[i+1])))
   })
-  if (!selected || (mode !== 'rules-only' && !request?.content.some(block => block.type === 'text' && selectedMode(block.text,mode)))) {
+  if (!selected || !request?.content.some(block => block.type === 'text' && selectedMode(block.text,mode))) {
     throw new ToolArgsError(['Select this PDF or DOCX in the current user request. To enable a model, include mode=server-env or mode=dsh-agent on a separate line.'])
   }
 }

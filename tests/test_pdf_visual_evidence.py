@@ -1,7 +1,6 @@
 """Small independent fixtures for the reading protocol and the evidence hand-off."""
 
 from __future__ import annotations
-from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -14,10 +13,12 @@ from server.ai.vision_records import (
     PREFIX,
     decode_pages,
     _fold,
-    _join_continuations,
+    visual_units,
     strict_json,
 )
-from server.ai.vision_checks import flow_counts, normalize_result, check_cross_reference, _printed
+from server.ai.vision_checks import validate_sources
+from server.ai.semantic import verify_candidates, EvidenceError
+from server.ai.units import TextUnit
 from server.ai.pipeline import _caption_run
 from server.ai.units import KIND_FIGURE_CAPTION, KIND_TABLE_CAPTION
 
@@ -99,7 +100,10 @@ def test_links_do_not_generate_extra_patient_nodes(up, down):
             ["B", "N=19", "N=22", ""],
         ],
     }
-    assert flow_counts(obj) == Counter(["44", "22", "22", "20", "19"])
+    raw = {"kind": "figure", "label": "Flow", **obj}
+    parsed = decode_pages(package(raw), [7])[7]["blocks"][0]
+    assert parsed == raw
+    assert [r[1] for r in parsed["rows"]].count("N=22") == 2
 
 
 def test_duplicated_subheaders_before_continuation_stay_on_original_page():
@@ -116,54 +120,42 @@ def test_duplicated_subheaders_before_continuation_stay_on_original_page():
         "columns": a["columns"],
         "rows": [sub, ["", "(65,90)", "(68,99)"]],
     }
-    records = {1: {"blocks": [a]}, 2: {"blocks": [b]}}
-    _join_continuations(records, {2: {"regions": [{"kind": "table", "continuesFrom": 1}]}})
-    assert b["continuesFrom"] == 1 and b["continuedRow"] == "Responders" and b["continuedRowIndex"] == 2
-    assert b["rows"][0] == sub and b["rows"][1][0] == ""
+    raw = {"pages": [{"id": f"U{i}", "status": "ok", "blocks": [b]}
+                     for i, b in enumerate((a, b), 1)]}
+    records = decode_pages(json.dumps(raw), [1, 2])
+    index = SimpleNamespace(documentVersion="d", units=[], _unit_map={})
+    pipe = SimpleNamespace(query=SimpleNamespace(index=index))
+    units = visual_units(pipe, {1: {"regions": []}, 2: {"regions": []}}, records, {1: {}, 2: {}})
+    assert records[2]["blocks"] == [b] and "Responders" not in str(records[2])
+    assert all("Responders" not in u.text for u in units if u.page == 2)
+    assert len([u for u in units if "Both arms" in u.text]) == 2
 
 
-def test_provider_cannot_promote_non_numeric_single_source_into_a_verified_ref():
-    r = normalize_result(
-        {"_printedRef": True, "category": "前后矛盾", "source": [{"id": "U7", "quote": "name"}]}
-    )
-    assert not r.get("_printedRef") and r["source"]["id"] == "U7"
-    with pytest.raises(ValueError):
-        normalize_result({"source": [{}, {}]})
+def test_provider_flags_cannot_create_a_printed_reference():
+    source = TextUnit(PREFIX + "7-1-1", 7, 0, 0, "paragraph", "name")
+    request = {"_printedRef": True, "category": "题注", "severity": "Warning", "minTier": "standard",
+               "reason": "请核对名称。", "source": {"id": "U7", "quote": "name"}}
+    result = verify_candidates([request], {"U7": (source, "name")}, {})
+    assert "_printedRef" not in str(result)
+    assert result["findings"][0]["source"]["extractedBy"] == "vision"
+    for wrong in (None, [], [{}, {}]):
+        assert not verify_candidates([dict(request, source=wrong)], {"U7": (source, "name")}, {})["findings"]
 
 
-def test_nearby_exhibit_reference_requires_the_printed_title_and_shared_content():
+def test_visual_quote_requires_the_read_page_and_local_position():
     quote = "Figure 1 Patient disposition"
-    title = SimpleNamespace(pageNo=2, source="text", kind="page_line", zone="body", excerpt=quote)
-    native = SimpleNamespace(
-        unit_id="loc-pdf-line-1-6", page=1, text="There were 42, 27, 16 people (Figure 9)."
-    )
-    header = SimpleNamespace(unit_id=PREFIX + "2-1-0", page=2)
-    idx = SimpleNamespace(units=[title], get_unit=lambda _: title)
-    assert _printed(idx, header, quote) is title
-    assert _printed(idx, header, quote + " x") is None
-    plan = {2: {"regions": [{"kind": "figure", "label": "1"}]}}
-    records = {
-        2: {"blocks": [{"label": quote, "kind": "figure", "rows": [["N=42"], ["N=27"], ["N=16"]]}]}
-    }
-    row = {"source": {"id": "U1", "quote": "Figure 9"}}
-    finding = {
-        "source": {"excerpt": "Figure 9"},
-        "related": [{"page": 2, "unitId": "title", "excerpt": quote}],
-    }
-    pipe = SimpleNamespace(query=SimpleNamespace(index=idx))
-
-    def check():
-        check_cross_reference(row, finding, {"U1": (native, native.text)}, pipe, plan, records)
-
-    check()
-    assert finding["category"] == "引文编号" and "图9" in finding["reason"]
-    native.text = "There were 16 people (Figure 9)."
-    with pytest.raises(ValueError):
-        check()
-    native.text = "There were 42, 27, 16 people (Figure 1)."
-    finding["source"]["excerpt"] = "Figure 1"
-    with pytest.raises(ValueError):
-        check()
+    uid = PREFIX + "2-1-title"
+    loc = SimpleNamespace(pageNo=2, source="vision", excerpt=quote)
+    idx = SimpleNamespace(get_unit=lambda k: loc if k == uid else None)
+    records = {2: {"status": "ok"}}
+    source = {"unitId": uid, "page": 2, "excerpt": quote}
+    validate_sources([source], idx, records)
+    for changed in ({"page": 1}, {"excerpt": "Figure 9"}, {"unitId": uid + "-other"}):
+        with pytest.raises(EvidenceError):
+            validate_sources([{**source, **changed}], idx, records)
+    records[2]["status"] = "unclear"
+    with pytest.raises(EvidenceError):
+        validate_sources([source], idx, records)
 
 
 def test_caption_fragments_are_bound_only_on_the_same_column_and_baseline():
@@ -177,7 +169,7 @@ def test_caption_fragments_are_bound_only_on_the_same_column_and_baseline():
 
 
 @pytest.mark.parametrize("name", ["流转路径", "上游", "路径", "Path", "Parent", "From group"])
-def test_flow_node_repeated_on_multiple_edges_counts_once(name):
+def test_flow_node_repeated_on_multiple_edges_is_preserved_verbatim(name):
     actual = {
         "columns": [name, "框内文字"],
         "rows": [
@@ -186,4 +178,6 @@ def test_flow_node_repeated_on_multiple_edges_counts_once(name):
             ["N=89 Enrolled→Group B", "N=45 Group B"],
         ],
     }
-    assert flow_counts(actual) == Counter(["89", "44", "45"])
+    packet = {"kind": "figure", "label": "Flow", **actual}
+    observed = decode_pages(package(packet), [7])[7]["blocks"][0]
+    assert observed == packet and len(observed["rows"]) == 3

@@ -24,8 +24,8 @@ def accept_upload(handler, service, config_id: str, lock, *, batches=None):
     valid_name = valid_windows_name(name) if WINDOWS else len(name.encode("utf-8")) <= 255
     if (not name or not valid_name or name != Path(name).name
             or "\\" in name or any(ord(ch) < 32 for ch in name)
-            or suffix[1:] not in SUPPORTED_FORMATS):
-        raise ApiError(ErrorCode.INVALID_REQUEST, "请选择单个有效的 PDF 或 DOCX 文件。")
+            or suffix[1:] not in SUPPORTED_FORMATS | {"doc"}):
+        raise ApiError(ErrorCode.INVALID_REQUEST, "请选择单个有效的 PDF、DOC 或 DOCX 文件。")
     try:
         length = int(headers.get("Content-Length", "0"))
     except ValueError:
@@ -35,7 +35,7 @@ def accept_upload(handler, service, config_id: str, lock, *, batches=None):
     project = _check_id(headers.get("X-Papercheck-Project"), "projectId")
     request = _check_id(headers.get("X-Papercheck-Request"), "requestId")
     budget = headers.get("X-Papercheck-Call-Limit", "24")
-    if budget not in ("24","96","240"):
+    if budget not in ("24","96","240","all"):
         raise ApiError(ErrorCode.INVALID_REQUEST,"请重新选择长稿审查上限。")
     vision = headers.get("X-Papercheck-Pdf-Vision", "0")
     if vision not in ("0", "1") or sum(k.lower() == "x-papercheck-pdf-vision" for k in headers) > 1:
@@ -54,6 +54,10 @@ def accept_upload(handler, service, config_id: str, lock, *, batches=None):
                     raise ApiError(ErrorCode.INVALID_REQUEST, "接收文件时连接中断。")
                 f.write(chunk)
                 remaining -= len(chunk)
+        if suffix == ".doc":
+            from .materials import stage_doc
+            copy = stage_doc(src, name, Path(stage))
+            src, name = copy["file"], copy["path"]
         if suffix == ".pdf":
             from .pdfparse import PDFParseEngine
             PDFParseEngine(service.store).validate_snapshot(src)
@@ -65,7 +69,7 @@ def accept_upload(handler, service, config_id: str, lock, *, batches=None):
                     (batches is not None and batches.generations.get(project,0)!=generation)):
                 raise ApiError(ErrorCode.REQUEST_CONFLICT,"读取期间项目已变化，请重新选稿。",409)
             task, created = service.create_review(
-                project, request, str(src), config_id, uploaded_name=name, model_call_limit=int(budget),
+                project, request, str(src), config_id, uploaded_name=name, model_call_limit="all" if budget=="all" else int(budget),
                 pdf_vision=vision == "1",
             )
             service.record_doc_history(task)
@@ -122,7 +126,9 @@ def evidence(store, results, task_id: str, query: dict) -> dict:
     version = task["documentVersion"]
     if version != param("documentVersion") or result_id != task.get("resultId"):
         raise ApiError(ErrorCode.INVALID_REQUEST, "证据和清单版本不一致，请重开原任务。")
-    record = results.query(project, task_id, result_id, None)
+    # A single jump already resolves its own excerpt below. Do not reload
+    # every attachment and neighbouring paragraph for this click.
+    record = results.query(project, task_id, result_id, None, include_context=False)
     if record.get("documentVersion") != version:
         raise ApiError(ErrorCode.INVALID_REQUEST, "结果与快照版本不一致。")
     row = next((f for f in record["findings"] if f["id"] == param("findingId")), None)

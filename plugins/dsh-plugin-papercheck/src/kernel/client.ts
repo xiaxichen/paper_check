@@ -170,6 +170,12 @@ export class KernelClient {
     return this.post('/api/reviews/interrupt', { projectId, taskId }) as Promise<{accepted: boolean, projectId: string, taskId: string}>
   }
 
+  async repairReview(projectId:string, taskId:string, documentVersion:string, resultId:string,
+                     modelConfigId:string) {
+    const request = {projectId,taskId,documentVersion,resultId,modelConfigId,action:'repair',ids:[]}
+    return this.post('/api/reviews/coverage',request) as Promise<ReviewRecord & {repairOf:string}>
+  }
+
   async resumeReview(projectId: string, taskId: string, modelConfigId: string, signal?: AbortSignal): Promise<void> {
     await this.request('POST', '/api/reviews/resume', {projectId, taskId, modelConfigId}, signal)
   }

@@ -92,7 +92,7 @@ def apply(api, route, *entries, project="alpha"):
 
 
 def start(api, source, request, project="alpha"):
-    body = {"projectId": project, "file": str(source), "modelConfigId": "rules-only",
+    body = {"projectId": project, "file": str(source), "modelConfigId": "server-env",
             "requestId": request}
     queued = api.send("/api/reviews", body, status=201)
     done = api.send("/api/reviews/start", {"projectId": project, "taskId": queued["taskId"]})
@@ -134,7 +134,7 @@ def test_one_review_hides_results_proof_and_notifications_then_restores_exact_ro
     original, saved = history(api), api.result(done)
     event, = api.send(ACTIVITY)["unread"]
     assert event["taskId"] == task["taskId"]
-    finding = next(f for f in saved["findings"] if f["ruleId"] == "MATERIAL-VALUE")
+    finding = next(f for f in saved["findings"] if f["ruleId"] == "MODEL-MATERIAL")
     proof = f"/api/reviews/{done['taskId']}/evidence?" + urlencode({
         "projectId": "alpha", "resultId": done["resultId"], "documentVersion": done["documentVersion"],
         "findingId": finding["id"]})
@@ -211,10 +211,10 @@ def test_queued_review_cannot_be_replayed_or_started_while_removed(api, docs, up
     if upload:
         route, data = "/api/reviews/upload", docs[REPORT]
         headers = {"X-Papercheck-Project": "alpha", "X-Papercheck-Request": request,
-                   "X-Papercheck-Name": quote(source.name), "X-Papercheck-Model": "rules-only"}
+                   "X-Papercheck-Name": quote(source.name), "X-Papercheck-Model": "server-env"}
     else:
         route, headers = "/api/reviews", {}
-        data = {"projectId": "alpha", "requestId": request, "modelConfigId": "rules-only",
+        data = {"projectId": "alpha", "requestId": request, "modelConfigId": "server-env",
                 "file": str(source)}
     draft = api.send(route, data, headers=headers, status=201)
     owner = {"projectId": "alpha", "taskId": draft["taskId"]}
@@ -241,24 +241,29 @@ def test_queued_review_cannot_be_replayed_or_started_while_removed(api, docs, up
 def test_restored_paused_failed_and_partial_tasks_keep_their_original_actions(api, docs, monkeypatch):
     source = api.root / "不同进度.docx"
     source.write_bytes(docs[REPORT])
-    submit = {"projectId": "alpha", "file": str(source), "modelConfigId": "rules-only"}
+    submit = {"projectId": "alpha", "file": str(source), "modelConfigId": "server-env"}
     paused, failed, partial = [api.send("/api/reviews", dict(submit, requestId=key), status=201)
                                for key in ("pause", "fail", "part")]
-    check = Orchestrator._run_check_unit
+    from chat_review_fixture import read_packet,reply
+    from server import adapters
+    check = Orchestrator._execute_model
 
-    def simulate(runner, task, unit):
+    def simulate(runner, task, pipe):
         if task["taskId"] == paused["taskId"]:
             runner.request_interrupt("alpha", task["taskId"])
-        if task["taskId"] == partial["taskId"] and unit["unitId"] == task["executions"][0]["unitId"]:
-            raise ValueError("模拟部分检查范围受限")
-        return check(runner, task, unit)
+        return check(runner, task, pipe)
+
+    def partial_answer(self, config, payload):
+        body=read_packet(payload)
+        return reply(body,uncertain=[body["targets"][0]["id"]])
 
     def fail(*args, **kwargs):
         raise OSError(errno.ENOSPC, "模拟清单落盘失败")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Orchestrator, "_run_check_unit", simulate)
+        patch.setattr(Orchestrator, "_execute_model", simulate)
         assert api.start(paused)["status"] == "interrupted"
+        patch.setattr(adapters.LocalModelGateway,"complete",partial_answer)
         limited = api.start(partial)
         assert limited["status"] == "partial"
         patch.setattr(ResultService, "finalize", fail)
@@ -266,7 +271,7 @@ def test_restored_paused_failed_and_partial_tasks_keep_their_original_actions(ap
     original = history(api)
     removed = move(api, reviews(paused, failed, partial))
     resume = {"projectId": "alpha", "taskId": paused["taskId"]}
-    retry = dict(resume, taskId=failed["taskId"], requestId="again", modelConfigId="rules-only")
+    retry = dict(resume, taskId=failed["taskId"], requestId="again", modelConfigId="server-env")
     api.restart()
     assert history(api) == [] and not api.send(ACTIVITY)["unread"]
     api.reject("/api/reviews/resume", resume, codes=REJECTED)
@@ -517,7 +522,7 @@ def test_inflight_upload_must_not_cross_project_recreation(api, docs, monkeypatc
         owner, method = DocxParseEngine, "validate_snapshot"
         route, data = "/api/reviews/upload", docs[REPORT]
         headers = {"X-Papercheck-Project": "alpha", "X-Papercheck-Request": "inflight",
-                   "X-Papercheck-Name": quote("仅旧项目.docx"), "X-Papercheck-Model": "rules-only"}
+                   "X-Papercheck-Name": quote("仅旧项目.docx"), "X-Papercheck-Model": "server-env"}
     original = getattr(owner, method)
 
     def suspend(*args, **kwargs):
@@ -649,11 +654,11 @@ def test_whole_comparison_is_busy_until_complete_and_purge_keeps_unselected_repo
     entered, resume = Event(), Event()
     run = comparisons._Group.run
 
-    def hold(group, stop):
+    def hold(group, stop, *args):
         entered.set()
         if not resume.wait(10):
             pytest.fail("删除请求被互查锁阻塞")
-        return run(group, stop)
+        return run(group, stop, *args)
 
     monkeypatch.setattr(comparisons._Group, "run", hold)
     api.start(first)
@@ -729,7 +734,7 @@ def test_running_review_and_announced_sibling_block_removal_until_finished(api, 
     batch = api.send(wire.SUBMIT, body, status=201)
     first, waiting = batch["tasks"]
     entered, resume = Event(), Event()
-    run = Orchestrator._run_check_unit
+    run = Orchestrator._execute_model
 
     def hold(runner, task, unit):
         if task["taskId"] == first["taskId"]:
@@ -738,7 +743,7 @@ def test_running_review_and_announced_sibling_block_removal_until_finished(api, 
                 pytest.fail("删除请求等待运行中的审查锁，未及时返回冲突")
         return run(runner, task, unit)
 
-    monkeypatch.setattr(Orchestrator, "_run_check_unit", hold)
+    monkeypatch.setattr(Orchestrator, "_execute_model", hold)
     with ThreadPoolExecutor(max_workers=1) as pool:
         running = pool.submit(api.start, first)
         try:

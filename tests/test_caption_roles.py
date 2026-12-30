@@ -8,13 +8,10 @@ import pymupdf
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"papercheck"))
 from server.caption_role import prose_reference
 from server.ocr_layout import caption_label, TABLE_CAPTION, FIGURE_CAPTION
-from server.ai import build_units, StructureChecker, semantic
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.ai.units import _classify_block
-from server.ai.ai12_guideline import _population_input
-from server.store import Store
-from server.snapshot import SnapshotService
-from server.results import ResultService
-from server.orchestrator import Orchestrator
+from server.locator import load_locator_index
 
 
 @pytest.mark.parametrize("label",["表1","表 1 ","图2","图 3-7 "])
@@ -48,15 +45,11 @@ def test_caption_remains_a_caption(prefix,title):
     assert caption_label(text,TABLE_CAPTION if prefix.startswith("表") else FIGURE_CAPTION)
 
 
-def evaluate(tmp,path):
-    store=Store(tmp/"storage")
-    service=SnapshotService(store)
-    service.create_project("review")
-    draft,_=service.create_review("review","caption",str(path))
-    repo=ResultService(store)
-    t=Orchestrator(store,repo).start_review("review",draft["taskId"])
-    assert t["status"] in ("completed","partial")
-    return repo.reload("review",t["resultId"])["findings"]
+def evaluate(tmp,path,opinions=()):
+    store,task,packets=fixed.exercise(tmp,path,opinions)
+    index=load_locator_index(store,"trial",task["documentVersion"])
+    assert index.taskId==task["taskId"]
+    return task["findings"],index,packets[0]["units"]
 
 
 @pytest.mark.parametrize("before",[True,False])
@@ -87,8 +80,11 @@ def test_real_file_reference_before_or_after(tmp_path,kind,before):
             for i,row in enumerate(rows):
                 for j,v in enumerate(row):page.insert_text((51+j*170,166+i*32),v,fontname="china-s",fontsize=10)
             d.save(path)
-    items=evaluate(tmp_path,path)
-    assert not any(r["ruleId"].startswith("AI03-CAPTION") or r["ruleId"]=="AI03-REF-MISSING" for r in items)
+    items,index,units=evaluate(tmp_path,path)
+    assert not items
+    assert any("仅纳入" in r["text"] for r in units)
+    assert any("两组基线资料" in r["text"] for r in units)
+    assert any(u.kind == "table_cell" and u.excerpt=="31" for u in index.units)
 
 
 def test_actual_duplicate_table_number_is_reported(tmp_path):
@@ -102,8 +98,11 @@ def test_actual_duplicate_table_number_is_reported(tmp_path):
                 t.cell(r,j).text=v
         d.add_paragraph("本部分记录已经复核。")
     p=tmp_path/"twotables.docx";d.save(p)
-    hits=[i for i in evaluate(tmp_path,p) if i["ruleId"]=="AI03-CAPTION-DUP"]
-    assert len(hits)==1 and hits[0]["severity"]=="Error"
+    duplicate=fixed.issue("表号重复","表1  入组年龄","表1  采样时间",severity="Error")
+    hits,_,_=evaluate(tmp_path,p,[duplicate])
+    assert hits[0]["severity"]=="Error"
+    assert hits[0]["source"]["paragraphNo"] != hits[0]["related"][0]["paragraphNo"]
+    assert not evaluate(tmp_path,p)[0]
 
 
 @pytest.mark.parametrize("lead,expected",[
@@ -116,9 +115,12 @@ def test_actual_duplicate_table_number_is_reported(tmp_path):
 ])
 def test_intentionally_paired_transcription(lead,expected):
     text="评估员在门诊采样完成后按照时间戳登记，随后依照研究方案重新核对观察时长。" * 4
-    doc=build_units([{"text":lead},{"text":"现场纸本\n"+text},{"text":"转写副本\n"+text}])
-    items=StructureChecker().check(doc).findings
-    assert any(x["ruleId"]=="AI03-DUP-PARA" for x in items)==expected
+    texts=[lead,"现场纸本\n"+text,"转写副本\n"+text]
+    proposal=fixed.issue("转写核验","现场纸本","转写副本",lead)
+    items=fixed.decision(texts,[proposal] if expected else [])
+    assert len(items)==int(expected)
+    if items:
+        assert items[0]["related"][-1]["excerpt"]==lead
 
 
 @pytest.mark.parametrize("heading,text,yes",[
@@ -130,14 +132,21 @@ def test_intentionally_paired_transcription(lead,expected):
     ("虚拟人群的生成","按地区构建人群，资料来源尚未确定。",False),
 ])
 def test_named_section_and_concrete_demographics_together(heading,text,yes):
-    assert _population_input(text,heading)==yes
+    proposal=fixed.issue("人群来源",text,heading)
+    rows=fixed.decision([heading,text],[proposal] if yes else [],section=heading)
+    assert len(rows)==int(yes)
+    if rows:
+        assert rows[0]["source"]["section"]==heading
 
 
 @pytest.mark.parametrize("lead",[
     "样品原值详见本研究文末附表乙。","全部结果收录于附件二。","受试者时间点见于附录B。",
 ])
-def test_explicit_appendix_pointer_is_an_obligation(lead):
-    assert semantic._promised([lead,"附录B登记的是入组资料。"])
+def test_appendix_pointer_accepts_either_explicit_model_outcome(lead):
+    second="附录B登记的是入组资料。"
+    row,=fixed.decision([lead,second],[fixed.issue("附录核实",lead,second)])
+    assert row["related"][0]["excerpt"]==second
+    assert not fixed.decision([lead,second])
 
 @pytest.mark.parametrize("title",[
     "表1　按批次列出的两次清点结果","表 2  按年龄分层的应答率",
@@ -166,10 +175,9 @@ def test_adjacent_styled_table_label_is_not_a_missing_reference(tmp_path,caption
         for j,v in enumerate(values):t.cell(i,j).text=v
     if after:d.add_paragraph(caption,"Caption")
     src=tmp_path/"labeled.docx";d.save(src)
-    findings=evaluate(tmp_path,src)
-    caps=[i for i in findings if i["ruleId"].startswith("AI03-")]
-    assert [i["ruleId"] for i in caps]==["AI03-CAPTION-UNCITED"]
-    assert caps[0]["source"]["excerpt"]==caption
+    findings,index,_=evaluate(tmp_path,src,[fixed.issue("表题引用",caption)])
+    assert findings[0]["source"]["excerpt"]==caption
+    assert any(u.tableLabel=="1" for u in index.units if u.kind=="table_cell")
 
 
 @pytest.mark.parametrize("label",["图 1 所示信号的均值","图1 显示的波形示例","图 1 使用两组数据绘制的趋势图"])
@@ -178,8 +186,10 @@ def test_word_figure_caption_preserves_its_role(tmp_path,label):
     d.add_paragraph("图1所示波形经预处理后用于后续检验。")
     d.add_paragraph(label,"Caption")
     path=tmp_path/"figure.docx";d.save(path)
-    issues=evaluate(tmp_path,path)
-    assert not [i for i in issues if i["ruleId"].startswith(("AI03-REF","AI03-CAPTION"))]
+    findings,index,rows=evaluate(tmp_path,path)
+    assert not findings
+    assert any(r["text"]==label and r["kind"]=="figure_caption" for r in rows)
+    assert any(u.figureLabel=="1" for u in index.units)
 
 
 def test_neighbor_caption_beats_a_reference_on_the_other_side(tmp_path):
@@ -190,5 +200,7 @@ def test_neighbor_caption_beats_a_reference_on_the_other_side(tmp_path):
         for j,v in enumerate(row):t.cell(i,j).text=v
     d.add_paragraph("表 6 按不同的组别给出的人数","Caption")
     file=tmp_path/"after.docx";d.save(file)
-    issues=evaluate(tmp_path,file)
-    assert not [i for i in issues if i["ruleId"].startswith(("AI03-REF","AI03-CAPTION"))]
+    findings,index,rows=evaluate(tmp_path,file)
+    assert not findings
+    assert any(u.tableLabel=="6" for u in index.units if u.kind=="table_cell")
+    assert any("试验组信息齐全" in r["text"] for r in rows)

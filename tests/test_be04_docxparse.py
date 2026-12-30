@@ -44,6 +44,7 @@ from server.docxparse import (  # noqa: E402
 from server.models import ApiError, ErrorCode, STATUS_INDEXING, STATUS_QUEUED  # noqa: E402
 from server.snapshot import SnapshotService  # noqa: E402
 from server.store import Store  # noqa: E402
+from chat_review_fixture import case_profile
 
 
 def sha256_of(path: Path) -> str:
@@ -532,7 +533,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
     def test_docx_queued_to_indexing_triggers_parse(self):
         """start_indexing 应触发 DOCX 解析并推进状态。"""
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-001",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-001",
             file_path=str(self.synthetic_docx),
         )
         self.assertEqual(record["status"], STATUS_QUEUED)
@@ -545,7 +546,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
 
     def test_docx_double_indexing_rejected(self):
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-002",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-002",
             file_path=str(self.synthetic_docx),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -555,7 +556,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
 
     def test_docx_get_parse_index_via_service(self):
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-003",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-003",
             file_path=str(self.synthetic_docx),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -569,7 +570,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
         before_mtime = self.synthetic_docx.stat().st_mtime_ns
 
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-004",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-004",
             file_path=str(self.synthetic_docx),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -582,7 +583,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
         """版式变化：同名修订稿创建新 documentVersion。"""
         # 第一次提交
         record1, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-rev1",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-rev1",
             file_path=str(self.synthetic_docx),
         )
         dv1 = record1["documentVersion"]
@@ -595,7 +596,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
 
         # 第二次提交（新 requestId）
         record2, created = self.service.create_review(
-            project_id="proj-a", request_id="req-rev2",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-rev2",
             file_path=str(self.synthetic_docx),
         )
         self.assertTrue(created)
@@ -606,7 +607,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
     def test_fixed_preview_reuse(self):
         """固定预览：同一任务复用同一版面。"""
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-fp",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-fp",
             file_path=str(self.synthetic_docx),
         )
         task_id = record["taskId"]

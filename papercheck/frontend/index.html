@@ -6,10 +6,13 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; img-src 'self' data:">
 <title>文档自查</title>
 <link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="inspection.css">
 <link rel="stylesheet" href="onboarding.css">
+<link rel="stylesheet" href="review-terms.css">
 </head>
 <body data-page="home">
 <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
+  <symbol id="i-terms" viewBox="0 0 24 24"><path d="M4 6a3 3 0 0 1 3-3h13v17H7a3 3 0 0 1-3-3zm0 12a3 3 0 0 1 3-3h13M9 7h6m-6 4h4"/></symbol>
   <symbol id="i-guide" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="m16.4 7.6-2.65 6.15L7.6 16.4l2.65-6.15Z"/><circle cx="12" cy="12" r=".75" fill="currentColor" stroke="none"/></symbol>
   <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2H5a2 2 0 0 0-2 2zM3 10h18"/></symbol>
   <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
@@ -72,6 +75,7 @@
     <button id="btn-home" type="button" title="新建审查" aria-label="新建审查"><svg class="icon" aria-hidden="true"><use href="#i-review"/></svg><span>新建审查</span></button>
     <button id="btn-history-home" type="button" title="审查历史" aria-label="审查历史"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg><span>审查历史</span><span id="activity-count" aria-hidden="true" hidden></span></button>
     <button id="btn-open-settings" type="button" title="模型设置" aria-label="模型设置"><svg class="icon" aria-hidden="true"><use href="#i-model"/></svg><span>模型设置</span></button>
+    <button id="btn-review-terms" type="button" title="审查词表" aria-label="审查词表" aria-haspopup="dialog" aria-controls="review-terms-dialog"><svg class="icon" aria-hidden="true"><use href="#i-terms"/></svg><span>审查词表</span></button>
     <button id="btn-tour" type="button" title="新手引导" aria-label="新手引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>新手引导</span></button>
   </nav>
   <section id="recent" aria-label="最近打开的稿件" hidden>
@@ -120,7 +124,7 @@
       <header class="page-head">
         <div>
           <h1>审查报告与佐证材料</h1>
-          <p id="home-intro">可单独审查一份报告，也可导入多份报告，在本机识别并逐份确认佐证。</p>
+          <p id="home-intro">导入一份或多份报告。可手动分配佐证，也可先选取材料让 AI 建议用途和关联。</p>
           <p id="archive-policy" hidden>选取后仅在本机预览。提交时保留原件，外部文件按原目录结构复制到「项目资料」。每轮严格档 Word 和 Excel 存入「审查结果」。</p>
         </div>
         <span class="read-only"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>原稿只读</span>
@@ -149,7 +153,7 @@
             <path d="M29 9v10m-5-5h10M137 9v14m-7-7h14" stroke="#87a9f9" stroke-width="2" stroke-linecap="round"/>
           </svg>
           <h2 id="import-heading">拖入文件、ZIP 或文件夹</h2>
-          <p id="import-formats">主报告支持 PDF、DOCX，佐证材料还支持 XLSX</p>
+          <p id="import-formats">主报告支持 PDF、DOCX、DOC（本机转换），佐证还支持 XLSX</p>
           <div class="row center import-actions">
             <button id="btn-choose-file" type="button" class="primary" title="选择一份或多份文件，也可单独选择 ZIP" aria-describedby="import-formats import-limits"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg>选择文件</button>
             <button id="btn-choose-zip" type="button" title="选择一个 ZIP，在本机预览文件清单" aria-describedby="import-limits"><svg class="icon" aria-hidden="true"><use href="#i-zip"/></svg>导入 ZIP</button>
@@ -173,6 +177,7 @@
               <button id="btn-material-more" type="button" class="trash-more" title="已提交材料操作" aria-label="已提交材料操作" aria-haspopup="dialog" hidden>⋯</button>
             </div>
           </div>
+          <p id="doc-conversion-note" role="status" hidden></p>
           <p id="material-expired" role="alert" hidden></p>
           <div id="archive-receipt" hidden>
             <details id="archive-paths">
@@ -186,8 +191,10 @@
             <div class="material-toolbar">
               <h3 id="material-step" tabindex="-1"></h3>
               <span id="material-count" aria-live="polite"></span>
+              <button id="btn-material-suggest" class="tinted" type="button" aria-haspopup="dialog" aria-controls="material-suggest-dialog" hidden><svg class="icon" aria-hidden="true"><use href="#i-ai"/></svg>用 AI 识别材料</button>
               <button id="btn-material-back" class="plain" type="button" hidden>修改分类</button>
             </div>
+            <p id="material-suggestion-note" class="hint" role="status" hidden></p>
             <div id="material-roles" role="group" aria-label="材料分类"></div>
             <div id="material-matching" hidden>
               <div class="material-main-row">
@@ -202,7 +209,7 @@
               <div class="material-toolbar" id="material-tools">
                 <label><input type="checkbox" id="material-all"> 全选佐证</label>
                 <span id="material-selected" aria-live="polite"></span>
-                <button type="button" id="btn-material-reset" class="plain">恢复本份建议</button>
+                <button type="button" id="btn-material-reset" class="plain" title="将本份报告的勾选恢复为建议范围" hidden>恢复本份建议</button>
               </div>
               <div id="material-list" role="group" aria-label="本份报告的佐证材料"></div>
             </div>
@@ -218,7 +225,7 @@
                 <span id="comparison-count" role="status"></span>
               </div>
               <div id="comparison-setup" hidden>
-                <p id="comparison-consent">勾选 2–10 份主稿，确认组内可相互查看原文。仅在本机核对人数和去向，另存一张互查清单。佐证仅供各稿单独审查，互查无需调用模型。</p>
+                <p id="comparison-consent">勾选 2–10 份主报告，允许本次所选 AI 模型对照这些报告的可读原文。互查会额外调用模型并单独生成清单。佐证只用于逐稿审查。</p>
                 <div id="comparison-options" role="group" aria-label="选择参与互查的主报告" aria-describedby="comparison-consent"></div>
                 <p id="comparison-hint" role="status"></p>
                 <details id="comparison-omitted" hidden><summary></summary><div tabindex="0"></div></details>
@@ -240,7 +247,7 @@
           </div>
         </div>
       </div>
-      <input type="file" id="file-input" accept=".pdf,.docx,.xlsx,.zip,application/pdf,application/zip,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden multiple>
+      <input type="file" id="file-input" accept=".pdf,.doc,.docx,.xlsx,.zip,application/pdf,application/zip,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden multiple>
       <input type="file" id="zip-input" accept=".zip,application/zip" hidden>
       <input type="file" id="folder-input" webkitdirectory multiple hidden>
       <div id="material-loading" class="row" hidden>
@@ -253,7 +260,7 @@
         <span class="model-icon"><svg class="icon" aria-hidden="true"><use href="#i-ai"/></svg></span>
         <div class="model-copy">
           <div><strong>审查模型</strong><span id="model-state-text">未配置</span></div>
-          <p id="model-guide">配置一个 AI 模型，与本地规则一起检查报告。</p>
+          <p id="model-guide">验证并选用一个 AI 模型，确认送审范围后开始审查。</p>
         </div>
         <button type="button" id="btn-configure-model">配置模型<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
         <button type="button" id="btn-start-review" class="primary" hidden aria-describedby="pending-note">开始审查<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
@@ -282,8 +289,8 @@
       </div>
       <ol id="progress-stages" aria-label="审查环节与用时">
         <li><span aria-hidden="true">1</span><div>读取文档<small>待开始</small></div></li>
-        <li><span aria-hidden="true">2</span><div>本机检查<small>待开始</small></div></li>
-        <li><span aria-hidden="true">3</span><div>AI 复核<small>待开始</small></div></li>
+        <li><span aria-hidden="true">2</span><div>定位原文<small>待开始</small></div></li>
+        <li><span aria-hidden="true">3</span><div>AI 审稿<small>待开始</small></div></li>
         <li><span aria-hidden="true">4</span><div>生成清单<small>待开始</small></div></li>
       </ol>
       <div id="progress-section" hidden>
@@ -298,6 +305,10 @@
         <button type="button" id="progress-tip-dismiss" class="plain" hidden>知道了</button>
       </div>
       <p id="progress-limit" class="partial-note" hidden></p>
+      <section id="coverage-status" class="coverage-summary" aria-label="本轮送审覆盖" hidden>
+        <div></div>
+        <button type="button" id="coverage-status-open" aria-controls="coverage-dialog" aria-haspopup="dialog">覆盖明细</button>
+      </section>
       <details id="status-materials" class="vision-coverage material-coverage" hidden>
         <summary></summary>
         <div tabindex="0" role="region" aria-label="本轮材料与核对范围"></div>
@@ -320,6 +331,7 @@
           <button id="btn-cancel-retry" type="button" hidden>取消切换</button>
           <button id="btn-reselect" type="button">重新选稿</button>
           <button id="btn-check-config" type="button" aria-haspopup="dialog">模型设置</button>
+          <button id="btn-failure-diagnostics" type="button" aria-haspopup="dialog">诊断日志</button>
         </div>
       </div>
 
@@ -380,6 +392,10 @@
             <button id="btn-export-word" type="button"><svg class="icon" aria-hidden="true"><use href="#i-export"/></svg>导出 Word</button>
           </div>
         </div>
+        <section id="coverage-results" class="coverage-summary" aria-label="本轮送审覆盖" hidden>
+          <div></div>
+          <button type="button" id="coverage-results-open" aria-controls="coverage-dialog" aria-haspopup="dialog">覆盖明细</button>
+        </section>
         <section id="review-summary" aria-label="本轮 AI 复核与候选核验" hidden>
           <div id="review-summary-head">
             <div>
@@ -450,7 +466,7 @@
             <th class="col-severity">等级</th>
             <th class="col-category">问题类别</th>
             <th class="col-source">原文位置</th>
-            <th class="col-excerpt">原文摘录</th>
+            <th class="col-excerpt">原文摘录<span id="context-heading" hidden>与上下文</span></th>
             <th class="col-related">对照位置与内容</th>
             <th class="col-reason">判断依据</th>
           </tr>
@@ -510,6 +526,7 @@
     <div id="evidence-panel" hidden aria-live="polite" role="region" aria-labelledby="evidence-title">
       <div id="evidence-header">
         <h2 id="evidence-title">证据回看</h2>
+        <button id="btn-inspect-evidence" class="tinted" type="button" aria-haspopup="dialog" aria-controls="inspect-dialog" hidden>查证详情</button>
         <button id="btn-tour-evidence" class="plain tour-link" type="button" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg>使用引导</button>
         <button class="icon-btn" id="btn-evidence-close" type="button" aria-label="关闭证据回看"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
       </div>
@@ -536,6 +553,7 @@
 <dialog id="trash-dialog" aria-labelledby="trash-title" aria-describedby="trash-scope">
   <header class="dialog-head">
     <h2 id="trash-title">回收站</h2>
+    <button id="btn-tour-trash" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
     <button type="button" id="trash-close" class="icon-btn" aria-label="关闭回收站" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </header>
   <p class="sub" id="trash-scope"></p>
@@ -557,10 +575,148 @@
     <button type="button" id="trash-confirm"></button>
   </div>
 </dialog>
+<dialog id="material-suggest-dialog" aria-labelledby="suggest-title" aria-describedby="suggest-notice">
+  <header>
+    <div class="dialog-head">
+      <h2 id="suggest-title">用 AI 识别材料</h2>
+      <button id="btn-tour-suggest" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+      <button type="button" id="suggest-close" class="icon-btn" aria-label="关闭材料识别"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div id="suggest-model" class="row">
+      <strong id="suggest-target"></strong>
+      <button type="button" class="plain" id="suggest-settings" aria-haspopup="dialog">选用模型</button>
+    </div>
+    <p class="sub" id="suggest-notice"></p>
+  </header>
+  <div id="suggest-toolbar">
+    <label id="suggest-all-label"><input id="suggest-all" type="checkbox">全选可用文件</label>
+    <span id="suggest-count" aria-live="polite"></span>
+    <span id="suggest-usage" hidden></span>
+  </div>
+  <section id="suggest-files" role="group" aria-label="选择需要识别的材料" tabindex="0"></section>
+  <footer>
+    <p id="suggest-status" role="status"></p>
+    <div class="row end">
+      <button type="button" id="suggest-cancel" autofocus>取消</button>
+      <button type="button" id="suggest-confirm" class="primary" disabled>确认发送并识别</button>
+      <button type="button" id="suggest-apply" class="primary" hidden>将建议加入草稿</button>
+    </div>
+  </footer>
+</dialog>
+<dialog id="scope-dialog" aria-labelledby="scope-title" aria-describedby="scope-target">
+  <header>
+    <div class="dialog-head">
+      <h2 id="scope-title">确认本轮送审范围</h2>
+      <button id="btn-tour-scope" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+    </div>
+    <p id="scope-target"></p>
+    <p class="sub" id="scope-notice"></p>
+  </header>
+  <div id="scope-body" tabindex="0" role="region" aria-label="本机清点结果"></div>
+  <footer>
+    <label class="row" id="scope-hidden-option" hidden><input id="scope-hidden" type="checkbox">本轮同时发送所选 Excel 中隐藏的工作表、行和列</label>
+    <p id="scope-message" role="status"></p>
+    <div class="row end">
+      <button id="scope-cancel" type="button" autofocus>暂不送审</button>
+      <button id="scope-reload" type="button" hidden>重新清点</button>
+      <button id="scope-confirm" type="button" class="primary" disabled>确认范围并开始</button>
+    </div>
+  </footer>
+</dialog>
+<dialog id="coverage-dialog" aria-labelledby="coverage-title" aria-describedby="coverage-file">
+  <header>
+    <div class="dialog-head">
+      <h2 id="coverage-title">覆盖明细</h2>
+      <button id="btn-tour-coverage" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+      <button id="coverage-close" type="button" class="icon-btn" aria-label="关闭覆盖明细"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <p id="coverage-file" class="sub"></p>
+    <div id="coverage-counts"></div>
+  </header>
+  <div class="row" id="coverage-tools">
+    <select id="coverage-kind" aria-label="记录类型"></select>
+    <input type="search" id="coverage-query" placeholder="查找位置、文件、批次或原因" aria-label="查找记录" autocomplete="off" spellcheck="false">
+    <button type="button" id="coverage-repair" class="tinted">只补查缺项</button>
+  </div>
+  <section id="coverage-items" tabindex="0" aria-label="核验记录"></section>
+  <footer>
+    <div class="row" id="coverage-pager">
+      <span id="coverage-range" role="status"></span>
+      <button type="button" id="coverage-prev">上一页</button>
+      <button type="button" id="coverage-next">下一页</button>
+    </div>
+    <p id="coverage-action-note" role="status"></p>
+    <div class="row end" id="coverage-actions" hidden>
+      <button type="button" id="coverage-cancel-action">取消</button>
+      <button type="button" id="coverage-do-action" class="primary">确认补查</button>
+    </div>
+  </footer>
+</dialog>
+<dialog id="inspect-dialog" aria-labelledby="inspect-title" aria-describedby="inspect-file">
+  <header>
+    <div class="row">
+      <svg class="icon" aria-hidden="true"><use href="#i-file"/></svg>
+      <span id="inspect-file" dir="auto"></span>
+      <button id="btn-tour-inspect" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+      <button id="inspect-close" type="button" class="icon-btn" aria-label="关闭查证对话"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="inspect-heading"><h2 id="inspect-title">查证对话</h2><span id="inspect-topic"></span></div>
+    <div id="inspect-tabs" role="group" aria-label="对话与本轮资料"></div>
+  </header>
+  <div id="inspect-content" tabindex="0" role="region" aria-label="本条查证内容" hidden></div>
+  <section id="inspect-conversation" tabindex="0" aria-label="本条意见的查证对话">
+    <div id="inspect-origin"></div>
+    <div id="inspect-turns" role="log" aria-label="查证记录" aria-live="off"></div>
+    <div id="inspect-offline" hidden>
+      <p id="inspect-offline-note"></p>
+      <button type="button" id="inspect-refresh" class="plain">重新连接</button>
+    </div>
+  </section>
+  <footer>
+    <button type="button" id="inspect-latest" hidden><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>最新回答</button>
+    <aside id="inspect-plan" aria-label="模型、材料与用量" hidden>
+      <div class="row"><strong>本次查证</strong>
+        <button type="button" id="inspect-plan-close" class="icon-btn" aria-label="收起查证范围"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <div id="inspect-disclosure"></div>
+    </aside>
+    <ul id="inspect-commands" role="listbox" aria-label="回看本轮资料" hidden></ul>
+    <label id="inspect-consent" hidden><input type="checkbox" id="inspect-confirm"><span id="inspect-consent-text"></span></label>
+    <form id="inspect-query" autocomplete="off">
+      <textarea id="inspect-input" rows="2" aria-label="向 AI 追问本条意见" maxlength="6000" spellcheck="false"
+        aria-autocomplete="list" aria-controls="inspect-commands" aria-describedby="inspect-status"
+        placeholder="追问这条意见，或请 AI 回查本轮材料…" autocomplete="off" autocorrect="off" autocapitalize="none"></textarea>
+      <div class="inspect-composer">
+        <button type="button" id="inspect-menu" aria-label="回看本轮资料" title="快捷命令" aria-controls="inspect-commands" aria-expanded="false" aria-haspopup="listbox">/</button>
+        <button type="button" id="inspect-model" class="plain" aria-haspopup="true" aria-expanded="false" aria-controls="inspect-plan">
+          <span id="inspect-selection">正在读取本轮记录…</span>
+          <span id="inspect-limits"></span>
+          <svg class="icon" aria-hidden="true"><use href="#i-down"/></svg>
+        </button>
+        <button type="submit" class="primary" id="inspect-send"><span>发送</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+        <button type="button" id="inspect-stop" hidden><span aria-hidden="true"></span>停止</button>
+      </div>
+    </form>
+    <div class="inspect-notes"><p id="inspect-status" role="status"></p><span id="inspect-keys">回车发送 · Shift + 回车换行</span></div>
+  </footer>
+</dialog>
+<dialog id="inspect-reader" aria-labelledby="inspect-reader-title" aria-describedby="inspect-reader-file">
+  <header>
+    <div class="row"><h2 id="inspect-reader-title">引文回看</h2><button type="button" id="inspect-reader-close" class="icon-btn" aria-label="关闭引文回看"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p id="inspect-reader-file"></p>
+  </header>
+  <div id="inspect-reader-body" tabindex="0" role="region" aria-label="本轮材料原文"></div>
+  <footer class="row end">
+    <button type="button" id="inspect-reader-office" class="plain" hidden>打开本轮原稿</button>
+    <button type="button" id="inspect-reader-return" class="primary">返回查证对话</button>
+  </footer>
+</dialog>
+
 <dialog id="triage-dialog" aria-labelledby="triage-title" aria-describedby="triage-file triage-note">
   <header>
     <div class="dialog-head">
       <h2 id="triage-title">待人工核实</h2>
+      <button id="btn-tour-triage" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
       <button id="triage-close" class="icon-btn" type="button" aria-label="关闭人工核实" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
     <p id="triage-file" class="sub"></p>
@@ -586,7 +742,8 @@
     <section id="triage-item" aria-labelledby="triage-heading">
       <div id="triage-scroll" tabindex="0">
         <div class="row"><h3 id="triage-heading"></h3><span id="triage-state" class="badge"></span>
-          <span id="triage-origin" class="hint"></span></div>
+          <span id="triage-origin" class="hint"></span>
+          <button id="triage-inspect" type="button" class="tinted" aria-haspopup="dialog" aria-controls="inspect-dialog">查证详情</button></div>
         <div id="triage-check"><strong>待核原因</strong><p></p></div>
         <h4>模型理由</h4>
         <p id="triage-reason"></p>
@@ -635,6 +792,7 @@
       <button type="button" id="comparison-round-diff" class="tinted round-diff-link" aria-haspopup="dialog" hidden>比较两轮互查</button>
       <button type="button" id="comparison-control" class="plain" hidden></button>
     </div>
+    <button id="btn-tour-comparison" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
     <button id="comparison-close" class="icon-btn" type="button" aria-label="关闭主报告互查" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </header>
   <div id="comparison-scroll">
@@ -699,11 +857,12 @@
       <h2 id="round-diff-title">跨轮问题追踪</h2>
       <span class="badge">严格档</span>
     </div>
+    <button id="btn-tour-rounds" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
     <button id="round-diff-close" type="button" class="icon-btn" aria-label="关闭跨轮问题追踪"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </header>
   <div id="round-diff-scroll">
     <p id="round-diff-name"></p>
-    <p id="round-diff-note" class="sub">仅在本机比较已存记录。只有相同范围复核通过的问题才会标为已解决。</p>
+    <p id="round-diff-note" class="sub">仅比较两轮已存意见和证据。新一轮未列出的意见请回到原文确认。</p>
     <div id="round-diff-pair">
       <label>前轮<select id="round-diff-before" autofocus></select></label>
       <label>后轮<select id="round-diff-after"></select></label>
@@ -747,6 +906,7 @@
       <span class="office-mode"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>本机只读</span>
       <h2 id="office-file"></h2>
       <span id="office-version" class="hint"></span>
+      <button id="btn-tour-office" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
       <button id="office-close" type="button" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>关闭预览</button>
     </div>
     <p id="office-location" class="sub"></p>
@@ -797,9 +957,117 @@
     <button id="activity-switch" type="button" class="primary">保留选稿并查看</button>
   </div>
 </dialog>
+<dialog id="review-terms-dialog" aria-labelledby="terms-title" aria-describedby="terms-about">
+  <header class="dialog-head">
+    <h2 id="terms-title">审查词表</h2>
+    <button type="button" id="btn-tour-terms" class="plain tour-link tour-topic" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+    <button type="button" id="terms-close" class="icon-btn" aria-label="关闭审查词表" title="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <p id="terms-about" class="sub">AI 会结合上下文参考这些术语、缩写和变量名。保存后用于新审查，原轮补查沿用原词表。</p>
+  <div id="terms-tools">
+    <div id="terms-tabs" role="tablist" aria-label="词表适用范围">
+      <button type="button" id="terms-project" role="tab" aria-controls="terms-panel" aria-selected="true">当前项目</button>
+      <button type="button" id="terms-personal" role="tab" aria-controls="terms-panel" aria-selected="false" tabindex="-1">个人通用</button>
+    </div>
+    <div class="row" id="terms-files">
+      <button type="button" id="terms-template-csv" class="plain" title="下载 CSV 模板">CSV 模板</button>
+      <button type="button" id="terms-template-xlsx" class="plain" title="下载 XLSX 模板">XLSX 模板</button>
+      <button type="button" id="terms-import" class="tinted" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg>导入词表</button>
+    </div>
+  </div>
+  <section id="terms-panel" role="tabpanel" aria-labelledby="terms-project">
+    <p id="terms-scope" class="sub" dir="auto"></p>
+    <div id="terms-editor" hidden>
+      <div id="terms-entry">
+        <label id="terms-label" for="terms-input">新增词条</label>
+        <span class="hint" id="terms-rules">每行一个，区分大小写，每个最多 100 字符</span>
+        <textarea id="terms-input" rows="3" wrap="soft" aria-describedby="terms-rules" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="例如 IPRED、$THETA 或专业术语，请分行输入"></textarea>
+        <button type="button" id="terms-add" class="tinted">加入列表</button>
+        <button type="button" id="terms-cancel-edit" class="plain" hidden>取消编辑</button>
+      </div>
+      <div id="terms-toolbar">
+        <strong id="terms-count" aria-live="polite"></strong>
+        <input type="search" id="terms-search" aria-label="查找词条" placeholder="查找词条" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off">
+        <button type="button" id="terms-clear" class="plain" aria-haspopup="dialog">清空词表</button>
+      </div>
+      <div id="terms-list" role="list" aria-label="词条列表" tabindex="0"></div>
+      <div id="terms-pager" class="hint" hidden>
+        <span id="terms-page"></span>
+        <button type="button" id="terms-prev" class="plain">上一页</button>
+        <button type="button" id="terms-next" class="plain">下一页</button>
+      </div>
+    </div>
+  </section>
+  <footer>
+    <p id="terms-status" class="sub" role="status" aria-live="polite"></p>
+    <button type="button" id="terms-reload" hidden>重新读取</button>
+    <button type="button" id="terms-save" class="primary" disabled>保存词表</button>
+  </footer>
+</dialog>
+<dialog id="terms-import-dialog" aria-labelledby="terms-import-title" aria-describedby="terms-import-target">
+  <header class="dialog-head">
+    <h2 id="terms-import-title">导入词表</h2>
+    <button type="button" id="terms-import-close" class="icon-btn" aria-label="关闭词表导入"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <p id="terms-import-target" dir="auto"></p>
+  <section id="terms-import-body">
+    <div id="terms-source">
+      <button type="button" id="terms-pick" class="tinted" autofocus>选择词表文件</button>
+      <input id="terms-file" type="file" accept=".csv,.xlsx" hidden>
+      <span id="terms-file-name" class="sub" dir="auto">CSV 或 XLSX，最大 4 MiB</span>
+    </div>
+    <p class="sub" id="terms-import-help">文件仅在本机预览。请先核对目标词表，再选择文件。有效新词会追加到草稿，保存后生效。</p>
+    <div id="terms-options" hidden>
+      <label id="terms-charset">字符编码
+        <select id="terms-encoding">
+          <option value="auto">自动识别</option><option value="utf-8">UTF-8</option>
+          <option value="gb18030">GB18030 / GBK</option><option value="utf-16">UTF-16</option>
+        </select>
+      </label>
+      <label id="terms-worksheet">工作表<select id="terms-sheet"></select></label>
+      <label id="terms-column-label">词条列<select id="terms-column"></select></label>
+      <label id="terms-header-label"><input type="checkbox" id="terms-header">首行为表头</label>
+    </div>
+    <div id="terms-summary" aria-label="按处理结果筛选" hidden>
+      <button type="button" data-kind="all" aria-pressed="true">全部 <b>0</b></button>
+      <button type="button" data-kind="new" aria-pressed="false">新增 <b>0</b></button>
+      <button type="button" data-kind="existing" aria-pressed="false">已存在 <b>0</b></button>
+      <button type="button" data-kind="duplicate" aria-pressed="false">文件内重复 <b>0</b></button>
+      <button type="button" data-kind="invalid" aria-pressed="false">异常 <b>0</b></button>
+    </div>
+    <div id="terms-table" tabindex="0" hidden>
+      <table aria-label="原表行号和导入处理结果">
+        <thead><tr><th scope="col">原行号</th><th scope="col">词条</th><th scope="col">处理结果</th></tr></thead>
+        <tbody id="terms-rows"></tbody>
+      </table>
+      <p class="sub" id="terms-empty" hidden></p>
+    </div>
+    <div id="terms-import-pager" class="hint" hidden>
+      <span id="terms-import-page"></span>
+      <button type="button" id="terms-import-prev" class="plain">上一页</button>
+      <button type="button" id="terms-import-next" class="plain">下一页</button>
+    </div>
+  </section>
+  <footer>
+    <p id="terms-import-status" class="sub" role="status"></p>
+    <button type="button" id="terms-import-cancel">取消</button>
+    <button type="button" id="terms-merge" class="primary" disabled>加入草稿</button>
+  </footer>
+</dialog>
+<dialog id="terms-confirm" aria-labelledby="terms-confirm-title" aria-describedby="terms-confirm-description">
+  <h2 id="terms-confirm-title"></h2>
+  <p class="sub" id="terms-confirm-description"></p>
+  <div class="row end">
+    <button type="button" id="terms-stay" autofocus>取消</button>
+    <button type="button" id="terms-accept"></button>
+  </div>
+</dialog>
 <dialog id="new-project-dialog">
   <form id="new-project-form">
-    <h2>新建个人项目</h2>
+    <header class="dialog-head">
+      <h2>新建个人项目</h2>
+      <button type="button" id="btn-tour-project" class="plain tour-link tour-topic" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+    </header>
     <label for="new-project-name">项目名称</label>
     <input id="new-project-name" placeholder="例如，临床药理报告" required maxlength="100" autofocus>
     <label for="new-project-directory">工作目录（选填）</label>
@@ -816,6 +1084,7 @@
   <section id="settings-dialog">
     <header class="dialog-head">
       <h2 id="settings-title">模型设置</h2>
+      <button id="btn-diagnostics" type="button" class="plain" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>诊断日志</button>
       <button id="btn-tour-settings" class="plain tour-link" type="button" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg>使用引导</button>
       <button type="button" class="icon-btn" id="btn-close-settings" aria-label="关闭模型设置"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </header>
@@ -847,27 +1116,27 @@
           </div>
           <input id="cfg-model" type="text" placeholder="输入模型 ID，或从列表选择" autocomplete="off" spellcheck="false" maxlength="256">
           <select hidden id="cfg-catalog" aria-label="可用模型列表"></select>
-          <label class="profile-choice"><input type="checkbox" id="cfg-remember">记住此模型，密钥存入系统钥匙串</label>
         </div>
         <div id="cfg-saved" hidden>
           <h3 id="saved-title"></h3>
           <p id="saved-state"></p>
-          <button id="btn-same-api" type="button" class="tinted"><svg class="icon" aria-hidden="true"><use href="#i-add"/></svg>使用此 API 添加其他模型</button>
-          <p class="notice">每轮审查只使用一个模型。切换后，已完成的审查仍能按原模型查看。</p>
         </div>
+        <div id="cfg-thinking-row">
+          <label for="cfg-thinking" id="cfg-thinking-label">思考模式</label>
+          <span id="cfg-thinking-value" aria-live="polite">默认开启</span>
+          <input id="cfg-thinking" type="checkbox" role="switch" checked aria-describedby="cfg-thinking-help">
+          <p id="cfg-thinking-help" class="hint">强度随模型默认值，可能增加耗时和用量。原轮沿用原设置。</p>
+        </div>
+        <label class="profile-choice" id="cfg-remember-label"><input type="checkbox" id="cfg-remember">记住此模型，密钥存入系统钥匙串</label>
+        <button id="btn-same-api" type="button" class="tinted" hidden><svg class="icon" aria-hidden="true"><use href="#i-add"/></svg>使用此 API 添加其他模型</button>
         <details id="review-budget">
-          <summary>长稿与用量</summary>
-          <label for="cfg-call-limit">每份稿件的 AI 请求上限，含自动重试</label>
-          <select id="cfg-call-limit">
-            <option value="auto">自动（图文 PDF 96 次，其他 24 次）</option>
-            <option value="24">24 次</option>
-            <option value="96">96 次</option>
-            <option value="240">240 次</option>
-          </select>
-          <p class="hint">每批文字最多 12,000 字符或 100 个文本单元，另附相关前文。读图和文字共用上限。提高上限可能增加费用，达到上限后会标明未查范围。</p>
+          <summary>送审范围与用量</summary>
+          <p class="hint">每轮先在本机清点。确认后，主稿和对应佐证在所选范围内的全部可读文字、数值将发给选定模型。图文审查会发送当前 PDF 各页图像与已选文字。</p>
+          <p class="hint">按实际内容安排请求。长稿、读图和自动补查可能增加费用，审查期间可暂停。具体发送记录可在清单的「覆盖明细」中查看。</p>
         </details>
         <p class="hint" id="model-notice">验证可能发送一条简短测试消息并计费。连接测试不含稿件内容。</p>
         <p id="settings-error" class="message error" hidden role="alert"></p>
+        <button type="button" id="settings-trace" class="plain trace-entry" aria-haspopup="dialog" hidden></button>
         <div class="row end">
           <button type="button" id="btn-test-settings">测试连接</button>
           <button type="submit" id="btn-save-settings" class="primary">验证并使用</button>
@@ -879,6 +1148,7 @@
 <dialog id="recheck-overlay" hidden aria-labelledby="recheck-title">
   <header class="dialog-head">
     <h2 id="recheck-title">换模型复审</h2>
+    <button id="btn-tour-recheck" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
     <button type="button" class="icon-btn" id="btn-recheck-close" aria-label="关闭复审"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </header>
   <p id="recheck-file"></p>
@@ -888,14 +1158,52 @@
   <select id="recheck-model"></select>
   <p id="recheck-note" class="notice" aria-live="polite"></p>
   <p id="recheck-error" class="message error" hidden role="alert"></p>
+  <button type="button" id="recheck-trace" class="plain trace-entry" aria-haspopup="dialog" hidden></button>
   <div class="row end">
     <button type="button" id="btn-recheck-cancel">取消</button>
     <button type="button" id="btn-recheck-confirm" class="primary" aria-describedby="recheck-note">开始复审</button>
   </div>
 </dialog>
+<dialog id="diagnostics-dialog" aria-labelledby="diagnostics-title">
+  <header class="dialog-head">
+    <h2 id="diagnostics-title">诊断日志</h2>
+    <button id="btn-tour-diagnostics" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+    <button type="button" class="icon-btn" id="diagnostics-close" aria-label="关闭诊断日志" autofocus>
+      <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+    </button>
+  </header>
+  <div id="diagnostics-tools" class="row">
+    <select id="diagnostics-filter" aria-label="筛选日志">
+      <option value="all">全部操作</option>
+      <option value="failed">有异常的操作</option>
+      <option value="model">模型设置</option>
+      <option value="review">审查任务</option>
+      <option value="chat">查证对话</option>
+      <option value="review-terms">审查词表</option>
+    </select>
+    <button type="button" id="diagnostics-refresh">刷新</button>
+    <button type="button" id="diagnostics-all" hidden>全部记录</button>
+    <button type="button" id="diagnostics-copy" class="tinted" disabled>复制本次诊断</button>
+  </div>
+  <p id="diagnostics-status" role="status"></p>
+  <div id="diagnostics-board" hidden>
+    <nav id="diagnostics-list" aria-label="最近操作"></nav>
+    <select id="diagnostics-select" aria-label="选择一条操作"></select>
+    <section id="diagnostics-detail" tabindex="0" aria-label="本次操作详情"></section>
+  </div>
+  <div id="diagnostics-manual" hidden>
+    <label for="diagnostics-plain">本次诊断内容</label>
+    <textarea id="diagnostics-plain" readonly spellcheck="false"></textarea>
+  </div>
+  <footer class="hint">
+    <span id="diagnostics-storage"></span>
+    记录步骤、状态和耗时。密钥、文件名、路径、稿件和模型回复正文均已排除。
+  </footer>
+</dialog>
 <dialog id="skills-overlay" hidden aria-labelledby="skills-title">
   <header class="dialog-head">
     <h2 id="skills-title">审稿技能</h2>
+    <button id="btn-tour-skills" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
     <button type="button" class="icon-btn" id="btn-close-skills" aria-label="关闭审稿技能"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </header>
   <p id="skills-intro" class="sub"></p>
@@ -952,6 +1260,10 @@
 <script src="review-tracker.js"></script>
 <script src="activity.js"></script>
 <script src="onboarding.js"></script>
+<script src="review-chat.js"></script>
+<script src="inspection.js"></script>
+<script src="diagnostics.js"></script>
+<script src="review-terms.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

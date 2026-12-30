@@ -17,6 +17,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server.app import make_handler
+from server import adapters
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.exporter import SEVEN_COLUMNS
 from server.orchestrator import Orchestrator
 from server.results import ResultService
@@ -109,7 +112,8 @@ def verify_downloads(send, base, result):
         assert headers.get_filename() == "review." + fmt
         assert int(headers["X-Papercheck-Count"]) == len(expected)
         if fmt == "docx":
-            table = Document(BytesIO(data)).tables[-1]
+            tables = Document(BytesIO(data)).tables
+            table, = [t for t in tables if [c.text for c in t.rows[0].cells] == list(SEVEN_COLUMNS)]
             rows = [[cell.text for cell in row.cells] for row in table.rows]
         else:
             workbook = load_workbook(BytesIO(data), read_only=True)
@@ -120,16 +124,31 @@ def verify_downloads(send, base, result):
         assert [(r[0], r[4]) for r in rows[1:]] == expected
 
 
-def test_upload_review_evidence_same_name_revision_and_exports(request_local):
+def test_upload_review_evidence_same_name_revision_and_exports(request_local,monkeypatch):
     send = request_local
-    base, result = review(send, "本次复核通过。。", "r1")
+    monkeypatch.setattr(adapters,"_profiles",{})
+    model = fixed.profile()
+    calls = []
+    def complete(gateway,config,payload):
+        assert config == model
+        packet = fixed.read_packet(payload)
+        calls.append(packet["targets"][0]["kind"])
+        if len(calls) == 1:
+            first = packet["units"][0]
+            assert first["text"]=="本次复核通过。。"
+            item = {"targetId":first["id"],"category":"标点","severity":"Error","minTier":"standard",
+                    "source":{"id":first["id"],"quote":"。。"},"related":[],"reason":"连续句号。"}
+            return fixed.reply(packet,issues=[first["id"]],findings=[item])
+        return fixed.reply(packet)
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",complete)
+    base, result = review(send, "本次复核通过。。", "r1",model)
     error = next(f for f in result["findings"] if f["category"] == "标点")
     assert error["severity"] == "Error" and "。。" in error["source"]["excerpt"]
     query = {"projectId": PROJECT, "documentVersion": result["documentVersion"],
              "resultId": result["resultId"], "findingId": error["id"]}
     verify_downloads(send, base, result)
 
-    clean_base, clean = review(send, "本次复核通过。", "r2")
+    clean_base, clean = review(send, "本次复核通过。", "r2",model)
     assert clean["findings"] == []
     verify_downloads(send, clean_base, clean)
     assert clean["documentVersion"] != result["documentVersion"]
@@ -142,6 +161,7 @@ def test_upload_review_evidence_same_name_revision_and_exports(request_local):
     assert ref["documentVersion"] == result["documentVersion"]
     bad = dict(query, documentVersion=clean["documentVersion"])
     send(base + "/evidence?" + urlencode(bad), expect=400)
+    assert calls==["main","synthesis","main","synthesis"]
 
 
 def test_same_origin_and_unavailable_session(request_local):
@@ -151,7 +171,8 @@ def test_same_origin_and_unavailable_session(request_local):
     assert rejected["error"]["code"] == "origin_denied"
     send("/api/health", headers={"Sec-Fetch-Site": "cross-site"}, expect=403)
     assert send("/api/health")["status"] == "ok"
-    upload(send, "合成文本。", "expired", "session-expired", expect=400)
+    for config in ("","rules-only","session-expired"):
+        upload(send, "合成文本。", "expired", config,expect=400)
     assert send(f"/api/projects/{PROJECT}/history")["history"] == []
 
 
@@ -178,11 +199,14 @@ def test_server_session_calls_only_loopback_and_keeps_secret_in_memory(request_l
                 self.end_headers()
                 self.wfile.write(response)
                 return
-            units = json.loads(messages[1]["content"])["units"]
-            calls.append((self.path, self.headers.get("Authorization"), request["model"], units))
-            item = {"category": "词语误用", "source": {"id": units[0]["id"], "quote": "代谢样本"},
-                    "related": [], "reason": "该处术语可能与所述采集对象不一致，请核实。"}
-            content = json.dumps({"findings": [item]}, ensure_ascii=False)
+            packet = json.loads(messages[1]["content"])
+            units, target = packet["units"], packet["targets"][0]
+            calls.append((self.path,self.headers.get("Authorization"),request["model"],units,target["kind"]))
+            item = {"targetId":target["id"],"category":"词语误用","severity":"Warning","minTier":"standard",
+                    "source":{"id":units[0]["id"],"quote":"代谢样本"},
+                    "related":[], "reason":"该处术语可能与所述采集对象不一致，请核实。"}
+            response_data = fixed.answer(packet,issues=[target["id"]],findings=[item]) if target["kind"]=="main" else fixed.answer(packet)
+            content = json.dumps(response_data, ensure_ascii=False)
             response = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(response)))
@@ -200,7 +224,7 @@ def test_server_session_calls_only_loopback_and_keeps_secret_in_memory(request_l
                    for row in result["findings"])
         verify_downloads(send, base, result)
         send(f"{base}/results/{result['resultId']}?projectId={PROJECT}&tier=strict")
-        assert len(calls) == 1
+        assert [c[-1] for c in calls] == ["main","synthesis"]
         assert calls[0][:3] == ("/v1/chat/completions", "Bearer " + SECRET, "demo")
         assert "代谢样本" in str(calls[0][3]) and NAME not in str(calls[0][3])
     captured = capsys.readouterr()

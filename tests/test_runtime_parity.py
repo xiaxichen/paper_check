@@ -106,7 +106,8 @@ def test_decline_nonmatching_snapshot_before_parse_or_inference(tmp_path,monkeyp
     store=Store(tmp_path/"store")
     svc=SnapshotService(store)
     svc.create_project("local")
-    task,_=svc.create_review("local","one",str(path))
+    from chat_review_fixture import profile
+    task,_=svc.create_review("local","one",str(path),profile())
     snap=Path(task["snapshotPath"])
     snap.chmod(0o600)
     snap.write_bytes(b"test changed file")

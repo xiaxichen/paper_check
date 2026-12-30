@@ -10,7 +10,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters
-from server.ai import build_units, semantic
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.ai.chapters import Assignment, ChapterReview, fingerprint
 from server.models import ApiError
 from server.orchestrator import Orchestrator
@@ -142,24 +143,31 @@ def workspace(tmp_path,model_id,count=0):
 
 
 def test_long_model_review_fan_in_and_repair(tmp_path,monkeypatch):
-    model=adapters.register_session_model("http://localhost:45111/v1","model","")
+    model=fixed.profile()
     task, orch,service = workspace(tmp_path,model,230)
     counts=Counter()
     def complete(self, config, payload):
         assert model==config
-        data=json.loads(payload["messages"][1]["content"])
-        key=data["units"][0]["id"]
+        data=fixed.read_packet(payload)
+        first=data["targets"][0]
+        key=first["id"]
         counts[key]+=1
-        if key=="U101" and counts[key]==1:
+        if key=="U65" and counts[key]==1:
             raise adapters.ModelRequestError("模型服务返回 HTTP 503。")
-        return {"content":'{"findings":[]}'}
+        if key=="U129":
+            return fixed.scripted(data,[fixed.issue("错字","数据采集频律","第 131 号巡查站")])
+        if first["kind"]=="synthesis" and sum(v for k,v in counts.items() if k.startswith("S"))==1:
+            return fixed.scripted(data,[fixed.issue("前后矛盾","最终纳入 118 台设备","最终纳入 108 台设备",
+                                                   reason="两处分别写为 118 台、108 台。")])
+        return fixed.reply(data)
     monkeypatch.setattr(adapters.LocalModelGateway,"complete",complete)
     t=orch.start_review("local",task["taskId"])
-    assert t["status"]=="completed"
-    assert counts=={"U1":1,"U101":2,"U201":1}
-    assert t["coverage"]["modelReview"]["calls"]==4
-    assert t["coverage"]["chapterReview"]["semantic"]["completed"]==3
-    assert t["coverage"]["chapterReview"]["text"]["total"]>=3
+    assert t["status"]=="completed",t.get("failureReason")
+    assert {k:v for k,v in counts.items() if k.startswith("U")}=={"U1":1,"U65":2,"U129":1,"U193":1}
+    assert t["coverage"]["modelReview"]["calls"]==sum(counts.values())
+    assert t["coverage"]["chapterReview"]["semantic"]["completed"]==sum(counts.values())-1
+    assert set(t["coverage"]["chapterReview"])=={"semantic"}
+    assert t["coverage"]["fullReview"]["groups"]["main"]["confirmed"]==234
     assert any("频律" in r["source"]["excerpt"] for r in t["findings"])
     assert sum("108" in r["reason"] and "118" in r["reason"] for r in t["findings"])==1
     assert len(list(service.store.results_dir("local").glob("*.json")))==1
@@ -167,7 +175,7 @@ def test_long_model_review_fan_in_and_repair(tmp_path,monkeypatch):
 
 
 def test_all_requests_failed_retry_preserves_snapshot_and_old_task(tmp_path,monkeypatch):
-    model=adapters.register_session_model("http://localhost:45111/v1","model","")
+    model=fixed.profile()
     task,orch,service=workspace(tmp_path,model)
     calls=[]
     def offline(self, config, payload):
@@ -178,57 +186,60 @@ def test_all_requests_failed_retry_preserves_snapshot_and_old_task(tmp_path,monk
     assert failed["status"]=="failed" and not failed.get("resultId")
     assert len(calls)==3 and "503" in failed["failureReason"]
     summary = orch.get_progress("local",task["taskId"])["executionSummary"]
-    assert summary == {"completed":9,"total":10,"failed":1,"pending":0}
+    assert summary == {"completed":0,"total":1,"failed":1,"pending":0}
     assert service.get_doc_history("local")[0]["failureReason"]==failed["failureReason"]
-    retry,created=service.retry_review("local",task["taskId"],"second","rules-only")
+    with pytest.raises(ApiError):
+        service.retry_review("local",task["taskId"],"unapproved","rules-only")
+    retry,created=service.retry_review("local",task["taskId"],"second",model)
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",fixed.clear)
     assert created and retry["sourceSha256"]==task["sourceSha256"]
     assert retry["documentVersion"]!=task["documentVersion"]
     done=orch.start_review("local",retry["taskId"])
     assert done["status"]=="completed" and len(calls)==3
     assert [r["status"] for r in service.get_doc_history("local")]==["failed","completed"]
     with pytest.raises(ApiError):
-        service.retry_review("local",retry["taskId"],"third","rules-only")
+        service.retry_review("local",retry["taskId"],"third",model)
     with pytest.raises(ApiError):
-        service.retry_review("local","unknown","third","rules-only")
+        service.retry_review("local","unknown","third",model)
 
 
 def test_resume_requires_same_destination_after_credentials_change(tmp_path,monkeypatch):
-    model=adapters.register_session_model("http://localhost:45111/v1","model","")
+    model=fixed.profile()
     task,orch,service=workspace(tmp_path,model)
     task["status"]="interrupted"
     task["interruptedAtPhase"]="indexing"
     service.store.replace_task("local",task)
     adapters._profiles.pop(model)
-    other=adapters.register_session_model("http://localhost:45112/v1","model","")
+    other=fixed.profile("http://localhost:45112/v1")
     calls=[]
     def complete(self, config, payload):
         calls.append(config)
-        return {"content":'{"findings":[]}'}
+        return fixed.reply(fixed.read_packet(payload))
     monkeypatch.setattr(adapters.LocalModelGateway,"complete",complete)
     for bad in (None,other,"rules-only"):
         with pytest.raises(ApiError,match="原有"):
             orch.resume_review("local",task["taskId"],bad)
     assert not calls
-    restored=adapters.register_session_model("http://localhost:45111/v1","model","")
+    restored=fixed.profile()
     t=orch.resume_review("local",task["taskId"],restored)
     assert t["taskId"]==task["taskId"] and t["documentVersion"]==task["documentVersion"]
-    assert t["status"]=="completed" and calls==[restored]
+    assert t["status"]=="completed" and calls==[restored,restored]
 
 
 def test_pause_while_model_running_waits_for_receipt_then_resumes_once(tmp_path,monkeypatch):
     monkeypatch.setenv("PAPERCHECK_PARALLELISM","1")
-    model=adapters.register_session_model("http://localhost:45111/v1","pause-test","")
+    model=fixed.profile(name="pause-test")
     task,orch,service=workspace(tmp_path,model,211)
     entered=threading.Event()
     released=threading.Event()
     calls=[]
     def complete(self,config,payload):
-        data=json.loads(payload["messages"][1]["content"])
-        calls.append(data["units"][0]["id"])
+        data=fixed.read_packet(payload)
+        calls.append(data["targets"][0]["id"])
         if len(calls)==1:
             entered.set()
             assert released.wait(8)
-        return {"content":'{"findings":[]}'}
+        return fixed.reply(data)
     monkeypatch.setattr(adapters.LocalModelGateway,"complete",complete)
     result=[]
     t=threading.Thread(target=lambda: result.append(orch.start_review("local",task["taskId"])))
@@ -250,13 +261,14 @@ def test_pause_while_model_running_waits_for_receipt_then_resumes_once(tmp_path,
     assert not result[0].get("resultId")
     assert not list(service.store.results_dir("local").glob("*.json"))
     history=service.get_doc_history("local")[0]
-    assert history["coverage"]["completedUnits"]==9 and history["requestId"]=="once"
+    assert history["coverage"]["completedUnits"]==0 and history["requestId"]=="once"
     with pytest.raises(ApiError):
         orch.request_interrupt("local",task["taskId"])
     again=Orchestrator(Store(service.store.root))
     done=again.resume_review("local",task["taskId"])
     assert done["status"]=="completed"
-    assert calls==["U1","U101","U201"]
-    assert done["coverage"]["chapterReview"]["semantic"]["reused"]==1
+    assert [c for c in calls if c.startswith("U")]==["U1","U65","U129","U193"]
+    assert len(set(calls))==len(calls) and any(c.startswith("S") for c in calls)
+    assert done["coverage"]["fullReview"]["items"][0]["attempts"]==1
     assert sum(e["eventType"]=="results_finalized" for e in done["events"])==1
     assert len(list(service.store.results_dir("local").glob("*.json")))==1

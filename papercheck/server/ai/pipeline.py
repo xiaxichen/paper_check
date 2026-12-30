@@ -1,4 +1,4 @@
-"""Connect the immutable parse index to document-wide rules and evidence review."""
+"""Connect the immutable parse index to model input and exact evidence locations."""
 
 from __future__ import annotations
 
@@ -7,28 +7,32 @@ from pathlib import Path
 import re
 
 from ..locator import (
-    LOCATOR_FIGURE, LOCATOR_FOOTNOTE, LOCATOR_PAGE_LINE,
+    LOCATOR_APPENDIX, LOCATOR_FIGURE, LOCATOR_FOOTNOTE, LOCATOR_PAGE_LINE,
     LOCATOR_SECTION_PARA, LOCATOR_TABLE_CELL, LOCATOR_TABLE_REGION,
     LocatorQuery, build_locator_from_docx, build_locator_from_pdf, save_locator_index,
 )
 from ..store import read_json
 from ..caption_role import DISPLAY_CODE, styled_caption
 from ..position import format_location
-from .ai10_ppk import identify_report_type
-from .ai11_pbpk import _ratio_columns
-from .ai12_guideline import GAP_DEFINITIONS
-from .review_skills import expand_receipts, extend_receipt, summarize
-from . import (
-    CheckResult, FigureChecker, GuidelineGapChecker, LogicChecker, NumericChecker,
-    PBPKChecker, PPKChecker, ParsedTable, StructureChecker, TextChecker, aggregate_review,
-)
+from .ai07_review import aggregate_review
+from dataclasses import dataclass, field
 from .units import (
     DocumentText, KIND_FIGURE_CAPTION, KIND_FOOTNOTE, KIND_HEADING, KIND_PARAGRAPH, KIND_TABLE_CAPTION,
     KIND_TABLE_ROW, PAUSE_PUNCT, TextUnit, _assign_sections, _classify_block,
 )
 
-# Each direction runs once on the same ordered units, including cross-page context.
-DIRECTIONS = ("AI02", "AI03", "AI04", "AI05", "AI06", "AI10", "AI11", "AI12", "AI13")
+@dataclass
+class ParsedTable:
+    caption: str
+    page: int
+    unit_id: str
+    header: list[str]
+    rows: list[list[str]]
+    source_table_no: int
+    merged_cells: set[tuple[int, int]]
+    scope_title: str
+    printed_label: str
+    cell_ids: dict[tuple[int, int], str] = field(default_factory=dict)
 
 
 def _unit(anchor, page, line, *, text=None, kind=None):
@@ -46,6 +50,60 @@ def _unit(anchor, page, line, *, text=None, kind=None):
             # when attributing subsequent paragraphs to a section.
             kind = KIND_HEADING
     return TextUnit(anchor.locationId, page, line, line, kind, text, (text,))
+
+
+def _figure_text(loc, page, line):
+    """Keep each physical label distinct from its caption and neighbouring prose."""
+    unit = _unit(loc, page, line, kind=KIND_PARAGRAPH)
+    unit.figure_label = loc.figureLabel or (str(loc.figureNo) if loc.figureNo else "")
+    unit.figure_axis = loc.axis or ""
+    unit.figure_source = loc.source or "text"
+    return unit
+
+
+def _visual_gaps(data, fmt, send_images):
+    """State the reading limitation only. An attached PDF is tracked by its own page receipts."""
+    if send_images:
+        return []
+    gaps, seen, occurrences = [], set(), Counter()
+    if fmt == "pdf":
+        from ..pdfvision import plan_pages
+        # Reuse only physical regions. Plans also contain layout-only hints
+        # for captions, directories, repeated furniture and table continuations.
+        # None of those labels alone establishes a separate figure.
+        pages = {p["pageNo"]:p for p in data.get("pages", ())}
+        groups = []
+        for part in plan_pages(data):
+            page = part["page"]
+            observed = list(pages[page].get("figures", ()))
+            for region in part["regions"]:
+                if region["kind"] == "figure":
+                    observed.append({"figureLabel":region["label"],"visual":{"bbox":region["bbox"]}})
+            groups.append((page, observed))
+    else:
+        groups = [(None, data.get("figures", ()))]
+    for page, figures in groups:
+        for figure in figures:
+            visual = figure.get("visual") or {}
+            box = visual.get("bbox")
+            # A caption or a list of figures alone does not prove that a chart is present.
+            if not box and not (fmt == "docx" and visual.get("status") == "restricted"):
+                continue
+            para = visual.get("paragraphNo") or figure.get("paragraphNo")
+            label = figure.get("figureLabel") or ""
+            physical = (page, para, tuple(round(box[k], 2) for k in ("x0","y0","x1","y1")) if box else label)
+            if physical in seen:
+                continue
+            seen.add(physical)
+            location = f"第 {page} 页" if page else f"第 {para} 段"
+            location += f" · 图 {label}" if label else " · 图形区域"
+            occurrences[location] += 1
+            if occurrences[location] > 1:
+                location += f" · 第 {occurrences[location]} 处"
+            reason = visual.get("detail") if visual.get("status") == "restricted" else ""
+            reason = ((reason + "。") if reason else "") + "本轮仅送审可读文字，原图线条和空间关系尚待核对。"
+            gaps.append({"location":location, "reason":reason})
+    return gaps
 
 
 def _inside(line, table):
@@ -75,7 +133,7 @@ def _pdf_lines(data, index, spans=None):
     """Keep the original physical line numbers. Replace table fragments with rows."""
     by_page = defaultdict(list)
     for loc in index.units:
-        if loc.kind == LOCATOR_PAGE_LINE and loc.zone != "figure" and loc.excerpt.strip():
+        if loc.kind == LOCATOR_PAGE_LINE and loc.excerpt.strip():
             by_page[loc.pageNo].append(loc)
     edges = Counter((u.zone, u.excerpt) for u in index.units
                     if u.kind == LOCATOR_PAGE_LINE and u.zone in ("header", "footer"))
@@ -87,6 +145,10 @@ def _pdf_lines(data, index, spans=None):
         lines = sorted(by_page[num], key=lambda loc: loc.lineNo)
         prev = None
         for loc in lines:
+            if loc.zone == "figure":
+                units.append(_figure_text(loc, num, loc.lineNo))
+                prev = None
+                continue
             if loc.zone in ("header", "footer") and (
                 edges[loc.zone, loc.excerpt] > 1 or
                 re.fullmatch(r"\s*(?:第\s*)?\d+\s*(?:页|/\s*\d+)?\s*", loc.excerpt)
@@ -140,11 +202,25 @@ def _docx_paragraphs(data, index):
     caption_rows = {t.get("captionParagraphNo") for t in data.get("tables",[])
                     if t.get("captionParagraphNo") and t.get("caption")}
     positions = {s["sectionNo"]: s["paragraphRange"][0] for s in data["sections"]}
+    full = data.get("coverage", {}).get("visibleTextOnly") is True
+    nonblank = {p["paragraphNo"] for p in data.get("paragraphs", []) if p.get("text", "").strip()}
+    covered = {positions[sec["sectionNo"]] for sec in data["sections"] if sec["level"]}
+    covered.update(loc.paragraphNo for loc in index.units
+                   if loc.kind in (LOCATOR_SECTION_PARA, LOCATOR_FIGURE)
+                   and loc.zone != "figure" and loc.paragraphNo and loc.excerpt.strip())
     units = []
     for loc in index.units:
-        if loc.kind not in (LOCATOR_SECTION_PARA, LOCATOR_FIGURE, LOCATOR_FOOTNOTE):
+        if loc.kind == LOCATOR_APPENDIX:
+            if not full or loc.paragraphNo in covered:
+                continue
+            covered.add(loc.paragraphNo)
+        elif loc.kind not in (LOCATOR_SECTION_PARA, LOCATOR_FIGURE, LOCATOR_FOOTNOTE):
             continue
-        if loc.zone == "figure" or not loc.excerpt.strip():
+        if not loc.excerpt.strip():
+            continue
+        if loc.zone == "figure":
+            if full and loc.kind == LOCATOR_FIGURE and loc.paragraphNo:
+                units.append(_figure_text(loc, loc.sectionNo or 1, loc.paragraphNo))
             continue
         kind = KIND_FOOTNOTE if loc.kind == LOCATOR_FOOTNOTE else None
         line = loc.paragraphNo
@@ -158,13 +234,20 @@ def _docx_paragraphs(data, index):
             if not section["level"]:
                 continue
             line = positions[loc.sectionNo]
+            if full and line not in nonblank:
+                continue  # A blank or hidden heading can have a synthetic display label.
             kind = KIND_HEADING
-        units.append(_unit(loc, loc.sectionNo or 1, line or 1, kind=kind))
+        unit = _unit(loc, loc.sectionNo or 1, line or 1, kind=kind)
+        # DOCX has a real heading map. A short paragraph (e.g. a variable
+        # name) must not become the section label for subsequent citations.
+        if unit.kind == KIND_HEADING and kind != KIND_HEADING:
+            unit.kind = KIND_PARAGRAPH
+        units.append(unit)
     return units
 
 
 def _add_tables(data, index, units, positions):
-    """Run sums on structured cells and retain rows for logical/clinical checks."""
+    """Index every readable row and its physical cells, without interpreting values."""
     parsed = []
     by_cell = defaultdict(list)
     regions = {}
@@ -244,6 +327,9 @@ class ReviewPipeline:
         if (not data or data.get("documentVersion") != version
                 or data.get("snapshotSha256") != task["sourceSha256"]):
             raise ValueError("解析索引与本轮快照不一致")
+        if (task["format"] == "docx" and task.get("fullReview") is True
+                and data.get("coverage", {}).get("visibleTextOnly") is not True):
+            raise ValueError("本轮需要按确认范围重新建立正文索引")
         if task["format"] == "docx" and any("mergedCells" not in t for t in data["tables"]):
             # An unfinished older review can lack physical cell information.
             # Fill it in memory from the same immutable document only.
@@ -269,30 +355,24 @@ class ReviewPipeline:
             index.coverage["fixedPreviewPageCount"] = pages
             units, positions = _docx_paragraphs(data, index), {}
         self.snapshot = Path(task["snapshotPath"])
-        figures = [f for p in data.get("pages",[]) for f in p.get("figures",[])]
-        if index.format == "docx":
-            figures = data.get("figures",[])
-        self.chart_scales = {
-            str(f.get("figureLabel") or f.get("figureNo")):f["visual"]["scale"]
-            for f in figures if (f.get("visual") or {}).get("scale")
-        }
+        self.visual_gaps = _visual_gaps(data, index.format, task.get("pdfVision") is True)
         self.tables = _add_tables(data, index, units, positions)
         self.table_positions = positions
-        self.row_cells = defaultdict(list)
-        self.ratio_columns = {}
-        for table in self.tables:
-            if columns := _ratio_columns(table.header):
-                self.ratio_columns[table.page, table.source_table_no] = columns["ratio"]
-        for loc in index.units:
-            if loc.kind == LOCATOR_TABLE_CELL:
-                self.row_cells[loc.pageNo, loc.tableNo, loc.row].append(loc)
         # A native footnote on a caption follows the table it qualifies.
         units.sort(key=lambda u: (u.page, u.line_start, u.kind == KIND_FOOTNOTE))
         self.doc = DocumentText(units=units, page_count=data["totalPageCount"])
         self.input_limited = any(cov.get("restrictedPages") or cov.get("restrictedUnits") or
                                  cov.get("restricted") or cov.get("restrictedPageCount")
                                  for cov in (index.coverage, task.get("coverage", {})))
+        from ..review_terms import review_vocabulary
+        from .language import prepare_language
+        styles = {p["paragraphNo"]:p.get("style","") for p in data.get("paragraphs",()) if p.get("paragraphNo")}
+        prepare_language(self.doc, review_vocabulary(store, task), styles)
         _assign_sections(self.doc)
+        phrases = {u.text[a:b] for u in units for a,b in u.term_ranges}
+        task["coverage"]["languageReview"] = {
+            "matchedTerms":len(phrases), "configuredTerms":task.get("termCount",0),
+        }
         if task["format"] == "pdf":
             uncertain = {u.text for u in units if u.kind == KIND_HEADING
                          and re.match(r"^\d{3}\s+",u.text)
@@ -300,7 +380,7 @@ class ReviewPipeline:
             for u in units:
                 if u.section in uncertain:
                     u.section = re.sub(r"^\d+\s+", "", u.section)
-        self.prose = {u.unit_id: u for u in units if u.kind == KIND_PARAGRAPH}
+        self.prose = {u.unit_id: u for u in units if u.kind == KIND_PARAGRAPH and not hasattr(u, "figure_source")}
         self.page_paragraphs = {}
         counts = Counter()
         for u in self.prose.values():
@@ -312,66 +392,10 @@ class ReviewPipeline:
         self.query = LocatorQuery(index)
         self.section_titles = {section["sectionNo"]:section.get("heading","").strip()
                                for section in data.get("sections",[]) if section.get("level")}
-        self.discipline = identify_report_type(self.doc)
-        kind = self.discipline.report_types[0] if self.discipline.report_types else "general"
-        label = {"mixed":"PPK 与 PBPK 联合审查","ppk":"群体药代动力学（PPK）",
-                 "pbpk":"生理药代动力学（PBPK）","clinical":"临床试验与临床药理",
-                 "general":"通用报告"}[kind]
-        task["coverage"]["discipline"] = {
-            "kind":kind,"label":label,
-            "assignments":[{"section":s.section, "page":s.page, "locationId":s.unit_id,
-                            "skills":s.skills,"evidence":s.evidence}
-                           for s in self.discipline.skill_assignments],
-        }
         if task["format"] == "pdf" and task.get("pdfVision") is True:
             from .pdf_review import PDFReview
             self.vision = PDFReview(self, task, data)
         save_locator_index(store, project, index)
-
-    def run(self, direction, previous):
-        return extend_receipt(self, direction, self._base_check(direction, previous))
-
-    def _base_check(self, direction, previous):
-        if direction == "AI02" and self.dispatcher is not None:
-            from .chapters import run_text_chapters
-            return run_text_chapters(self.doc, self.dispatcher).to_dict()
-        if direction == "AI12":
-            return GuidelineGapChecker(report_types=tuple(self.discipline.report_types)).check(self.doc).to_dict()
-        if direction == "AI10":
-            return PPKChecker(tables=self.tables).check(self.doc).to_dict()
-        if direction == "AI13":
-            from .table_reuse import check_table_reuse
-            from .figure_reuse import check_figure_reuse
-            table = check_table_reuse(self.doc, self.tables)
-            figures = check_figure_reuse(self.doc, self.query.index, self.snapshot)
-            table.findings.extend(figures.findings)
-            table.restricted_gaps.extend(figures.restricted_gaps)
-            table.notes.extend(figures.notes)
-            return table.to_dict()
-        if direction == "AI06":
-            previous_num = previous.get("AI04", {})
-            numeric = CheckResult("AI04", findings=previous_num.get("findings", []))
-            checker = LogicChecker(upstream_ai04_findings=numeric, tables=self.tables or None,
-                                   upstream_ai05_notes=previous.get("AI05", {}).get("notes", []))
-        elif direction == "AI04":
-            checker = NumericChecker(tables=self.tables or None)
-        elif direction == "AI05":
-            from .figure_reuse import check_chart_turns
-            checked = FigureChecker(index_json_path=str(self.path)).check(self.doc)
-            visual = check_chart_turns(self.doc, self.query.index, self.snapshot, checked.findings,
-                                       self.chart_scales)
-            for note in visual.notes:
-                if "已定位单系列" in note:
-                    label = note.split(" 已定位", 1)[0]
-                    checked.notes = [x for x in checked.notes if not x.startswith(f"图形核查受限：{label}（")]
-            checked.notes.extend(visual.notes)
-            checked.findings.extend(visual.findings)
-            checked.restricted_gaps.extend(visual.restricted_gaps)
-            return checked.to_dict()
-        else:
-            checker = {"AI02": TextChecker, "AI03": StructureChecker,
-                       "AI11": PBPKChecker}[direction]()
-        return checker.check(self.doc).to_dict()
 
     def _attach_location(self, source):
         original = source.get("unitId") or source.get("locationId", "")
@@ -385,18 +409,9 @@ class ReviewPipeline:
             return
         paragraph = self.prose.get(original)
         if paragraph and original in self.line_spans:
-            # Numeric and spelling rules provide offsets within the entire
-            # joined paragraph. Highlight the line containing the cited token.
+            # Map an exact quote in a joined paragraph back to its physical line.
             offset = source.get("offset")
             quote = source.get("excerpt", "")
-            if offset is None and (value := re.search(r"=\s*(-?\d[\d,]*(?:\.\d+)?)",source.get("note",""))):
-                # A wrapped paragraph can contain several numbers. The
-                # checker names the specific value being disputed in note.
-                matches = [number.start() for number in re.finditer(
-                    r"(?<![\d.])-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.])",paragraph.text)
-                    if number.group().replace(",","") == value[1].replace(",","")]
-                if len(matches) == 1:
-                    offset = matches[0]
             if offset is None and quote and paragraph.text.count(quote) == 1:
                 offset = paragraph.text.index(quote)
             if isinstance(offset, int) and 0 <= offset < len(paragraph.text):
@@ -407,21 +422,8 @@ class ReviewPipeline:
                     source["paragraphUnitId"] = original
                     if "offset" in source:
                         source["offset"] -= start
-        # AI06 describes a table counterexample as a series. Locate its unique
-        # matching source row, rather than assigning the page of the conclusion.
-        if not loc and source.get("note", "").startswith("反例系列="):
-            series = source["note"].split("=", 1)[1]
-            values = re.findall(r"\d+(?:\.\d+)?", source["excerpt"].replace(",", ""))
-            matches = [unit for unit in self.doc.units if unit.kind == KIND_TABLE_ROW
-                       and unit.text.split("  ")[0] == series
-                       and all(v in unit.text.replace(",", "") for v in values[1::2])]
-            if len(matches) == 1:
-                loc = self.query.index.get_unit(matches[0].unit_id)
-                source.update(unitId=loc.locationId, excerpt=matches[0].text)
         if not loc:
             return
-        if loc.kind == LOCATOR_TABLE_CELL and source.get("locator") != "table_cell":
-            loc = self._evidence_cell(loc, source)
         source["locationId"] = loc.locationId
         if loc.preview:
             source["preview"] = dict(loc.preview)
@@ -471,67 +473,15 @@ class ReviewPipeline:
             source["footnoteNo"] = loc.footnoteNo
         source["positionText"] = format_location(source)
 
-    def _evidence_cell(self, loc, source):
-        """Resolve a row-based finding to its value cell where unambiguous."""
-        cells = self.row_cells[loc.pageNo, loc.tableNo, loc.row]
-        note = source.get("note", "")
-        if loc.col == 0 and re.search(r"(?:场景|情景)\s*S\d+|^正文[：:]",note,re.I):
-            statuses = [cell for cell in cells if cell.col and
-                        re.fullmatch(r"(?:已)?(?:未执行|完成|执行|未通过|不通过|通过|failed|passed)",
-                                     cell.excerpt.strip(),re.I)]
-            if len(statuses)==1:
-                return statuses[0]
-        if note.startswith("反例系列="):
-            return cells[-1]
-        if note == "比值定义" or note.startswith("比值="):
-            # 比值可能恰好等于区间下限或预测值，须按同表表头选列。
-            ratio_col = self.ratio_columns.get((loc.pageNo or loc.sectionNo, loc.tableNo))
-            if ratio_col is not None:
-                return next((cell for cell in cells if cell.col == ratio_col), loc)
-        if note.startswith("触发原文："):
-            definition = next((gap for gap in GAP_DEFINITIONS
-                               if note == f"触发原文：{gap.name}"), None)
-            if definition:
-                triggers = [c for c in cells if definition.trigger_re.search(c.excerpt)]
-                if len(triggers) == 1 and triggers[0] != loc:
-                    return triggers[0]
-        # Numeric and clinical checkers put the quoted value in the note.
-        value = re.search(r"=\s*(-?\d[\d,]*(?:\.\d+)?)", note)
-        if value:
-            target = float(value.group(1).replace(",", ""))
-            matches = []
-            for cell in cells:
-                number = re.match(r"-?\d+(?:\.\d+)?(?![.\d]|\s*[-—–~～至])", cell.excerpt.replace(",", ""))
-                if number and float(number.group()) == target:
-                    matches.append(cell)
-            if len(matches) == 1:
-                return matches[0]
-        if re.search(r"\bBLO?Q\b|低于定量下限", loc.excerpt, re.I):
-            counts = [c for c in cells if re.fullmatch(r"\d[\d,]*\s*条?", c.excerpt)]
-            if len(counts) == 1:
-                return counts[0]
-        return loc
-
     def aggregate(self, results, coverage):
-        results = expand_receipts(results)
+        """Project the AI's actual references; never alter its meaning or severity."""
+        if any(item.get("direction") != "semantic" for item in results):
+            raise ValueError("检测到不同版本的审查记录，请保留原轮并重新审查。")
         if self.materials:
-            results.append(self.materials.local.to_dict())
-            from .material_gaps import reconcile
-            results = reconcile(self.materials, results)
             self.materials.restore_anchors(results)
             coverage["materials"] = self.materials.stats
-        if self.vision:
-            self.vision.reconcile_local_gaps(results)
         for result in results:
             for finding in result.get("findings", []):
-                if self.query.index.format == "docx":
-                    # Rules use page as the logical section for structural DOCX.
-                    def section_label(match):
-                        title = self.section_titles.get(int(match[1]))
-                        return f"「{title}」" if title else "本稿"
-                    finding["reason"] = re.sub(r"第 (\d+) 页",section_label,finding["reason"])
                 for source in [finding["source"], *finding.get("related", [])]:
                     self._attach_location(source)
-        summary = aggregate_review(results, coverage=coverage, locator_query=self.query)
-        summary["coverage"]["reviewSkills"] = summarize(results, summary["coverage"])
-        return summary
+        return aggregate_review(results, coverage=coverage, locator_query=self.query)

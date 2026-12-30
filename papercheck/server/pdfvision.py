@@ -43,7 +43,8 @@ def render_png(snapshot: Path, page: int, bbox: dict | None = None) -> bytes:
     with _RENDER_LOCK, pymupdf.open(snapshot) as doc:
         if not doc.is_pdf or doc.needs_pass or page > doc.page_count:
             raise ValueError("PDF 快照或页码无效")
-        source = doc[page - 1]
+        from .pdf_visible import content_page
+        source = content_page(doc, page-1)
         # get_pixmap expects display coordinates, including /Rotate.
         area = source.rect if bbox is None else _rectangle(bbox, source.rect)
         if not area or area.is_empty or area.is_infinite:
@@ -55,7 +56,7 @@ def render_png(snapshot: Path, page: int, bbox: dict | None = None) -> bytes:
         )
         for _ in range(8):
             pix = source.get_pixmap(
-                matrix=pymupdf.Matrix(scale, scale), clip=area, colorspace=pymupdf.csRGB, alpha=False
+                matrix=pymupdf.Matrix(scale, scale), clip=area, colorspace=pymupdf.csRGB, alpha=False, annots=False
             )
             if min(pix.width, pix.height) < 1:
                 break

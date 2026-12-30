@@ -478,7 +478,26 @@ print(rev)
             thread.join()
     assert model.offline and model.offline_connections == 0
     passed("offline reinstall, model list, history and both exports made zero provider connection attempts")
-    assert snapshot(store) == saved
+    reopened = snapshot(store)
+    if "papercheck/server/diagnostic_log.py" in manifest["sourceSHA256"]:
+        # Reopening intentionally appends a new diagnostic run. All other
+        # application files, including saved profiles and results, stay identical.
+        relative = "diagnostics/events.jsonl"
+        active = store / relative
+        assert stat.S_IMODE(active.parent.stat().st_mode) == 0o700
+        assert reopened[relative][1] == 0o600
+        original = (backed_up / relative).read_bytes()
+        current = active.read_bytes()
+        assert current.startswith(original) and len(current) > len(original)
+        added = [json.loads(row) for row in current[len(original):].splitlines()]
+        assert any(e["action"] == "service.start" and e["outcome"] == "ok" for e in added)
+        assert all(e["stage"] not in ("model.catalog","model.probe","model.text","model.vision",
+                                     "credential.read","credential.write","credential.delete") for e in added)
+        assert all(s not in current for s in (marker.encode(), b"Reply OK.", str(root).encode()))
+        assert {**reopened, relative:saved[relative]} == saved
+        passed("private diagnostics appended after restart, no credential or provider call on reopen")
+    else:
+        assert reopened == saved
     assert all(snapshot(proof)[path] == value for path, value in reports.items())
     assert all(snapshot(proof)[path] == value for path, value in before.items())
     assert snapshot(app) == sealed

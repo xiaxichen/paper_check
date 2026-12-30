@@ -25,7 +25,7 @@ page.on("pageerror", e => errors.push(e.message));
 await context.route("**/*", route => {
   const url = route.request().url();
   if (url === origin + "/") return route.fulfill({contentType:"text/html",body:markup});
-  if ([origin + "/styles.css", origin + "/onboarding.css", origin + "/progress-view.js"].includes(url))
+  if ([origin + "/styles.css", origin + "/onboarding.css", origin + "/review-terms.css", origin + "/inspection.css", origin + "/progress-view.js"].includes(url))
     return route.fulfill({path:join(frontend, new URL(url).pathname)});
   errors.push(url);
   return route.abort();

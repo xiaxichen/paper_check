@@ -83,6 +83,8 @@ def _paths_for_purge(root,selected,remaining):
     keep_versions=names(remaining,"documentVersion")
     keep_groups=groups(remaining)
     paths=[]
+    from .review_chat import purge_paths
+    paths.extend(purge_paths(root, selected))
     from .triage import filename as referral_file
     for task in selected:
         # Capture can finish just before a crash writing the task checkpoint.
@@ -204,6 +206,8 @@ class TrashService:
                     del self._saving[pid]
 
     def _idle(self,pid,tasks):
+        from .review_chat import busy_for
+        _check(not busy_for(self.store,pid,tasks),"正在查证，请先停止回答或等回答完成。")
         _check(not self._saving[pid],"项目正在保存清单，请稍后再整理。")
         keys={r["taskId"] for r in tasks}
         live=[*self.activity.active.values(),*self.activity.waiters.values()]

@@ -48,6 +48,7 @@ from server.pdfparse import (  # noqa: E402
 )
 from server.snapshot import SnapshotService  # noqa: E402
 from server.store import Store  # noqa: E402
+from chat_review_fixture import case_profile
 
 REAL_PDF = REPO_ROOT / "tests/fixtures/lighting" / "园区照明跟踪报告-A.pdf"
 
@@ -424,7 +425,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
     def test_queued_to_indexing_triggers_parse(self):
         """start_indexing 应触发 PDF 解析并推进状态。"""
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-001",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-001",
             file_path=str(self.src_copy),
         )
         self.assertEqual(record["status"], STATUS_QUEUED)
@@ -436,7 +437,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
 
     def test_double_indexing_rejected(self):
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-002",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-002",
             file_path=str(self.src_copy),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -446,7 +447,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
 
     def test_get_parse_index_via_service(self):
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-003",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-003",
             file_path=str(self.src_copy),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -456,7 +457,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
 
     def test_get_restricted_areas_via_service(self):
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-004",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-004",
             file_path=str(self.src_copy),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -470,7 +471,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
         before_mtime = REAL_PDF.stat().st_mtime_ns
 
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-005",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-005",
             file_path=str(self.src_copy),
         )
         self.service.start_indexing("proj-a", record["taskId"])
@@ -483,7 +484,7 @@ class SnapshotServiceIntegrationTestCase(unittest.TestCase):
         """含扫描页的 PDF 经完整流程后受限记录可查。"""
         scan_pdf = make_scan_pdf(self.tmp / "scan.pdf")
         record, _ = self.service.create_review(
-            project_id="proj-a", request_id="req-006",
+            model_config_id=case_profile(self), project_id="proj-a", request_id="req-006",
             file_path=str(scan_pdf),
         )
         self.service.start_indexing("proj-a", record["taskId"])

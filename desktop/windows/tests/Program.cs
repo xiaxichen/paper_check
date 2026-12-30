@@ -59,6 +59,7 @@ internal static class Tests
         Check(Origin.IsResource(Origin.Root + "api/reviews/activity?eventId=" + Id, "GET"));
         Check(Origin.IsResource(Origin.Root + "api/reviews/upload", "POST"));
         foreach (var allowed in new[] { "projects", "model/catalog", "model/session", "model/test",
+            "review-terms", "materials/preview", "materials/release", "reviews/materials",
             "model/release", "model/forget", "reviews/retry", "reviews/recheck", "reviews/start",
             "reviews/interrupt", "reviews/resume", "reviews/activity/read", "reviews/activity/claim",
             "reviews/activity/preferences", "reviews/task-abc/download" })

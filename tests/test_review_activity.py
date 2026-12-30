@@ -17,7 +17,9 @@ from server import activity, adapters, model_settings
 from server.activity import ReviewActivity
 from server.app import make_handler
 from server.models import ApiError
-from server.orchestrator import MAX_ATTEMPTS, Orchestrator
+from server.orchestrator import Orchestrator
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.results import ResultService
 from server.snapshot import SnapshotService
 from server.store import Store, atomic_write_json, read_json
@@ -40,10 +42,11 @@ class PowerLoss(BaseException):
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     def offline(*args, **kwargs):
-        pytest.fail("提醒流程只应使用临时项目和本机规则")
+        pytest.fail("提醒流程只使用临时项目和固定模型回复")
 
     monkeypatch.setattr(adapters, "_profiles", {})
     monkeypatch.setattr(adapters.LocalModelGateway, "_post", offline)
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete", fixed.clear)
     monkeypatch.setattr(model_settings.Keychain, "_load", offline)
     store = Store(tmp_path / "state")
     SnapshotService(store).create_project("demo", name="内部项目")
@@ -85,13 +88,13 @@ def desktop(store, on_progress=None):
             assert not thread.is_alive()
 
 
-def draft(store, text=TEXT, model="rules-only"):
+def draft(store, text=TEXT):
     source = store.root.parent / NAME
     doc = Document()
     doc.add_paragraph(text)
     doc.save(source)
     snapshots = SnapshotService(store)
-    task, created = snapshots.create_review("demo", "round1", str(source), model)
+    task, created = snapshots.create_review("demo", "round1", str(source), fixed.profile())
     assert created
     snapshots.record_doc_history(task)
     return {"projectId": "demo", "taskId": task["taskId"]}
@@ -189,14 +192,21 @@ def test_real_review_waits_for_readable_result_and_terminal_commit(store, monkey
     ids = draft(store, TEXT + "。" if case == "findings" else TEXT)
     seen, retries = [], []
     with desktop(store) as (runner, send):
-        run_unit = runner._run_check_unit
         save = runner.result_service.finalize
 
-        def check(task, unit):
-            if case == "restricted" and unit["unitId"] == task["executions"][0]["unitId"]:
-                retries.append((send()["unread"], send(NATIVE)["unread"]))
-                raise ValueError("synthetic-key private.invalid")
-            return run_unit(task, unit)
+        def check(gateway, config, payload):
+            packet = fixed.read_packet(payload)
+            target = packet["targets"][0]
+            if target["kind"] == "main":
+                if case == "restricted":
+                    retries.append((send()["unread"], send(NATIVE)["unread"]))
+                    return fixed.reply(packet, omitted=[target["id"]])
+                if case == "findings":
+                    return fixed.reply(packet,issues=[target["id"]],findings=[{
+                        "targetId":target["id"],"category":"标点","severity":"Warning","minTier":"standard",
+                        "source":{"id":target["refs"][0],"quote":TEXT+"。"},"related":[],
+                        "reason":"末尾两个句号重复。"}])
+            return fixed.reply(packet)
 
         def finalize(**kwargs):
             if case == "save_error":
@@ -207,13 +217,13 @@ def test_real_review_waits_for_readable_result_and_terminal_commit(store, monkey
             seen.append((owner["status"], owner["resultId"], send(), send(NATIVE)))
             return result
 
-        monkeypatch.setattr(runner, "_run_check_unit", check)
+        monkeypatch.setattr(adapters.LocalModelGateway, "complete", check)
         monkeypatch.setattr(runner.result_service, "finalize", finalize)
         done = send(API + "/start", ids)
         assert done["status"] == expected
-        assert done["coverage"]["modelReview"]["calls"] == 0
+        assert done["coverage"]["modelReview"]["calls"] == (4 if case == "restricted" else 2)
         if case == "restricted":
-            assert retries == [([], [])] * MAX_ATTEMPTS and done["restrictedNote"]
+            assert retries == [([], [])] * 3 and done["restrictedNote"]
         if case == "save_error":
             assert not done.get("resultId") and done["coverage"]["failedAt"] == "aggregating"
         else:
@@ -723,7 +733,8 @@ def test_private_http_validation_rejects_cross_origin_and_ambiguous_actions_with
 @pytest.mark.parametrize("endpoint,code", [("start", 409), ("resume", 400)])
 def test_expired_model_cannot_silently_resume_an_interrupted_review(store, endpoint, code):
     # 临时会话已消失。两种入口都应在核对原模型前保留已暂停的任务。
-    ids = draft(store, model="session-" + "b" * 32)
+    ids = draft(store)
+    adapters._forget_profile(store.load_tasks("demo")[0]["modelConfigId"])
     with store.edit_tasks("demo") as tasks:
         tasks[0].update(status="interrupted", interruptedAtPhase="indexing", modelBinding="detached")
         tasks[0]["progress"]["interruptKind"] = "manual"

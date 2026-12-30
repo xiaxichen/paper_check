@@ -40,7 +40,7 @@ MAX_PAGE_RETRIES = 2                     # 单页解析失败后的最大重试�
 
 # 页图存储子目录名
 PAGE_IMAGES_SUBDIR = "page-images"
-PDF_INDEX_VERSION = 3
+PDF_INDEX_VERSION = 4
 
 
 # ---- 数据类：索引结构 ------------------------------------------------------
@@ -305,7 +305,7 @@ class PDFParseEngine:
         img_dir.mkdir(parents=True, exist_ok=True)
         img_name = f"page-{page_no:04d}.png"
         img_path = img_dir / img_name
-        pix = page.get_pixmap(dpi=RENDER_DPI)
+        pix = page.get_pixmap(dpi=RENDER_DPI, annots=False)
         pix.save(str(img_path))
         # 返回相对于 cache_dir 的路径
         return f"{document_version}/{PAGE_IMAGES_SUBDIR}/{img_name}"
@@ -590,7 +590,8 @@ class PDFParseEngine:
                 ErrorCode.INVALID_REQUEST,
                 f"页码 {page_no} 超出范围（1–{doc.page_count}）",
             )
-        page = doc[page_no - 1]
+        from .pdf_visible import content_page
+        page = content_page(doc, page_no - 1)
         result = PageIndex(
             pageNo=page_no,
             width=page.rect.width,

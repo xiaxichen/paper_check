@@ -9,7 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters, snapshot
-from server.ai import CheckResult, aggregate_review
+from server.ai import CheckResult, aggregate_review, review_decisions
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.ai.findings import make_finding
 from server.models import ApiError
 from server.orchestrator import Orchestrator
@@ -19,7 +21,9 @@ from server.store import Store
 
 
 @pytest.fixture
-def setup(tmp_path):
+def setup(tmp_path,monkeypatch):
+    monkeypatch.setattr(adapters,"_profiles",{})
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",fixed.clear)
     doc = Document()
     doc.add_paragraph("可判定的标点问题。。")
     path = tmp_path / "synthetic.docx"
@@ -27,12 +31,13 @@ def setup(tmp_path):
     store = Store(tmp_path/"data")
     service = SnapshotService(store)
     service.create_project("demo")
+    service.synthetic_model_id=fixed.profile()
     return path, service, Orchestrator(store, ResultService(store))
 
 
 def test_project_append_during_review_preserves_previous_result(monkeypatch, setup):
     path, service, orch = setup
-    row, _ = service.create_review("demo", "a", str(path))
+    row, _ = service.create_review("demo","a",str(path),service.synthetic_model_id)
     gate, finished = Event(), Event()
     original = snapshot._copy_snapshot
 
@@ -42,7 +47,7 @@ def test_project_append_during_review_preserves_previous_result(monkeypatch, set
         return original(src, dst)
 
     monkeypatch.setattr(snapshot, "_copy_snapshot", pause)
-    thread = Thread(target=service.create_review,args=("demo","b",str(path)))
+    thread = Thread(target=service.create_review,args=("demo","b",str(path),service.synthetic_model_id))
     thread.start()
     try:
         assert gate.wait(5)
@@ -65,11 +70,12 @@ def test_changed_environment_binding_stops_before_disclosure(monkeypatch, setup)
     def block(*args, **kwargs):
         pytest.fail("No calls should reach the new model endpoint.")
     monkeypatch.setattr(adapters.LocalModelGateway, "complete", block)
-    task = orch.start_review("demo", row["taskId"])
-    assert task["status"] == "partial"
-    assert task["coverage"]["modelReview"]["calls"] == 0
-    assert "变更" in task["restrictedNote"]
-    assert "50999" not in json.dumps(task)
+    with pytest.raises(ApiError) as error:
+        orch.start_review("demo",row["taskId"])
+    assert "原模型" in str(error.value)
+    saved,=service.load_tasks("demo")
+    assert saved["status"]=="queued" and not saved.get("resultId")
+    assert "50999" not in json.dumps(saved)
 
 
 def test_commit_before_result_pointer_does_not_rewrite(tmp_path, setup, monkeypatch):
@@ -77,7 +83,7 @@ def test_commit_before_result_pointer_does_not_rewrite(tmp_path, setup, monkeypa
     old_save = service.store.save_tasks
     class Exited(BaseException):
         pass
-    task, _ = service.create_review("demo", "a", str(path))
+    task, _ = service.create_review("demo","a",str(path),service.synthetic_model_id)
     def stop_before_pointer(project, tasks):
         if tasks[0].get("resultId"):
             raise Exited
@@ -97,19 +103,25 @@ def test_commit_before_result_pointer_does_not_rewrite(tmp_path, setup, monkeypa
     assert (result_file.stat().st_ino, result_file.read_bytes()) == before
 
 
-def test_merged_model_matches_rule_only_on_equivalent_evidence():
+def test_only_model_requested_merges_combine_the_original_anchors():
     a = dict(page=1,line=1,unitId="a",excerpt="观察组以早餐前为准。")
     b = dict(page=2,line=4,unitId="b",excerpt="观察组均在早餐后采集。")
     c = dict(page=3,line=4,unitId="c",excerpt="晚间采集另一组样本。")
-    def row(direction, src, other, n):
-        return make_finding(direction=direction,local_id=str(n),rule_id=direction,
-                            category="前后矛盾",severity="Error" if direction=="AI06" else "Warning",
-                            min_tier="standard",source=src,related=[other],reason="核对采集时间")
-    out = aggregate_review([
-        CheckResult("AI06",findings=[row("AI06",a,b,1)]),
-        CheckResult("semantic",findings=[row("semantic",b,a,2),row("semantic",a,c,3)])
-    ])["findings"]
-    assert len(out)==2
-    combined, = [r for r in out if r["severity"] == "Error"]
-    assert combined["directions"] == ["AI06","semantic"]
-    assert len(combined["related"]) == 1
+    def row(src,other,n,severity="Warning"):
+        item=make_finding(direction="semantic",local_id=str(n),rule_id="MODEL-REVIEW",
+                          category="前后矛盾",severity=severity,min_tier="standard",
+                          source=src,related=[other],reason="核对采集时间")
+        item.update(originalIds=[str(n)],mergedCount=1,directions=["semantic"])
+        return item
+    first,second,third=row(a,b,1,"Error"),row(b,a,2),row(a,c,3)
+    active={}
+    review_decisions.apply(active,{"findings":[first,second,third]})
+    assert len(aggregate_review([CheckResult("semantic",findings=list(active.values()))])["findings"])==3
+    updated={**row(b,a,4),"mergeIds":["1","2"]}
+    review_decisions.apply(active,{"findings":[updated]})
+    assert list(active)==["3","4"]
+    assert active["4"]["severity"]=="Warning" and active["4"]["minTier"]=="standard"
+    assert active["4"]["originalIds"]==["4","1","2"] and len(active["4"]["related"])==1
+    assert first["severity"]=="Error" and second["originalIds"]==["2"]
+    with pytest.raises(ValueError):
+        aggregate_review([CheckResult("AI06",findings=[first])])

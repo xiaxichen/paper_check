@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"papercheck"))
 from server.browser import _fixed_pages, evidence
 from server.position import format_location
+from read_3033_config_fixture import review_model, paragraph_opinion
 from server.results import ResultService
 from server.snapshot import SnapshotService
 from server.store import Store
@@ -81,10 +82,11 @@ def test_real_preview_range_when_reopened_and_missing_page(tmp_path):
     svc=SnapshotService(store)
     svc.create_project("sample")
     repo=ResultService(store)
-    request,_=svc.create_review("sample","only",str(src))
-    task=Orchestrator(store,repo).start_review("sample",request["taskId"])
+    with review_model(paragraph_opinion("本研究采用采用平行设计。")) as model:
+        request,_=svc.create_review("sample","only",str(src),model)
+        task=Orchestrator(store,repo).start_review("sample",request["taskId"])
     assert task["status"]=="completed"
-    finding=next(f for f in task["findings"] if f["ruleId"]=="AI17-WORD")
+    finding=next(f for f in task["findings"] if f["ruleId"]=="MODEL-REVIEW")
     version=task["documentVersion"]
     selection={"projectId":["sample"],"resultId":[task["resultId"]],"documentVersion":[version],
                "findingId":[finding["id"]]}

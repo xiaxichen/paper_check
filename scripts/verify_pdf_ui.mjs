@@ -82,16 +82,16 @@ async function review(tag, profileId, history = false) {
   if (!history) {
     await el("file-input").setInputFiles(join(temp,file(tag)));
     await waitText("pending-note","整页或局部图片");
-    has(await el("pending-note").innerText(),"api.deepseek.com","开启思考","96 次","费用");
+    has(await el("pending-note").innerText(),"api.deepseek.com","开启思考","按实际内容安排请求","费用");
     assert.equal(count("upload"),tag === "A" ? 0 : 1);
     if (tag === "A") await screenshot("01-发送范围");
     const [res, result] = await Promise.all([response(u => u.pathname.endsWith("/upload")),
-      response(u => u.pathname.includes("/results/")), click("btn-start-review")]);
+      response(u => u.pathname.includes("/results/")), click("btn-start-review").then(()=>click("scope-confirm"))]);
     assert.equal(res.status(),201);
     const headers = res.request().headers();
     assert.equal(headers["x-papercheck-model"],profileId);
     assert.equal(headers["x-papercheck-pdf-vision"],"1");
-    assert.equal(headers["x-papercheck-call-limit"],"96");
+    assert.equal(headers["x-papercheck-call-limit"],"all");
     const data = await result.json();
     ids[tag] = identity(data);
     assert.equal(data.projectId, headers["x-papercheck-project"]);
@@ -128,7 +128,7 @@ async function review(tag, profileId, history = false) {
   await el("btn-vision-records").waitFor();
   await el("results-vision").locator("summary").click();
   const scope = await el("results-vision").innerText();
-  has(scope,"图页复核 2/2 页","本轮已计 3 次","次数含预留和自动补查","文字 1/1 批","已返回转录记录 · 第 1–2 页");
+  has(scope,"图页复核 2/2 页","本轮已计 5 次","次数含预留和自动补查","文字 1/1 批","已返回转录记录 · 第 1–2 页");
   if (!history) {
     report.tests[tag] = {label,scope,records:[],evidence:[]};
     await screenshot(tag === "A" ? "02-A-前后矛盾" : "07-B-零条发现");

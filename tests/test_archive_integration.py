@@ -56,7 +56,7 @@ def selection(preview, *included, **extra):
             "included": list(included), **extra}
 
 
-def review(preview, main, *refs, request="review-1", model="rules-only"):
+def review(preview, main, *refs, request="review-1", model="server-env"):
     return {"projectId": "alpha", "requestId": request, "modelConfigId": model,
             "previewId": preview["previewId"], "fingerprint": preview["fingerprint"],
             "plans": [{"main": main, "references": list(refs)}]}
@@ -138,6 +138,8 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(adapters, "_profiles", {})
     monkeypatch.setattr(adapters.LocalModelGateway, "_post", offline)
     monkeypatch.setattr(model_settings.Keychain, "_load", offline)
+    from records_3033 import configure
+    configure(monkeypatch)
     client = Client(tmp_path)
     try:
         yield client
@@ -251,6 +253,8 @@ def test_support_first_then_reports_after_restart_and_explicit_roles(api, docs):
         main: "support", other: "report", sheet: "support",
     }
     assert [r["path"] for r in current["reports"]] == [other]
+    assert {f["path"] for f in current["files"] if f["roleLocked"]} == {main, other}
+    assert [f["path"] for f in current["reports"][0]["references"]] == [sheet]
     assert api.store.load_tasks("alpha") == [] and api.store.load_doc_history("alpha") == []
     assert not contents(api.results)
 
@@ -413,7 +417,7 @@ def test_same_contents_preserve_distinct_subfolders_and_case_aliases_do_not_dupl
 
 def verify_export(file, result, tier="严格"):
     if file.suffix == ".docx":
-        summary, table = Document(file).tables
+        summary, table, *other = Document(file).tables
         fields = {k.text: v.text for k, v in (row.cells for row in summary.rows)}
         rows = [[cell.text for cell in row.cells] for row in table.rows]
     else:
@@ -474,6 +478,8 @@ def test_catalog_review_each_report_has_own_strict_exports_and_replay_is_stable(
     original = (REPORT, SHEET, PDF, OTHER, SHARED)
     current = api.commit(api.upload(docs), *original)
     main, sheet, pdf, other, shared = ["项目资料/" + name for name in original]
+    assert {r["path"] for r in current["reports"]} == {main, pdf, shared}
+    assert all(not r["references"] for r in current["reports"])
     body = review(current, main, sheet, shared)
     body["plans"].append({"main": pdf, "references": [other, shared]})
     batch = api.send(wire.SUBMIT, body, status=201)
@@ -520,6 +526,7 @@ def test_revised_spreadsheet_evidence_and_exports_identify_physical_copies_in_ea
         suggested, = view["reports"]
         assert suggested["path"] == logical_main
         assert [ref["path"] for ref in suggested["references"]] == [logical_sheet]
+        assert "按 Excel 格式" in suggested["references"][0]["reason"]
         body = review(view, logical_main, logical_sheet, request=f"round-{n}")
         queued, = api.send(wire.SUBMIT, body, status=201)["tasks"]
         tasks.append(api.start(queued))
@@ -529,7 +536,7 @@ def test_revised_spreadsheet_evidence_and_exports_identify_physical_copies_in_ea
         prefix = "项目资料/" + ("修订版 2/" if n else "")
         main, sheet = prefix + REPORT, prefix + SHEET
         result = api.result(task)
-        hit, = [f for f in result["findings"] if f["ruleId"] == "MATERIAL-VALUE"]
+        hit, = [f for f in result["findings"] if f["ruleId"] == "MODEL-MATERIAL"]
         assert hit["source"]["reportPath"] == main and str(118 + n) in hit["source"]["excerpt"]
         ref, = hit["related"]
         assert ref["materialPath"] == sheet and str(108 + n) in ref["excerpt"]
@@ -574,16 +581,13 @@ def test_single_file_uppercase_suffix_and_partial_result(api, docs, monkeypatch)
     api.bind()
     source = api.root / "合成报告.DOCX"
     source.write_bytes(docs[REPORT])
-    body = {"projectId": "alpha", "requestId": "single", "file": str(source), "modelConfigId": "rules-only"}
+    body = {"projectId": "alpha", "requestId": "single", "file": str(source), "modelConfigId": "server-env"}
     queued = api.send("/api/reviews", body, status=201)
-    run = Orchestrator._run_check_unit
-
-    def restricted(runner, task, unit):
-        if unit["unitId"] == task["executions"][0]["unitId"]:
-            raise ValueError("合成检查范围受限")
-        return run(runner, task, unit)
-
-    monkeypatch.setattr(Orchestrator, "_run_check_unit", restricted)
+    from chat_review_fixture import read_packet,reply
+    def partial(self,config,payload):
+        body=read_packet(payload)
+        return reply(body,uncertain=[body["targets"][0]["id"]])
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",partial)
     finished = api.start(queued)
     assert finished["restrictedNote"]
     verify_saved(api, finished, "partial")
@@ -595,7 +599,7 @@ def test_mac_decomposed_single_filename_matches_its_normalized_archive_entry(api
     api.bind()
     name = "Étude 报告.docx"
     headers = {**HEADERS, "X-Papercheck-Name": quote(normalize("NFD", name)),
-               "X-Papercheck-Request": "upload", "X-Papercheck-Model": "rules-only"}
+               "X-Papercheck-Request": "upload", "X-Papercheck-Model": "server-env"}
     queued = api.send("/api/reviews/upload", docs[REPORT], status=201, headers=headers)
     verify_saved(api, api.start(queued))
     assert paths(api.current()) == {"项目资料/" + name}
@@ -605,7 +609,7 @@ def test_mac_decomposed_single_filename_matches_its_normalized_archive_entry(api
 def test_retrying_failed_single_upload_keeps_the_original_directory(api, docs, monkeypatch):
     api.bind()
     headers = {**HEADERS, "X-Papercheck-Name": quote("报告.docx"),
-               "X-Papercheck-Request": "upload", "X-Papercheck-Model": "rules-only"}
+               "X-Papercheck-Request": "upload", "X-Papercheck-Model": "server-env"}
     queued = api.send("/api/reviews/upload", docs[REPORT], status=201, headers=headers)
 
     def fail_save(*args, **kwargs):
@@ -619,7 +623,7 @@ def test_retrying_failed_single_upload_keeps_the_original_directory(api, docs, m
     other.mkdir()
     api.bind(other)
     body = {"projectId": "alpha", "requestId": "retry", "taskId": failed["taskId"],
-            "modelConfigId": "rules-only"}
+            "modelConfigId": "server-env"}
     retry = api.send("/api/reviews/retry", body, status=201)
     assert retry["archivePin"] == queued["archivePin"] and not contents(other / "项目资料")
     api.bind()
@@ -634,10 +638,11 @@ def fake_profile(api, monkeypatch):
     monkeypatch.setitem(adapters._profiles, token, profile)
 
     def reply(gateway, config, payload):
-        assert config == token
+        from records_3033 import complete
+        assert config in (token, "server-env")
         api.check_public(payload)
         calls.append(payload)
-        return {"content": '{"findings":[]}'}
+        return complete(gateway, config, payload)
 
     monkeypatch.setattr(adapters.LocalModelGateway, "complete", reply)
     return token, calls

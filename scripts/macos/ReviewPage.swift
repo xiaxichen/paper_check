@@ -4,6 +4,46 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
+/// AppKit usually takes over title-bar tracking. Some remote pointers instead
+/// deliver drag events directly to the window without moving it. Handle only
+/// those unclaimed events and leave all clicks and native tracking to AppKit.
+@MainActor
+private final class ReviewHostWindow: NSWindow {
+    private var move: (down: CGPoint, start: NSPoint, expected: NSPoint)?
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            move = nil
+            let p = event.locationInWindow
+            if attachedSheet == nil, isMovable, !styleMask.contains(.fullScreen),
+               p.x > 5, p.x < frame.width - 5, p.y < frame.height - 5, p.y > contentLayoutRect.maxY,
+               let hit = contentView?.superview?.hitTest(p), hit.mouseDownCanMoveWindow,
+               let point = event.cgEvent?.location {
+                move = (point, frame.origin, frame.origin)
+            }
+        case .leftMouseDragged:
+            // A changed origin means system tracking already moved the window.
+            if let drag = move, drag.expected == frame.origin, isMovable, attachedSheet == nil,
+               !styleMask.contains(.fullScreen), let point = event.cgEvent?.location {
+                // Quartz screen coordinates are independent of the moving window,
+                // including across displays with different backing scales.
+                let next = NSPoint(x: drag.start.x + point.x - drag.down.x,
+                                   y: drag.start.y + drag.down.y - point.y)
+                setFrameOrigin(next)
+                move = (drag.down, drag.start, frame.origin)
+                return
+            }
+            move = nil
+        case .leftMouseUp:
+            move = nil
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
+}
+
 /// Match the visible area of the active display, including on small laptop screens.
 @MainActor
 enum ReviewWindow {
@@ -17,8 +57,8 @@ enum ReviewWindow {
     static func make() -> NSWindow {
         let display = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let start = frame(in: display)
-        let window = NSWindow(contentRect: start,
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        let window = ReviewHostWindow(contentRect: start,
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "文档自查"
         window.titleVisibility = .hidden
@@ -33,7 +73,10 @@ enum ReviewWindow {
     }
 
     static func prepare(_ view: WKWebView, in window: NSWindow) {
-        // Keep the native traffic lights and moving area free of web controls.
+        // In a titled window AppKit owns the whole title bar. The web view starts
+        // below it, so title-bar double-click, dragging and edge resizing all use
+        // the user's native settings. Borderless QA hosts simulate that inset.
+        guard !window.styleMask.contains(.titled) else { return }
         let top = max(32, ceil(window.frame.height - window.contentLayoutRect.height))
         let source = """
             document.documentElement.style.setProperty('--window-inset', '\(Int(top))px');
@@ -55,7 +98,8 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
     private var active: WKDownload?
     private var staging: URL?
     private var name = ""
-    var isSaving: Bool { active != nil }
+    private var savingTerms = false
+    var isSaving: Bool { active != nil || savingTerms }
     enum ActivityAction: String { case ready, started, preferences, requestPermission, settings, read }
     struct Busy {
         let submitting, exporting, active: Bool
@@ -80,6 +124,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
         webView.uiDelegate = self
         webView.allowsLinkPreview = false
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "papercheckWorkspace")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "papercheckTerms")
     }
 
     func load(session: String) {
@@ -90,6 +135,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
 
     func close() {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "papercheckWorkspace", contentWorld: .page)
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "papercheckTerms", contentWorld: .page)
         if onActivity != nil {
             webView.configuration.userContentController.removeScriptMessageHandler(forName: "papercheckProgress")
             onActivity = nil
@@ -143,10 +189,14 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
-        guard message.name == "papercheckWorkspace", message.webView === webView,
+        guard ["papercheckWorkspace", "papercheckTerms"].contains(message.name), message.webView === webView,
               webView.url == origin, local(message.frameInfo), let data = message.body as? [String: Any],
               let action = data["action"] as? String else {
             replyHandler(nil, "请在本机工作台选择目录。"); return
+        }
+        if message.name == "papercheckTerms" {
+            handleTerms(action, data, replyHandler)
+            return
         }
         switch action {
         case "pick":
@@ -175,6 +225,98 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
             replyHandler(["opened": true], nil)
         default:
             replyHandler(nil, "请重新选择目录操作。")
+        }
+    }
+
+    // A separate file picker keeps term lists outside the material upload queue.
+    // Only the selected filename and bytes cross the bridge, never a path from JS.
+    func selectTermFile(_ completed: @escaping (URL?) -> Void) {
+        guard let window = webView.window else { completed(nil); return }
+        let panel = NSOpenPanel()
+        panel.title = "导入审查词表"
+        panel.message = "选择 CSV 或 XLSX。先在本机预览，确认后加入词表草稿。"
+        panel.prompt = "预览"
+        panel.allowedContentTypes = ["csv", "xlsx"].compactMap { UTType(filenameExtension: $0) }
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.beginSheetModal(for: window) { completed($0 == .OK ? panel.url : nil) }
+    }
+
+    func selectTermDestination(_ ext: String, completed: @escaping (URL?) -> Void) {
+        guard let window = webView.window, let type = UTType(filenameExtension: ext)
+        else { completed(nil); return }
+        let panel = NSSavePanel()
+        panel.title = "保存审查词表模板"
+        panel.delegate = self
+        panel.nameFieldStringValue = "审查词表模板." + ext
+        panel.allowedContentTypes = [type]
+        panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { completed($0 == .OK ? panel.url : nil) }
+    }
+
+    private func selectedTerms(_ file: URL) -> [String: Any]? {
+        let ext = file.pathExtension.lowercased()
+        let path = file.resolvingSymlinksInPath().path
+        let keys: Set<URLResourceKey> = [.volumeIsLocalKey, .isRegularFileKey, .isSymbolicLinkKey]
+        guard file.isFileURL, ["csv", "xlsx"].contains(ext),
+              !path.hasPrefix(storage.path + "/"), let attributes = try? file.resourceValues(forKeys: keys),
+              attributes.volumeIsLocal == true, attributes.isRegularFile == true,
+              attributes.isSymbolicLink == false else { return nil }
+        let fd = Darwin.open(file.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        let stream = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? stream.close() }
+        var info = stat()
+        let limit = 4 * 1024 * 1024
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= limit,
+              let content = try? stream.read(upToCount: limit + 1), content.count == info.st_size
+        else { return nil }
+        return ["name": file.lastPathComponent, "format": ext, "content": content.base64EncodedString()]
+    }
+
+    private func handleTerms(_ action: String, _ body: [String: Any],
+                             _ reply: @escaping @MainActor (Any?, String?) -> Void) {
+        guard !isSaving, webView.window?.attachedSheet == nil else {
+            reply(nil, "请先完成当前文件操作。")
+            return
+        }
+        if action == "pick", body.count == 1 {
+            selectTermFile { [weak self] file in
+                guard let file else { reply(["cancelled": true], nil); return }
+                guard let self, self.webView.url == self.origin, let data = self.selectedTerms(file) else {
+                    reply(nil, "请选择本机的 CSV 或 XLSX 词表文件，文件需有内容且不超过 4 MiB。")
+                    return
+                }
+                reply(data, nil)
+            }
+            return
+        }
+        guard action == "save", body.count == 3, let ext = body["format"] as? String,
+              let encoded = body["content"] as? String, encoded.utf8.count <= 128 * 1024,
+              let bytes = Data(base64Encoded: encoded),
+              (ext == "csv" && bytes == Data("\u{FEFF}词条\r\n".utf8)) ||
+              (ext == "xlsx" && bytes.starts(with: [0x50, 0x4B, 0x03, 0x04])) else {
+            reply(nil, "词表模板格式异常，请重新下载。")
+            return
+        }
+        savingTerms = true
+        selectTermDestination(ext) { [weak self] file in
+            defer { self?.savingTerms = false }
+            guard let file else { reply(["cancelled": true], nil); return }
+            guard let self, self.webView.url == self.origin, file.isFileURL,
+                  file.pathExtension.lowercased() == ext else {
+                reply(nil, "请核对词表模板的保存格式。")
+                return
+            }
+            do {
+                try self.publish(bytes, to: file)
+                reply(["saved": true, "name": file.lastPathComponent], nil)
+            } catch {
+                reply(nil, "模板保存失败，请另选一个可写位置和未使用的文件名。")
+            }
         }
     }
 
@@ -312,7 +454,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
                   urls.allSatisfy({ url in
                       guard url.isFileURL else { return false }
                       if folder { return url.hasDirectoryPath }
-                      return !url.hasDirectoryPath && ["docx", "pdf", "xlsx", "zip"].contains(url.pathExtension.lowercased())
+                      return !url.hasDirectoryPath && ["doc", "docx", "pdf", "xlsx", "zip"].contains(url.pathExtension.lowercased())
                   }) else { completionHandler(nil); return }
             completionHandler(urls)
         }
@@ -331,7 +473,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
         panel.resolvesAliases = false
         if !directory {
             panel.allowedContentTypes = multiple
-                ? [.pdf, .zip] + ["docx", "xlsx"].compactMap { UTType(filenameExtension: $0) }
+                ? [.pdf, .zip] + ["doc", "docx", "xlsx"].compactMap { UTType(filenameExtension: $0) }
                 : [.zip]
         }
         panel.beginSheetModal(for: window) { completed($0 == .OK ? panel.urls : nil) }
@@ -339,7 +481,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction,
                  didBecome download: WKDownload) {
-        guard active == nil else { download.cancel { _ in }; return }
+        guard !isSaving else { download.cancel { _ in }; return }
         active = download
         download.delegate = self
         message("ok", "正在准备保存清单…")
@@ -391,7 +533,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
                 return
             }
             do {
-                try self.publish(file, to: url)
+                try self.publish(Data(contentsOf: file, options: .mappedIfSafe), to: url)
                 self.message("ok", "已保存「\(url.lastPathComponent)」。")
             } catch let error as NSError where error.domain == "Papercheck.Save" {
                 self.message("error", error.localizedDescription)
@@ -403,7 +545,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
 
     // WebKit's temporary file may have mode 0644 even when our process uses umask 077.
     // Create a new private inode before writing any bytes, then publish it exclusively.
-    private func publish(_ source: URL, to destination: URL) throws {
+    private func publish(_ content: Data, to destination: URL) throws {
         let folder = destination.deletingLastPathComponent().resolvingSymlinksInPath()
         let name = destination.lastPathComponent
         try validateDestination(folder.appendingPathComponent(name))
@@ -428,7 +570,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
         }
         guard fstat(fd, &original) == 0, original.st_nlink == 1,
               fchmod(fd, 0o600) == 0, sameFile(temp) else { throw POSIXError(.EACCES) }
-        try output.write(contentsOf: Data(contentsOf: source, options: .mappedIfSafe))
+        try output.write(contentsOf: content)
         try output.synchronize()
         guard sameFile(temp), renameatx_np(directory, temp, directory, name, UInt32(RENAME_EXCL)) == 0,
               sameFile(name) else { throw POSIXError(.EIO) }
@@ -461,7 +603,7 @@ class ReviewPage: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelega
         }
         if files.fileExists(atPath: url.path) || (try? files.destinationOfSymbolicLink(atPath: url.path)) != nil {
             throw NSError(domain: "Papercheck.Save", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "已有同名文件，请为清单另选名称。"])
+                          userInfo: [NSLocalizedDescriptionKey: "已有同名文件，请另选名称。"])
         }
     }
 

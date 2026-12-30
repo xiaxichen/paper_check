@@ -79,9 +79,22 @@ def provider(inputs, rendered, crops, calls):
                     calls.append({"phase": "probe"})
                     answer = "OK"
                 else:
-                    assert 2 <= len(calls) < 8
+                    assert 2 <= len(calls) < 12
                     assert [m["role"] for m in messages] == ["system", "user"]
                     parts = messages[1]["content"]
+                    if isinstance(parts, str):
+                        data = json.loads(parts)
+                        texts = {u["id"]: u["text"] for u in data["units"]}
+                        case = "A" if len(calls) < 7 else "B"
+                        mode = data["targets"][0]["kind"]
+                        assert mode == {5:"main", 6:"synthesis", 10:"main", 11:"synthesis"}[len(calls)]
+                        calls.append({"phase": mode, "case": case})
+                        receipts = [{"id": row["id"], "verdict": "clear", "evidence": [
+                            {"id": k, "quote": texts[k]} for k in row["refs"]]} for row in data["targets"]]
+                        result = {"batch": data["batch"], "receipts": receipts, "findings": []}
+                        self.result = {"choices": [{"finish_reason": "stop", "message": {
+                            "content": json.dumps(result, ensure_ascii=False)}}]}
+                        return
                     units = json.loads(parts[0]["text"])["units"]
                     assert all(p["type"] == "image_url" for p in parts[1:])
                     urls = [p["image_url"]["url"] for p in parts[1:]]
@@ -91,7 +104,7 @@ def provider(inputs, rendered, crops, calls):
                     assert all(img.startswith(b"\x89PNG\r\n\x1a\n") for img in images)
                     hashes = [digest(img) for img in images]
                     case, number = rendered[hashes[0]]
-                    assert case == ("A" if len(calls) < 5 else "B")
+                    assert case == ("A" if len(calls) < 7 else "B")
                     thinking = payload["thinking"]["type"]
                     if "checkedPages" in messages[0]["content"]:
                         assert len(hashes) == 3 and number == 1 and rendered[hashes[1]] == (case, 2)
@@ -102,7 +115,7 @@ def provider(inputs, rendered, crops, calls):
                         assert f"安慰剂组有 {n} 人进入延长期" in text
                         assert "安慰剂组 ｜ 进入延长期 ｜ N = 30" in text
                         assert "进入延长期 / 人 ｜ 31 ｜ 30" in text
-                        assert len(calls) in (4, 7)
+                        assert len(calls) in (4, 9)
                         number = 3
                     else:
                         assert len(hashes) == len(units) == 1 and units[0]["id"] == f"U{number}"
@@ -279,7 +292,7 @@ def run():
             print("Provider phases:", [c.get("receipt", c["phase"]) for c in calls], file=sys.stderr)
             raise SystemExit(1)
         report = json.loads(proc.stdout)
-        assert len(calls) == 8 and len(store.load_registry()) == 1
+        assert len(calls) == 12 and len(store.load_registry()) == 1
         evidence = report["tests"]["A"]["evidence"]
         assert [e["source"] for e in evidence] == ["text", "vision", "vision"]
         for e in evidence:
@@ -293,10 +306,10 @@ def run():
         assert len(tasks) == 2
         for task in tasks:
             name = task["originalName"]
-            assert task["status"] == "completed" and task["pdfVision"] and task["modelCallLimit"] == 96
+            assert task["status"] == "completed" and task["pdfVision"] and task["modelCallLimit"] == "all" and task["fullReview"]
             assert task["sourceSha256"] == digest((folder / name).read_bytes()) == LOCKED[name]
             coverage = task["coverage"]
-            assert coverage["modelReview"]["calls"] == 3
+            assert coverage["modelReview"]["calls"] == 5 and coverage["fullReview"]["status"] == "complete"
             vision = coverage["pdfVision"]
             assert vision["status"] == "completed" and vision["reviewedPages"] == vision[
                 "transcribedPages"

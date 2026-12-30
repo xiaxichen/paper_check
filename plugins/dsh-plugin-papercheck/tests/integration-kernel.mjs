@@ -14,7 +14,7 @@ const { values } = parseArgs({
   options: {
     port: { type: 'string', default: '8765' },
     sample: { type: 'string', default: sampleA },
-    'model-config-id': { type: 'string', default: 'rules-only' },
+    'model-config-id': { type: 'string' },
     'min-findings': { type: 'string' },
     'expect-count': { type: 'string' },
   },
@@ -33,7 +33,7 @@ async function main() {
   const port = nonnegativeInteger(values.port, '--port')
   check(port > 0 && port <= 65535, 'invalid --port')
   const mode = values['model-config-id']
-  check(['rules-only', 'server-env'].includes(mode), 'invalid --model-config-id')
+  check(mode === 'server-env', 'invalid --model-config-id')
   const exact = values['expect-count'] !== undefined
   check(!exact || values['min-findings'] === undefined, 'choose either --expect-count or --min-findings')
   const threshold = nonnegativeInteger(exact ? values['expect-count'] : values['min-findings'] ?? '1', 'finding count')
@@ -50,7 +50,7 @@ async function main() {
     projectId,
     requestId: 'req-' + randomUUID(),
     file: resolve(values.sample),
-    modelConfigId: mode === 'server-env' ? mode : '',
+    modelConfigId: mode,
   }
   const task = await client.createReview(request)
   check(task.taskId && task.documentVersion && task.projectId === projectId, 'missing or mismatched task metadata')

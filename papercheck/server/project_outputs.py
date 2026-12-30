@@ -79,6 +79,8 @@ def _write(store,task):
             or not results.saved_list_ready(result,task)):
         raise ApiError(ErrorCode.IO_ERROR,"本轮清单和项目记录需要核对，请重新打开审查历史。",409)
     data=results.display_result(result, task, "strict")
+    from .context_view import project_contexts
+    data["contexts"] = project_contexts(store, task, data["findings"])
     base=_name(task["originalName"])
     date=re.sub("[^0-9]","",result.get("savedAt","")[:19])
     time=f"{date[:4]}-{date[4:6]}-{date[6:8]} {date[8:10]}{date[10:12]}{date[12:14]}"

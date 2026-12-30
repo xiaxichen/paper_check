@@ -23,14 +23,15 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 import docx
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.table import Table
+from lxml import etree as ET
 
 from . import ocr
 from .caption_role import DISPLAY_CODE, prose_reference, styled_caption
@@ -111,8 +112,8 @@ def _grid_with_spans(block: Table):
     merged=set()
     first={}
     for r, row in enumerate(block.rows):
-        values=[]
-        for c,cell in enumerate(row.cells):
+        values = [""] * row.grid_cols_before
+        for c,cell in enumerate(row.cells, len(values)):
             original=first.setdefault(cell._tc, (r,c))
             if original!=(r,c):
                 merged.update((original,(r,c)))
@@ -309,7 +310,6 @@ class DocxParseEngine:
         if not head.startswith(DOCX_MAGIC):
             raise ApiError(ErrorCode.CORRUPT_FILE, "快照文件头不是 DOCX/OOXML（PK 容器）")
         try:
-            from zipfile import ZipFile
             # Inspect the directory before decompressing Office package parts.
             with ZipFile(path) as package:
                 parts = package.infolist()
@@ -492,7 +492,7 @@ class DocxParseEngine:
 
     # ---- 脚注提取（读底层 XML） --------------------------------------------
 
-    def _extract_footnotes(self, doc: docx.Document) -> list[DocxFootnote]:
+    def _extract_footnotes(self, doc: docx.Document, visibility=None) -> list[DocxFootnote]:
         """从底层 XML 提取脚注。
 
         python-docx 不直接支持脚注语义（TL02 RK5），需读底层 XML。
@@ -514,7 +514,7 @@ class DocxParseEngine:
         try:
             # 解析 footnotes XML
             xml_bytes = footnotes_part.blob
-            root = ET.fromstring(xml_bytes)
+            root = ET.fromstring(xml_bytes, ET.XMLParser(resolve_entities=False, no_network=True, load_dtd=False))
 
             # 遍历 footnotes
             footnote_no = 0
@@ -526,6 +526,8 @@ class DocxParseEngine:
                 if fn_type in ("separator", "continuationSeparator"):
                     continue
 
+                if visibility is not None:
+                    visibility.filter(fn_elem)
                 # 提取脚注文本
                 text_parts = []
                 for t_elem in fn_elem.iter(f"{{{NS_WPML}}}t"):
@@ -545,8 +547,8 @@ class DocxParseEngine:
                     xmlId=fn_id,
                 ))
 
-        except Exception as exc:
-            logger.debug("脚注解析失败：%s", exc)
+        except Exception:
+            logger.debug("脚注部件解析失败")
 
         return footnotes
 
@@ -661,6 +663,7 @@ class DocxParseEngine:
         project_id: str,
         document_version: str,
         task_id: str,
+        *, full_review: bool = False,
     ) -> DocxParseIndex:
         """对快照 DOCX 做完整结构化解析。
 
@@ -685,18 +688,32 @@ class DocxParseEngine:
             existing = read_json(index_path)
             if (isinstance(existing, dict) and existing.get("snapshotSha256") == snap_sha
                     and ocr.cache_matches(existing)
+                    and bool(existing.get("coverage", {}).get("visibleTextOnly")) == full_review
                     and all("visual" in fig for fig in existing.get("figures", []))
                     and all("afterParagraphNo" in table and "mergedCells" in table for table in existing.get("tables", []))):
                 logger.info("复用已有 DOCX 解析索引 %s", index_path)
                 return self._index_from_dict(existing)
 
         doc = docx.Document(str(snap))
+        visibility = None
+        if full_review:
+            from .word_scope import WordScope
+            with ZipFile(snap) as package:
+                visibility = WordScope(package)
+            # Paragraph.text and Cell.text include hidden runs. Filter before deriving
+            # captions, headings, locator excerpts and any model-visible content.
+            for block in doc.element.body:
+                if block.tag == f"{{{NS_WPML}}}p":
+                    visibility.filter(block)
+                elif block.tag == f"{{{NS_WPML}}}tbl":
+                    for row in block.iterchildren(f"{{{NS_WPML}}}tr"):
+                        visibility.filter(row)
 
         # 提取各结构
         sections = self._extract_sections(doc)
         paragraphs = self._extract_paragraphs(doc, sections)
         tables = self._extract_tables(doc, paragraphs)
-        footnotes = self._extract_footnotes(doc)
+        footnotes = self._extract_footnotes(doc, visibility)
         self._link_footnotes_to_paragraphs(doc, paragraphs, footnotes)
         figures = self._extract_figures(paragraphs, sections)
         if figures:
@@ -726,6 +743,8 @@ class DocxParseEngine:
 
         # 构建 coverage
         index.coverage = self._build_coverage(index)
+        if full_review:
+            index.coverage["visibleTextOnly"] = True
 
         # 原子落盘
         atomic_write_json(index_path, index.to_dict())

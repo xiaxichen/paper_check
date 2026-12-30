@@ -45,8 +45,8 @@ const ReviewTracker = (() => {
     }
     if (progressKey(old) !== progressKey(data)) w.changed = now;
     if (!isReady(old) && isReady(data)) w.autoOpen = true;
-    for (const name of ["status","sequence","progress","coverage","originalName","format","modelIdentity","materials","archive",
-      "modelConfigId","modelCallLimit","pdfVision","resultId","reviewSummary","restrictedNote","failureReason",
+    for (const name of ["status","sequence","progress","coverage","originalName","format","modelIdentity","reviewMode","thinkingMode","materials","archive",
+      "modelConfigId","modelCallLimit","fullReview","includeHidden","repairOf","pdfVision","resultId","reviewSummary","restrictedNote","failureReason",
       "interruptedAtPhase","interruptReason","requestId"]) {
       if (data[name] !== undefined) old[name] = data[name];
     }
@@ -98,7 +98,10 @@ const ReviewTracker = (() => {
         watches.set(id,w = newWatch(task,Date.now()));
       } else if (task !== w.task) {
         // History carries the file and model identity. An older list must never rewind live progress.
-        for (const k of ["originalName","format","modelIdentity","modelConfigId","requestId","modelCallLimit","pdfVision","materials","archive","comparisonId","reviewSummary"]) {
+        if (task.reselectedModelId && w.task.status === "queued" && !w.command) {
+          w.task.reselectedModelId = task.reselectedModelId;
+        }
+        for (const k of ["originalName","format","modelIdentity","reviewMode","thinkingMode","modelConfigId","requestId","modelCallLimit","fullReview","includeHidden","repairOf","pdfVision","materials","archive","comparisonId","reviewSummary"]) {
           if (w.task[k] == null && task[k] != null) w.task[k] = task[k];
         }
         if (task.sequence != null && task.sequence > (w.task.sequence ?? -1)) accept(w,task,Date.now());
@@ -189,7 +192,7 @@ const ReviewTracker = (() => {
       w.next = w.since + 500;
       changed(w,t.status);
       const res = await (modelId ? Api.resumeReview(t.projectId,t.taskId,modelId) :
-        Api.startReview(t.projectId,t.taskId));
+        Api.startReview(t.projectId,t.taskId,t.reselectedModelId));
       if (w.command !== command) return;
       w.command = null;
       const was = t.status;

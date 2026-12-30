@@ -1,7 +1,7 @@
 /* 任务页和顶部提示使用同一份快照。这里仅负责显示，异步操作、计时与偏好由调用方管理。 */
 const ProgressView = (() => {
   const phases = ["reading", "local", "ai", "saving"];
-  const labels = ["读取文档", "本机检查", "AI 复核", "生成清单"];
+  const labels = ["读取文档", "定位原文", "AI 审稿", "生成清单"];
   const units = {pages:"页", checks:"项", batches:"批"};
   const el = id => document.getElementById(id);
   const set = (node, value) => {
@@ -16,10 +16,16 @@ const ProgressView = (() => {
   function limited(task) {
     if (!["completed","partial"].includes(task?.status)) return false;
     const cov = task.coverage;
-    if (cov?.restrictedPageCount > 0 || cov?.restrictedPages?.length > 0 ||
+    const audit = cov?.fullReview;
+    if (audit && (audit.gaps?.length || audit.known === false ||
+        audit.items?.some(i => i.status !== "confirmed") ||
+        Object.values(audit.groups || {}).some(g => g && g.confirmed !== g.total) ||
+        cov.pdfVision?.unreviewedPages?.length)) return true;
+    if (cov?.fullReview?.status === "partial" || cov?.restrictedPageCount > 0 || cov?.restrictedPages?.length > 0 ||
         cov?.restrictedUnits?.length > 0 || cov?.materials?.limited?.length > 0 ||
         ["partial","failed","unavailable"].includes(cov?.pdfVision?.status)) return true;
     const summary = task.reviewSummary;
+    if (cov?.fullReview?.status === "complete") return task.status === "partial";
     if (summary?.failedBatches > 0 || summary?.skippedBatches > 0) return true;
     if (summary?.legacy && summary.coverageLimited === false) return false;
     return summary?.coverageLimited === true || task.status === "partial";
@@ -85,7 +91,7 @@ const ProgressView = (() => {
         limits.push("部分图页待核实");
       }
       const budget = task.modelCallLimit || vision?.limit;
-      if (!limits.length && budget && vision?.estimatedCalls > budget && ["pending","running"].includes(vision.status)) {
+      if (!limits.length && known(budget) && vision?.estimatedCalls > budget && ["pending","running"].includes(vision.status)) {
         limits.push("预计用量超过本轮上限，部分内容可能无法覆盖");
         predictedLimit = true;
       }
@@ -93,7 +99,7 @@ const ProgressView = (() => {
     const tag = {queued:"排队中", reading:"读取中", local:"审查中", ai:"审查中", saving:"汇总中"};
     const withImages = vision?.plannedPages?.length > 0 || p.planAdjusted || (task.pdfVision && !vision);
     const step = {
-      queued:"等待本机开始", reading:"正在读取文档并定位图表", local:"正在检查文字、数据和引用",
+      queued:"等待本机开始", reading:"正在读取文档并定位图表", local:"正在整理原文位置和佐证材料",
       ai:p.step === "vision" ? "AI 正在读取图表" : withImages ? "AI 正在核对正文与图表" : "AI 正在核对正文",
       saving:"正在生成清单"
     };
@@ -141,10 +147,10 @@ const ProgressView = (() => {
       const seconds = Math.floor(opt.sinceProgressSec);
       const delay = seconds < 60 ? seconds + " 秒" : clock(seconds * 1000);
       const model = phase === "ai" && p.lastProgressAt && p.inFlight > 0;
-      note = "本机连接正常，" + (model ? "AI 复核" : "") + "已等待 " + delay + "。" +
+      note = "本机连接正常，" + (model ? "AI 审稿" : "") + "已等待 " + delay + "。" +
         (opt.guideDismissed ? "" : "可以最小化窗口继续工作。");
     } else if (phase === "saving") {
-      note = "正在核对证据、合并意见并保存清单。";
+      note = "正在定位 AI 引用的原文，保存意见和核查范围。";
     } else if (p.step === "vision") {
       note = "正在识别表头、数值和图内分组，随后核对正文。";
     } else if (p.step === "semantic" && p.planAdjusted) {
@@ -204,11 +210,12 @@ const ProgressView = (() => {
     if (view.active && p.inFlight > 0) rows.push(["正在处理", p.inFlight + " 批"]);
     if (view.active && p.retrying > 0) rows.push(["自动补查", "有 " + p.retrying + " 批正在重试"]);
     const summary = task.reviewSummary;
-    if (known(summary?.submittedBatches)) rows.push(["正文送审", "已发起 " + summary.submittedBatches +
+    if (known(summary?.submittedBatches)) rows.push([cov.fullReview ? "核查请求" : "正文送审", "已发起 " + summary.submittedBatches +
       (known(summary.planned) ? " / " + summary.planned : "") + " 批"]);
-    if (known(summary?.returnedBatches)) rows.push(["有效返回", summary.returnedBatches + " 批"]);
+    if (known(summary?.returnedBatches)) rows.push(["格式有效", summary.returnedBatches + " 批"]);
     if (known(cov.modelReview?.calls)) rows.push(["本轮用量", cov.modelReview.calls + (cov.pdfVision?.enabled ? " 次，含预留和补查" : " 次，含补查")]);
-    if (budget) rows.push(["请求上限", budget + " 次，含自动重试"]);
+    if (known(cov.modelReview?.usage?.total_tokens)) rows.push(["服务已报告",cov.modelReview.usage.total_tokens.toLocaleString() + " Token"]);
+    if (known(budget)) rows.push(["请求上限", budget + " 次，含自动重试"]);
     const facts = el("progress-facts");
     // 旧记录只有原有的图文摘要，仍可从原入口直接展开。
     const vision = el("status-vision"), details = el("progress-details");

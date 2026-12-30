@@ -16,8 +16,15 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters, ocr, pdfvision
-from server.ai.pdf_review import _pack, _validate_values, _visual_expected, page_evidence
-from server.ai.vision_records import _join_continuations
+from server.ai.pdf_review import page_evidence
+from server.ai.vision_records import _label, decode_pages
+from server.ai.semantic import _intact_number
+from server.ai.full_review import _pieces
+from server.ai.review_plan import Target
+from server.ai.units import TextUnit
+from types import SimpleNamespace
+sys.path.insert(0, str(Path(__file__).parent))
+from test_full_review import answer
 from server.models import ApiError
 from server.orchestrator import Orchestrator
 from server.results import ResultService
@@ -112,25 +119,36 @@ def review(tmp_path, monkeypatch):
         def reply(selected, request, timeout, *, pdf_vision=False):
             system, user = request["messages"]
             content = user["content"]
-            units = json.loads(content[0]["text"] if pdf_vision else content)["units"]
-            expected = re.search(r"checkedPages 应为 (\[.*?\])", system["content"])
-            if pdf_vision and not expected:
+            body = json.loads(content[0]["text"] if pdf_vision else content)
+            units = body["units"]
+            if pinned := adapters._FULL_REQUEST.get():
+                pinned[2]()
+            if "targets" not in body:
+                assert pdf_vision
                 phase = "read"
                 pages = [int(u["id"][1:]) for u in units]
-                result = {
-                    "pages": [{"id": f"U{n}", "status": "ok", "blocks": [_table(n)]} for n in pages]
-                }
+                result = {"pages": [{"id": f"U{n}", "status": "ok", "blocks": [_table(n)]} for n in pages]}
             else:
-                phase = "audit"
-                pages = json.loads(expected[1]) if expected else []
-                result = {"findings": [], "checkedPages": pages}
+                phase = body["targets"][0]["kind"]
+                if phase == "main":
+                    phase = "audit" if pdf_vision else "text"
+                pages = body.get("imagePages", [])
+                result = answer(body)
             calls.append((phase, tuple(pages)))
             if pdf_vision:
                 pictures.append((pages, [part["image_url"]["url"] for part in content[1:]]))
             if len(calls) == pause_at:
                 orchestrator.request_interrupt(PROJECT, task["taskId"])
-            if respond:
+            if respond and phase in ("read", "audit"):
                 respond(phase, units, result)
+            # This is the mock provider's wire contract. The production runner
+            # receives explicit decisions, levels and evidence for each issue.
+            for finding in result.get("findings", []):
+                finding.setdefault("severity", "Error")
+                finding.setdefault("minTier", "strict")
+                target = finding.setdefault("targetId", finding["source"]["id"])
+                receipt = next(t for t in result["receipts"] if t["id"] == target)
+                receipt["verdict"] = finding.pop("verdict", "issue")
             return {"content": json.dumps(result, ensure_ascii=False)}
 
         monkeypatch.setattr(adapters.LocalModelGateway, "_post", staticmethod(reply))
@@ -176,7 +194,7 @@ def _vision_findings(task):
 
 def test_preexisting_flash_configuration_without_new_round_consent_sends_text_only(review):
     store, task, calls = review(legacy=True)
-    assert calls == [("audit", ())]
+    assert calls == [("text", ()), ("synthesis", ())]
     assert "pdfVision" not in task and "pdfVision" not in task["coverage"]
     assert task["coverage"]["permissions"]["inferenceFields"] == ["units", "context"]
     assert not (store.cache_dir(PROJECT) / task["documentVersion"] / "pdf-vision").exists()
@@ -185,7 +203,7 @@ def test_preexisting_flash_configuration_without_new_round_consent_sends_text_on
 
 
 @pytest.mark.parametrize("enrolled,explicit", [(11, False), (11, True), (12, False), (12, True)])
-def test_real_count_difference_survives_but_equal_counts_do_not(review, enrolled, explicit):
+def test_model_decisions_survive_equal_and_unequal_counts(review, enrolled, explicit):
     def reply(phase, units, result):
         if phase == "audit":
             result["findings"].append(
@@ -207,10 +225,10 @@ def test_real_count_difference_survives_but_equal_counts_do_not(review, enrolled
             )
 
     store, task, calls = review(enrolled=enrolled, respond=reply)
-    assert calls == [("read", (1,)), ("audit", (1,))]
+    assert calls == [("read", (1,)), ("audit", (1,)), ("synthesis", ())]
     assert _evidence(store, task, 1)["blocks"] == [_table(1)]
     issues = _vision_findings(task)
-    assert len(issues) == int(enrolled != 11)
+    assert len(issues) == 1 and issues[0]["minTier"] == "strict"
     if issues:
         source = issues[0]["source"]
         assert source["pageNo"] == 1 and source["extractedBy"] == "vision"
@@ -232,6 +250,7 @@ def test_misread_number_is_not_evidence_of_a_manuscript_conflict(review, other):
                 if other == "native_row"
                 else [_reference(units, "enrolled", "Control group enrolled 11 patients", 11)]
             )
+            result.update(unreadablePages=[1], missing={"1": "模型复查原页后确认转录不清。"})
             result["findings"].append(
                 {
                     "category": "前后矛盾",
@@ -251,6 +270,7 @@ def test_misread_number_is_not_evidence_of_a_manuscript_conflict(review, other):
 def test_omitted_native_table_values_make_the_transcript_incomplete(review, missing):
     def reply(phase, units, result):
         if phase == "read":
+            result["pages"][0]["missing"] = "缺少对应数据行或单元格。"
             rows = result["pages"][0]["blocks"][0]["rows"]
             if missing == "row":
                 rows.pop()
@@ -271,6 +291,8 @@ def test_wrong_table_number_never_marks_the_source_table_as_fully_checked(review
     def reply(phase, units, result):
         if phase == "read":
             result["pages"][0]["blocks"][0]["label"] = "Table 99. Population"
+        elif phase == "audit":
+            result.update(unreadablePages=[1], missing={"1": "模型未能确认转录的表号。"})
 
     store, task, _ = review(respond=reply)
     visual = task["coverage"]["pdfVision"]
@@ -298,7 +320,12 @@ def test_history_rejects_swapped_cached_page_images_or_restores_the_original(rev
 @pytest.mark.parametrize("pause_at", [1, 4, 5])
 def test_resume_reuses_both_passes_and_publishes_only_one_result(review, pause_at):
     store, task, calls = review(count=3, pause_at=pause_at)
-    assert calls == [("read", (1,)), ("read", (2,)), ("read", (3,)), ("audit", (1, 2)), ("audit", (3,))]
+    assert calls[:3] == [("read", (1,)), ("read", (2,)), ("read", (3,))]
+    assert {p for step, pages in calls if step == "audit" for p in pages} == {1, 2, 3}
+    assert calls[-1][0] == "synthesis"
+    journal = store.cache_dir(PROJECT) / task["documentVersion"] / "full-receipts.json"
+    ids = [k for row in json.loads(journal.read_text())["state"]["history"] for k in row["ids"]]
+    assert len(ids) == len(set(ids))
     assert task["coverage"]["pdfVision"]["reviewedPages"] == [1, 2, 3]
     assert _evidence(store, task, 3)["blocks"] == [_table(3)]
     assert len(list(store.results_dir(PROJECT).glob("*.json"))) == 1
@@ -316,20 +343,26 @@ def test_resume_during_transient_failure_repairs_only_that_call(review):
 
     store, task, calls = review(count=3, pause_at=1, respond=reply)
     assert calls.count(("read", (1,))) == 2
-    assert len(calls) == 6 and len(set(calls)) == 5
+    assert calls.count(("read", (2,))) == calls.count(("read", (3,))) == 1
+    assert {p for step, pages in calls if step == "audit" for p in pages} == {1, 2, 3}
+    assert calls[-1][0] == "synthesis"
     assert task["coverage"]["pdfVision"]["reviewedPages"] == [1, 2, 3]
     assert all(SECRET not in p.read_text() for p in store.root.rglob("*.json"))
 
 
-def test_long_continuation_can_fit_exactly_at_the_call_ceiling():
-    plan = {
-        i: {"regions": [{"kind": "table", "label": "1", "continuesFrom": i - 1}]} for i in range(1, 25)
-    }
-    plan[1]["regions"][0].pop("continuesFrom")
-    assert _pack(plan, 24, 12) == [(i, i + 1) for i in range(1, 25, 2)]
+def test_multi_page_receipts_respect_the_gateway_image_ceiling():
+    units = [TextUnit(f"p{p}", p, 1, 1, "paragraph", f"第{p}页") for p in range(1, 25)]
+    fragments = {f"U{u.page}": (u, u.text) for u in units}
+    targets = [Target(k, "main", (k,)) for k in fragments]
+    plan = SimpleNamespace(fragments=fragments, capacity=65000,
+                           row=lambda k: {"id": k, "text": fragments[k][1]})
+    groups = list(_pieces(plan, targets, 8192, set(range(1, 25))))
+    assert [len(g) for g in groups] == [3] * 8
+    assert [item for group in groups for item in group] == targets
 
 
-def test_call_limit_is_shared_and_pages_without_both_receipts_stay_visible(review):
+def test_call_limit_is_shared_and_pages_without_both_receipts_stay_visible(review, monkeypatch):
+    monkeypatch.setenv("PAPERCHECK_OUTPUT_TOKENS", "1000")
     def reverse(phase, units, result):
         if phase == "read":
             result["pages"].reverse()
@@ -340,10 +373,14 @@ def test_call_limit_is_shared_and_pages_without_both_receipts_stay_visible(revie
     read = {n for phase, pages in calls if phase == "read" for n in pages}
     audited = {n for phase, pages in calls if phase == "audit" for n in pages}
     assert read and audited and read & audited
-    assert visual["reviewedPages"] == sorted(read & audited)
-    assert visual["unreviewedPages"] == sorted(set(range(1, 26)) - (read & audited))
+    unresolved = {int(i["location"].split()[1]) for i in task["coverage"]["fullReview"]["items"]
+                  if i["group"] == "main" and "页图转录" in i["location"] and i["status"] != "confirmed"}
+    reviewed = (read & audited) - unresolved
+    assert visual["reviewedPages"] == sorted(reviewed)
+    assert visual["unreviewedPages"] == sorted(set(range(1, 26)) - reviewed)
     assert visual["transcribedPages"] == sorted(read)
-    assert visual["estimatedCalls"] > visual["limit"] == visual["calls"] == 24
+    assert visual["estimatedCalls"] > visual["limit"] == 24
+    assert visual["calls"] == sum(bool(pages) for _, pages in calls)
     for n in (1, 2):
         assert _evidence(store, task, n)["blocks"] == [_table(n)]
 
@@ -354,44 +391,29 @@ def test_damaged_worker_receipt_on_resume_does_not_reset_the_spent_budget(review
 
     _, task, calls = review(count=25, limit=24, pause_at=16, while_paused=truncate)
     visual = task["coverage"]["pdfVision"]
-    assert len(calls) <= 24 and visual["calls"] == len(calls)
+    assert len(calls) <= 24 and visual["calls"] == sum(bool(pages) for _, pages in calls)
     assert visual["status"] != "completed" and visual["unreviewedPages"]
 
 
 @pytest.mark.parametrize("code,other", [("14-2", "14-1"), ("1a", "1b"), ("S1A", "S1B"), ("A.1", "A.2")])
 def test_full_printed_table_number_distinguishes_sibling_tables(code, other):
-    entry = {"kinds": ["table"], "regions": [{"kind": "table", "label": code.upper()}]}
-    block = _table(1)
-    record = {"status": "ok", "blocks": [block]}
-    block["label"] = f"Table {code}. Population"
-    assert _visual_expected(entry, record)
-    block["label"] = f"Table {other}. Population"
-    assert not _visual_expected(entry, record)
+    assert _label(f"Table {code}. Population") != _label(f"Table {other}. Population")
 
 
 @pytest.mark.parametrize("number", ["11", "11.2"])
 def test_english_full_stop_preserves_numeric_evidence(number):
-    ref = {"quote": f"Control group mean was {number}.", "value": number}
-    related = {"quote": "Control group ｜ 12", "value": "12"}
-    _validate_values([ref, related])
-    with pytest.raises(ValueError):
-        _validate_values([{**ref, "value": "1"}, related])
+    quote = f"Control group mean was {number}."
+    assert _intact_number(number, quote)
+    assert not _intact_number("1", quote)
 
 
-@pytest.mark.parametrize("week,expected", [(1, True), (8, False)])
-def test_continuation_checks_printed_timepoint_before_inheriting_row(week, expected):
-    first = {
-        "kind": "table",
-        "columns": ["Group", "Week 1"],
-        "rows": [["Control", "10"]],
-        "label": "Table 1",
-    }
-    second = {"kind": "table", "columns": ["Group", f"Week {week}"], "rows": [["", "20"]], "label": ""}
-    records = {1: {"blocks": [first]}, 2: {"blocks": [second]}}
-    plan = {2: {"regions": [{"kind": "table", "continuesFrom": 1, "label": "1"}]}}
-    _join_continuations(records, plan)
-    assert (second.get("continuedRow") == "Control") is expected
-    assert second["rows"] == [["", "20"]]
+@pytest.mark.parametrize("week", [1, 8])
+def test_transcript_never_inherits_an_unprinted_row_from_an_adjacent_page(week):
+    a = {"kind": "table", "columns": ["Group", "Week 1"], "rows": [["Control", "10"]], "label": "Table 1"}
+    b = {"kind": "table", "columns": ["Group", f"Week {week}"], "rows": [["", "20"]], "label": ""}
+    reply = {"pages": [{"id": f"U{i}", "status": "ok", "blocks": [b]} for i, b in enumerate([a, b], 1)]}
+    records = decode_pages(json.dumps(reply), [1, 2])
+    assert records[1]["blocks"] == [a] and records[2]["blocks"] == [b]
 
 
 @pytest.mark.parametrize("state", ["ok", "empty", "unclear"])
@@ -404,7 +426,7 @@ def test_image_only_draft_needs_readable_evidence_to_publish_a_result(review, st
     assert task["coverage"]["readablePageCount"] == 0
     visual = task["coverage"]["pdfVision"]
     if state == "ok":
-        assert calls == [("read", (1,)), ("audit", (1,))]
+        assert calls == [("read", (1,)), ("audit", (1,)), ("synthesis", ())]
         assert visual["reviewedPages"] == [1] and visual["coveredTextBatches"] == 1
         assert _evidence(store, task, 1)["blocks"] == [_table(1)]
     else:
@@ -418,7 +440,7 @@ def test_incomplete_cache_at_aggregation_cannot_make_a_false_clean_result(review
         (folder / "pdf-vision" / "page-0001.json").write_text("{incomplete")
 
     store, task, calls = review(pause_at=2, while_paused=truncate)
-    assert calls == [("read", (1,)), ("audit", (1,))]
+    assert calls == [("read", (1,)), ("audit", (1,)), ("synthesis", ())]
     visual = task["coverage"]["pdfVision"]
     if task["status"] == "completed":
         assert _evidence(store, task, 1)["blocks"] == [_table(1)]
@@ -458,7 +480,8 @@ def test_missing_second_pass_page_acknowledgement_is_repaired_once(review):
             result.pop("checkedPages")
 
     _, task, calls = review(count=2, respond=reply)
-    assert calls == [("read", (1,)), ("read", (2,)), ("audit", (1, 2)), ("audit", (1, 2))]
+    assert calls[:4] == [("read", (1,)), ("read", (2,)), ("audit", (1, 2)), ("audit", (1, 2))]
+    assert {step for step, pages in calls[4:]} == {"synthesis"}
     assert task["coverage"]["pdfVision"]["reviewedPages"] == [1, 2]
 
 
@@ -491,20 +514,16 @@ def test_local_page_render_error_does_not_count_as_model_traffic_or_drop_other_p
     assert task["status"] == "partial" and "模型输出格式无效" not in visual["reason"]
 
 
-def test_timepoint_cannot_supply_a_missing_patient_count_discrepancy():
-    refs = [{"quote": "Control group ｜ 11"}, {"quote": "Control group enrolled 11 patients at week 8."}]
-    with pytest.raises(ValueError):
-        _validate_values(refs, "前后矛盾", "同一对照组的患者数量不同，请核对。")
+def test_visual_claim_must_quote_the_actual_given_value():
+    from server.ai.review_tools import calculate
+    text = "Control group enrolled 11 patients at week 8."
+    unit = TextUnit("q", 1, 1, 1, "paragraph", text)
+    request = {"operation": "sum", "id": "total", "operands": [{"id": "U1", "quote": text, "value": "12"}]}
+    assert calculate(request, {"U1": (unit, text)})["status"] == "unavailable"
 
 
 def test_a_fragment_after_a_thousands_separator_is_not_the_printed_value():
-    with pytest.raises(ValueError):
-        _validate_values(
-            [
-                {"quote": "Control group ｜ 1,200", "value": "200"},
-                {"quote": "Control group enrolled 11 patients", "value": "11"},
-            ]
-        )
+    assert not _intact_number("200", "Control group ｜ 1,200")
 
 
 @pytest.mark.parametrize("layout", ["column", "paired", "missing"])
@@ -540,13 +559,15 @@ def test_flow_tracks_duplicate_counts_on_separate_branches(review, monkeypatch, 
     def reply(phase, units, result):
         if phase == "read":
             result["pages"][0]["blocks"] = [block]
+        elif phase == "audit" and layout == "missing":
+            result.update(unreadablePages=[1], missing={"1": "分支缺少人数标注。"})
 
     store, task, calls = review(create_pdf=create_pdf, respond=reply)
-    assert calls == [("read", (1,)), ("audit", (1,))]
+    assert calls == [("read", (1,)), ("audit", (1,)), ("synthesis", ())]
     assert _evidence(store, task, 1)["blocks"] == [block]
     visual = task["coverage"]["pdfVision"]
     if layout == "missing":
         assert visual["unreviewedPages"] == [1] and visual["status"] == "partial"
     else:
         assert visual["reviewedPages"] == [1] and visual["status"] == "completed"
-        assert visual["details"][0]["verifiedFlowLabels"] == 3
+        assert visual["details"][0]["rows"] == len(rows)

@@ -23,7 +23,7 @@ const model = {modelConfigId:"session-" + "a".repeat(32),configured:true,model:"
 const files = Array.from({length:11},(_,i) => ({path:"主稿" + (i+1) + ".docx",role:"report",size:1,
   studyIds:i === 10 ? [] : ["CL-101"]}));
 files.push({path:"专属.xlsx",role:"support",size:1});
-const reports = files.slice(0,-1).map(({path},i) => ({path,references:i === 1 ? [{path:"专属.xlsx"}] : []}));
+const reports = files.slice(0,-1).map(({path}) => ({path,references:[]}));
 const errors = [], submissions = [], downloads = [];
 let tasks = [], group, invalid = false, page;
 function makeGroup(selected) {
@@ -118,10 +118,15 @@ try {
   assert.equal("comparison" in submissions[0],false);
   assert.equal(await el("results-comparison").isVisible(),false);
   await main();
+  await click("btn-material-next");
+  assert.equal(await el("material-main").inputValue(),"主稿2.docx");
+  assert.equal(await el("material-all").isChecked(),false);
+  await el("material-all").check();
+  await click("btn-material-prev");
   await el("comparison-enable").check();
   assert.equal(await options.count(),11);
   assert.equal(await page.locator("#comparison-options :checked").count(),0);
-  await has("comparison-options","研究编号待确认");
+  await has("comparison-options","请按相对路径核对互查范围");
   for (let i=0;i<11;i++) {
     await options.nth(i).check();
     assert.equal(await el("btn-start-review").isDisabled(),[0,10].includes(i));
@@ -145,7 +150,7 @@ try {
   await click("btn-start-review");
   await el("results-comparison").waitFor();
   const {plans,comparison} = submissions[1];
-  assert.deepEqual(comparison,{mode:"local",members:reports.slice(0,2).map(r => r.path)});
+  assert.deepEqual(comparison,{mode:"ai",members:reports.slice(0,2).map(r => r.path)});
   assert.deepEqual(plans[1].references,["专属.xlsx"]);
   assert.equal(plans.some(p => p.references.some(r => plans.some(other => other.main === r))),false);
   await click("results-comparison");

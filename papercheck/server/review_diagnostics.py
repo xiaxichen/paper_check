@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 from .models import unique_json_fields
@@ -15,6 +16,7 @@ _CHECK_FORMAT = "请确认所选模型支持按要求输出 JSON，再重试。"
 _CHECK_NETWORK = "请检查网络和模型服务是否可用，恢复后重试。"
 _CHECK_LENGTH = "请确认模型的输出长度设置，或选用支持更长输出的模型重试。"
 _MESSAGES = {
+    "thinking_rejected": ("模型服务拒绝了思考参数。", "请在模型设置中核对服务地址、模型名称和思考模式后重试。"),
     "timeout": ("模型服务请求超时。", "请检查网络和服务负载，稍后重试。"),
     "connection": ("模型服务连接失败。", "请核对服务地址、网络和本机服务运行状态，再重试。"),
     "disconnected": ("模型服务连接失败，传输中断。", _CHECK_NETWORK),
@@ -34,6 +36,8 @@ _MESSAGES = {
     "sensitive": ("模型响应含敏感信息，已丢弃。", "请核对服务的数据处理方式，确认安全后重试。"),
     "invalid_json": ("模型回复无法解析为有效 JSON。", _CHECK_FORMAT),
     "root_type": ("模型回复的 JSON 顶层结构异常。", "请确认模型可返回包含 findings 的 JSON 对象后重试。"),
+    "receipt": ("逐项回执缺失或校验失败。", "查看未完成编号和批次，仅补查缺项。"),
+    "input_capacity": ("本批超过模型输入安全容量。", "请拆分超长材料或使用可容纳完整背景的模型。"),
     "missing_findings": ("模型回复缺少 findings 意见列表。", _CHECK_FORMAT),
     "findings_type": ("模型回复中的 findings 字段类型异常。", "请确认模型能将 findings 作为数组返回，再重试。"),
     "too_many_findings": ("模型回复超过每批 30 条意见的上限。", "请换用能遵循每批条数要求的模型重试。"),
@@ -43,6 +47,8 @@ _MESSAGES = {
     "materials": ("本批佐证未通过本机核对，已停止提交。", "请核对原稿和选定的佐证材料，再重试。"),
     "snapshot": ("原稿快照已变更，停止发送。", "请核对当前原稿并重新选稿。"),
     "image": ("受影响的页图未取得有效复核结果。", "请核对原页和图文审查设置，再重试。"),
+    "page_receipt": ("页图复核缺少有效的逐页确认，或回执页码与送审范围不符。",
+                     "对照页图转录与核查范围。需要再次发出页图时，另开一轮并确认发送范围。"),
     "access": ("模型服务访问受限。", "请核对模型的访问权限和账户状态，确认后重试。"),
     "limit": ("已达到审查请求上限，后续范围未送审。", "请核对剩余范围和本轮请求上限。"),
     "skipped": ("模型服务未就绪，本批暂停。", "请查看前面批次的失败详情，处理后重试。"),
@@ -143,9 +149,74 @@ def connection_error(code: str) -> str:
 class ReviewFormatError(ValueError):
     """A typed failure with a safe printable message and no offending text."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, kind: str = ""):
         self.code = _resolve_code(code)
+        self.kind = kind if self.code == "invalid_json" and isinstance(kind,str) and kind in _JSON_CAUSES else ""
+        self.detail = _JSON_CAUSES.get(self.kind, "")
         super().__init__(_message(self.code)[0])
+
+
+_JSON_CAUSES = {
+    "unfinished":"模型回复的 JSON 在结束前中断或缺少闭合符号，未采用不完整回执。",
+    "trailing":"模型回复包含多个 JSON 值或额外文字，未采用混合回执。",
+    "escape":"模型回复的 JSON 字符串转义或换行无效。",
+    "fields":"模型回复的 JSON 含重复字段，无法确定应采用的值。",
+    "number":"模型回复的 JSON 含无效数值。",
+    "unicode":"模型回复的 JSON 含无效的 Unicode 字符。",
+    "depth":"模型回复的 JSON 嵌套过深。",
+    "syntax":"模型回复的 JSON 语法有误，请核对引号、冒号和分隔符。",
+}
+
+
+def _fields(pairs):
+    try:
+        return unique_json_fields(pairs)
+    except ValueError:
+        raise ReviewFormatError("invalid_json",kind="fields") from None
+
+
+def _finite(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ReviewFormatError("invalid_json",kind="number")
+    return number
+
+
+def strict_document(text: str):
+    """One complete model payload. Report only a predefined cause, never decoded data."""
+    try:
+        data = json.loads(text,object_pairs_hook=_fields,parse_constant=_finite,parse_float=_finite)
+        # The platform recursion budget varies. Our schemas use fewer than
+        # ten nested containers; never pass pathological trees downstream.
+        stack = [(data, 1)]
+        while stack:
+            current,depth = stack.pop()
+            if depth > 64:
+                raise ReviewFormatError("invalid_json",kind="depth")
+            children = current.values() if isinstance(current,dict) else current if isinstance(current,list) else ()
+            stack.extend((item, depth+1) for item in children if isinstance(item,(dict,list)))
+        if "\\u" in text or re.search("[\ud800-\udfff]",text):
+            # Avoid passing unpaired escaped surrogates into local JSON caches.
+            json.dumps(data,ensure_ascii=False).encode("utf-8")
+        return data
+    except ReviewFormatError:
+        raise
+    except json.JSONDecodeError as exc:
+        if exc.msg=="Extra data":
+            kind = "trailing"
+        elif exc.pos>=len(text.rstrip()) or exc.msg.startswith("Unterminated string"):
+            kind = "unfinished"
+        elif "escape" in exc.msg or "control character" in exc.msg:
+            kind = "escape"
+        else:
+            kind = "syntax"
+    except RecursionError:
+        kind = "depth"
+    except UnicodeError:
+        kind = "unicode"
+    except (TypeError,ValueError,OverflowError):
+        kind = "syntax"
+    raise ReviewFormatError("invalid_json",kind=kind)
 
 
 def _reject_constant(_value):
@@ -207,13 +278,14 @@ def unwrap_review_text(text: str) -> str:
     return text
 
 
-def parse_findings(text: str) -> list:
+def parse_findings(text: str, *, full: bool = False) -> list:
+    return parse_review(text, full=full)["findings"]
+
+
+def parse_review(text: str, *, full: bool = False) -> dict:
     """Check the envelope only. Candidate evidence is verified separately."""
     text = unwrap_review_text(text)
-    try:
-        data = json.loads(text, object_pairs_hook=unique_json_fields, parse_constant=_reject_constant)
-    except (ValueError, TypeError, RecursionError):
-        raise ReviewFormatError("invalid_json") from None
+    data = strict_document(text)
     if not isinstance(data, dict):
         raise ReviewFormatError("root_type")
     if "findings" not in data:
@@ -221,6 +293,8 @@ def parse_findings(text: str) -> list:
     rows = data["findings"]
     if not isinstance(rows, list):
         raise ReviewFormatError("findings_type")
-    if len(rows) > 30:
+    # The service response is already byte-bounded in read_model_reply.
+    # Preserve the original response contract on legacy checkpoint replay.
+    if not full and len(rows) > 30:
         raise ReviewFormatError("too_many_findings")
-    return rows
+    return data

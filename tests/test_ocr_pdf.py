@@ -1,6 +1,8 @@
 """Offline layout, confidence and restricted-coverage tests with synthetic pages."""
 
 from pathlib import Path
+import base64
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,8 +15,8 @@ from openpyxl import load_workbook
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "papercheck"))
 
-from server import ocr
-from server.ai.figure_reuse import _single_line_markers
+from server import adapters, model_settings, ocr
+from read_3033_config_fixture import paragraph_opinion, review_model
 from server.browser import evidence, preview_path
 from server.exporter import export_to_docx, export_to_xlsx
 from server.locator import LocatorQuery, build_locator_from_pdf
@@ -27,13 +29,14 @@ from server.snapshot import SnapshotService
 from server.store import Store
 
 
-def review(tmp_path, pdf):
+def review(tmp_path, pdf, quote=None):
     store = Store(tmp_path / "review")
     snapshots = SnapshotService(store)
     snapshots.create_project("demo")
-    task, _ = snapshots.create_review("demo", "case", str(pdf))
-    results = ResultService(store)
-    done = Orchestrator(store, results).start_review("demo", task["taskId"])
+    with review_model(paragraph_opinion(quote)) as model:
+        task, _ = snapshots.create_review("demo", "case", str(pdf), model)
+        results = ResultService(store)
+        done = Orchestrator(store, results).start_review("demo", task["taskId"])
     return store, results, done
 
 
@@ -313,7 +316,7 @@ def test_page_17_retry_and_export_even_when_zero_rows(tmp_path, typo):
             else:
                 page.insert_text((32, 105), f"Case {n}.")
         pdf.save(path)
-    store, _, done = review(tmp_path, path)
+    store, _, done = review(tmp_path, path, "样品已验收。。" if typo else None)
     assert done["status"] == "partial"
     assert "第 17 页" in done["restrictedNote"] and "模糊" in done["restrictedNote"]
     area, = done["coverage"]["restrictedPages"]
@@ -352,18 +355,18 @@ def test_blurred_chart_is_only_a_coverage_gap(tmp_path):
         p.insert_text((145, 336), "图 5 月度指标变化", fontname="china-s")
         p.insert_text((45, 400), "记录详见图 5。样本已采集。。", fontname="china-s")
         pdf.save(path)
-    store, results, task = review(tmp_path, path)
+    store, results, task = review(tmp_path, path, "样本已采集。。")
     assert task["status"] == "partial"
     assert "图 5" in task["restrictedNote"] and "模糊" in task["restrictedNote"]
     row, = task["findings"]
-    assert row["ruleId"] == "AI02-PUNCT-DUP"
+    assert row["ruleId"] == "MODEL-REVIEW" and row["source"]["excerpt"] == "样本已采集。。"
     args = {k: [task[k]] for k in ("resultId", "projectId", "documentVersion")}
     proof = evidence(store, results, task["taskId"], {**args, "findingId": [row["id"]]})
     assert preview_path(store, proof, proof["source"]["locationId"]).is_file()
 
 
 @pytest.mark.parametrize("case", ["single", "second", "faint-second", "no-axes", "no-markers"])
-def test_greyscale_trend_requires_axes_and_one_stable_trace(case):
+def test_greyscale_chart_keeps_all_traces_and_only_the_model_assesses_them(case, tmp_path, monkeypatch):
     with pymupdf.open() as draft:
         p = draft.new_page(width=430, height=204)
         if case != "no-axes":
@@ -376,8 +379,23 @@ def test_greyscale_trend_requires_axes_and_one_stable_trace(case):
         if case in ("second", "faint-second"):
             shade = .12 if case == "second" else .7
             p.draw_line((52, 136), (356, 48), color=(shade,)*3, width=2.3)
-        measured = _single_line_markers(p.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY))
-    if case == "single":
-        assert len(measured) == len(points) and measured[2] > measured[3]
-    else:
-        assert not measured
+        image = p.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY).tobytes("png")
+    monkeypatch.setattr(adapters, "_profiles", {})
+    monkeypatch.setattr(model_settings, "check_profile", lambda _: "sent")
+    model = model_settings.SavedModels(Store(tmp_path/"profiles")).configure(
+        {"endpoint":"https://api.deepseek.com", "model":"deepseek-flash", "apiKey":"synthetic-fixture"})["modelConfigId"]
+    task = adapters.model_task_fields(model, pdf_vision=True)
+    calls = []
+    def fixed(_, request, timeout, *, pdf_vision):
+        assert pdf_vision
+        parts = request["messages"][1]["content"]
+        calls.append(base64.b64decode(parts[1]["image_url"]["url"].split(",")[1]))
+        return {"content":json.dumps({"checkedPages":[1], "findings":[],
+                                      "unreadablePages":[] if case == "single" else [1]})}
+    monkeypatch.setattr(adapters.LocalModelGateway, "_post", staticmethod(fixed))
+    payload = {"messages":[{"role":"system","content":"按原始图像判断可读性。"},
+                           {"role":"user","content":json.dumps({"units":[{"id":"U1","text":"灰度图"}]})}]}
+    answer = adapters.LocalModelGateway(task).complete_pdf(model,payload,[image])
+    assert calls == [image]
+    result = json.loads(answer["content"])
+    assert result["findings"] == [] and result["unreadablePages"] == ([] if case=="single" else [1])

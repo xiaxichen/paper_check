@@ -57,7 +57,7 @@ async function decide(index,value) {
 
 async function evidence(item,index) {
   const ref = [item.source,...item.related][index];
-  const [response] = await Promise.all([ready("/evidence"),el("triage-refs").locator("button").nth(index).click()]);
+  const [response] = await Promise.all([ready("/evidence"),el("triage-refs").locator(".triage-ref").nth(index).click()]);
   assert.equal(response.status(),200);
   const detail = await response.json();
   assert.equal(detail.findingId,item.id);
@@ -68,6 +68,51 @@ async function evidence(item,index) {
   await el("triage-evidence-status").filter({hasText:"已核对"}).waitFor();
   await el("triage-evidence-body").filter({hasText:ref.excerpt}).waitFor();
   return source.displayText;
+}
+
+async function inspectSavedRecord(candidate) {
+  assert.equal(await el("inspect-dialog").count(),1);
+  const localReads = calls.filter(p=>p==="/api/chat/list").length;
+  const before = calls.filter(p => /\/(evidence|results|model|triage|recheck)(\/|$)/.test(p));
+  if (candidate) await click("triage-inspect");
+  else await el("findings-body").locator(".inspect-open").first().click();
+  await visible("inspect-dialog");
+  const body = el("inspect-content");
+  await visible("inspect-origin");
+  assert.equal(await page.locator('[data-inspect-command="chat"]').getAttribute("aria-pressed"),"true");
+  await page.locator('[data-inspect-command="trace"]').click();
+  const trace = await body.innerText();
+  assert.match(trace,/本轮清单保存/);
+  assert.match(trace,/本机时段|已保存|清单保存/);
+  if (candidate) {
+    assert.match(trace,/第 1 批第 17 条/);
+    assert.ok(trace.includes(candidate.checkReason));
+  }
+  if (phase === "first") await shot(candidate ? "02a-待核过程" : "01a-正式意见过程");
+  if (!candidate && phase === "first") {
+    await el("inspect-input").fill("/");
+    await visible("inspect-commands");
+    await el("inspect-dialog").screenshot({path:join(out,"01b-查询命令.png")});
+    await el("inspect-input").press("Escape");
+    await hidden("inspect-commands");
+    await visible("inspect-dialog");
+  }
+  for (const cmd of ["why","evidence","scope"]) {
+    await el("inspect-input").fill("/" + cmd);
+    await el("inspect-input").press("Enter");
+    assert.equal(await page.locator('[data-inspect-command="'+cmd+'"]').getAttribute("aria-pressed"),"true");
+    const answer = await body.innerText();
+    assert.ok(!answer.includes("本条仅用于检查过滤后的隔离"));
+    if (cmd === "why" && candidate) assert.ok(answer.includes(candidate.reason));
+    if (cmd === "evidence" && candidate) assert.ok(answer.includes(candidate.source.excerpt));
+    if (cmd === "scope") assert.match(answer,/19 个章节/);
+    if (candidate && phase === "first") await shot("02b-" + cmd);
+  }
+  assert.equal(calls.filter(p=>p==="/api/chat/list").length,localReads+1);
+  assert.equal(calls.filter(p=>p==="/api/chat/send").length,0);
+  await click("inspect-close");
+  assert.equal(await body.textContent(),"");
+  assert.deepEqual(calls.filter(p => /\/(evidence|results|model|triage|recheck)(\/|$)/.test(p)),before);
 }
 
 async function testConcurrentEdit() {
@@ -139,6 +184,7 @@ try {
     await hidden("settings-overlay");
     step = "start";
     await click("btn-start-review");
+    await click("scope-confirm");
   } else {
     step = "open saved round";
     await click("btn-history-home");
@@ -154,14 +200,17 @@ try {
     return {identity:{projectId,taskId,documentVersion,resultId},summary:reviewSummary,count:state.allFindings.length};
   });
   await shot(phase === "first" ? "01-审查概况" : "06-重启后清单");
-  assert.deepEqual([summary.totalUnits,summary.planned,summary.submittedBatches,summary.returnedBatches],[19,1,1,1]);
-  assert.deepEqual([summary.submittedUnits,summary.reviewedUnits],[19,19]);
-  assert.deepEqual([summary.returned,summary.admitted,summary.pending,summary.rejected],[23,16,6,1]);
-  assert.equal(summary.formalAI + summary.formalLocal + summary.formalJoint,count);
-  assert.equal(summary.coverageLimited,false);
-  assert.equal(await el("coverage-note").isVisible(),false);
-  assert.equal(await el("result-notice-title").innerText(),"审查完成");
+  assert.deepEqual([summary.totalUnits,summary.planned,summary.submittedBatches,summary.returnedBatches],[44,3,3,3]);
+  assert.deepEqual([summary.submittedUnits,summary.reviewedUnits],[44,38]);
+  assert.deepEqual([summary.returned,summary.admitted,summary.pending,summary.rejected],[23,16,6,0]);
+  assert.deepEqual([summary.formalAI,summary.formalLocal,summary.formalJoint,count],[16,0,0,16]);
+  assert.equal(await page.evaluate(() => state.currentTask.reviewMode),"ai-only");
+  assert.equal(summary.coverageLimited,true);
+  assert.equal(await el("coverage-note").isVisible(),true);
+  assert.match(await el("result-notice-title").innerText(),/部分内容待核实/);
   assert.equal(calls.filter(p => p.includes("/triage/")).length,0);
+  step = "formal inspection";
+  await inspectSavedRecord();
   step = "read candidates";
   const [response] = await Promise.all([ready("/triage/list"),click("triage-open")]);
   assert.equal(response.status(),200);
@@ -173,6 +222,8 @@ try {
   assert.equal(item.source.excerpt,"分析采用 PBPK 模型。");
   assert.equal(await el("triage-origin").innerText(),"模型返回 · 第 1 批第 17 条");
   await shot(phase === "first" ? "02-人工核实" : "07-重启后反馈");
+  step = "candidate inspection";
+  await inspectSavedRecord(item);
   step = "source";
   const position = await evidence(item,0);
   if (phase === "first") {
@@ -184,7 +235,7 @@ try {
     await click("office-close");
     await click("triage-return");
     step = "related evidence";
-    const pair = view.items.findIndex(row => row.checkCode === "relation");
+    const pair = view.items.findIndex(row => row.checkCode === "uncertain" && row.related.length === 1);
     assert.ok(pair >= 0);
     await el("triage-list").locator("button").nth(pair).click();
     const related = await evidence(view.items[pair],1);
@@ -228,6 +279,7 @@ try {
   console.error("Step",step,"errors",errors,"last requests",calls.slice(-7));
   console.error("Status",await page.evaluate(() => ["failed-reason","review-range","review-candidates","triage-status","triage-error"]
     .map(id => document.getElementById(id)?.textContent).join(" / ")).catch(() => "unavailable"));
+  console.error(await page.evaluate(()=>state.currentTask?.reviewSummary));
   await shot("debug-"+phase).catch(() => {});
   throw error;
 } finally { await browser.close(); }

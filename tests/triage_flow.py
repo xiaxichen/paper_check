@@ -1,6 +1,6 @@
 """Run the candidate review UI against the workspace or --app's embedded service.
 
-Generate a 19-chapter DOCX, return one synthetic model batch, restart the service
+Generate a 19-chapter DOCX, issue explicit AI-only decisions, restart the service
 and check all exported files. The storage root, HOME and browser are temporary.
 """
 from __future__ import annotations
@@ -42,8 +42,9 @@ def make_report(path):
     for n in range(1, 20):
         document.add_heading(f"第 {n} 章 合成研究记录", level=1)
         if n <= 16:
-            note = NOTES[n-1] if n <= len(NOTES) else ""
-            document.add_paragraph(f"示例段落 {n} 中有句句重复。{note}")
+            document.add_paragraph(f"示例段落 {n} 中有句句重复。")
+            if n <= len(NOTES):
+                document.add_paragraph(NOTES[n-1])
         elif n == 17:
             document.add_paragraph(LEFT)
         elif n == 18:
@@ -59,7 +60,8 @@ def findings(units):
         return {"id": matched["id"], "quote": quote or needle}
 
     def issue(category, reason, source, *related):
-        return {"category": category, "reason": reason, "source": source, "related": list(related)}
+        return {"category": category, "reason": reason, "source": source, "related": list(related),
+                "targetId": source["id"], "severity":"Warning", "minTier":"standard"}
 
     checked = [issue("错字", "句字重复。", ref(f"示例段落 {n} 中有", "句句")) for n in range(1, 17)]
     checked.extend(issue("报告遗漏", reason, ref(note)) for note, reason in zip(NOTES, REASONS))
@@ -83,9 +85,24 @@ class LocalModel(SyntheticModel):
         else:
             raw = body["messages"][-1]["content"]
             assert self.server.private_root not in raw and "/Users/" not in raw and REPORT not in raw
-            self.server.calls.append("review")
-            assert self.server.calls.count("review") == 1
-            text = json.dumps({"findings": findings(json.loads(raw)["units"])}, ensure_ascii=False)
+            data = json.loads(raw)
+            kind = data["targets"][0]["kind"]
+            self.server.calls.append(kind)
+            rows = findings(data["units"]) if kind == "main" else []
+            if kind == "recheck":
+                assert list(data["candidateQuestions"]) == ["C1_23"]
+            else:
+                assert kind in ("main", "synthesis")
+            # Six additional, independently addressed source paragraphs carry
+            # explicit requests for human judgment. The unmatched quotation is
+            # sent back to this same fixture, which withdraws it on recheck.
+            verdicts = {r["targetId"]: "uncertain" if 16 <= i < 22 else "issue"
+                        for i,r in enumerate(rows)}
+            units = {u["id"]:u["text"] for u in data["units"]}
+            receipts = [{"id": t["id"], "verdict": verdicts.get(t["id"], "clear"),
+                         "quotes": {k: units[k] for k in t["refs"]}} for t in data["targets"]]
+            text = json.dumps(dict(batch=data["batch"], findings=rows, receipts=receipts,
+                keepIds=[r["id"] for r in data.get("priorFindings",[])]),ensure_ascii=False)
         self._reply({"choices": [{"finish_reason": "stop", "message": {"content": text}}]})
 
 
@@ -144,7 +161,8 @@ def run(args):
                         print(result.stderr.replace(session, "[session]")[-2500:], file=sys.stderr)
                         raise RuntimeError("Candidate review failed during " + phase)
                     runs[phase] = json.loads(result.stdout)
-                assert model.calls == ["catalog", "probe", "review"], model.calls
+                # Corrections precede synthesis so the final review also sees corrected opinions.
+                assert model.calls == ["catalog", "probe", "main", "recheck", "synthesis"], model.calls
                 assert digest == sha256(sample.read_bytes()).digest()
         finally:
             model.shutdown()

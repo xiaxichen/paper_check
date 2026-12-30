@@ -76,7 +76,8 @@ class DemoModel(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        units = json.loads(req["messages"][-1]["content"])["units"]
+        data = json.loads(req["messages"][-1]["content"])
+        units = data["units"]
         claims = [u for u in units if "分配" in u["text"]]
         def evidence(c):
             return {"id": c["id"], "quote": c["text"]}
@@ -88,7 +89,11 @@ class DemoModel(BaseHTTPRequestHandler):
         if len(weight)==2 and "均由受试者自行填报" in weight[1]["text"]:
             rows.append({"source":evidence(weight[0]),"related":[evidence(weight[1])],
                          "reason":"同一批基线体重在分析和附录中记载的来源不同，请核对。","category":"前后矛盾"})
-        body = json.dumps({"choices":[{"message":{"content":json.dumps({"findings":rows})}}]}).encode()
+        texts = {unit["id"]: unit["text"] for unit in units}
+        receipts = [{"id": t["id"], "verdict": "clear",
+                     "evidence": [{"id": key, "quote": texts[key]} for key in t["refs"]]} for t in data["targets"]]
+        result = {"batch": data["batch"], "receipts": receipts, "findings": rows}
+        body = json.dumps({"choices":[{"message":{"content":json.dumps(result, ensure_ascii=False)}}]}).encode()
         self.send_response(200)
         self.send_header("Content-Length",str(len(body)))
         self.end_headers()
@@ -96,7 +101,7 @@ class DemoModel(BaseHTTPRequestHandler):
 
 
 def check_files(output, label, count):
-    table = Document(output/(label+".docx")).tables[-1]
+    table = Document(output/(label+".docx")).tables[1]
     docx = [[c.text for c in row.cells] for row in table.rows]
     book = load_workbook(output/(label+".xlsx"),read_only=True)
     try:
@@ -128,6 +133,7 @@ def main():
     live = args.deepseek
     with tempfile.TemporaryDirectory(prefix="papercheck-ui-") as temp, ExitStack() as stack:
         temporary = Path(temp)
+        browser_env.update(HOME=temp, CFFIXED_USER_HOME=temp, TMPDIR=temp)
         for letter in ("A","B"):
             shutil.copyfile(ROOT/"tests/fixtures/lighting"/("园区照明跟踪报告-"+letter+".pdf"),temporary/(letter+".pdf"))
         for i in [0,1]:
@@ -191,7 +197,8 @@ def main():
                 messages=json.loads(body)["messages"]
                 if messages==[{"role":"user","content":"Reply OK."}]:
                     requests.append("probe")
-                elif len(messages)==2 and "合成研究报告" in messages[1]["content"]:
+                elif len(messages)==2 and ("合成研究报告" in messages[1]["content"] or
+                                            (not live and destination.hostname == "127.0.0.1")):
                     requests.append("review")
                 else:
                     raise RuntimeError("Unexpected model data")
@@ -206,7 +213,7 @@ def main():
             if _resolve(config).endpoint==local+"/chat/completions":
                 return send(gateway, config, payload)
             # Only the synthetic allocation example is allowed in a live request.
-            if calls>=2 or "合成研究报告" not in payload["messages"][-1]["content"]:
+            if live and (calls>=2 or "合成研究报告" not in payload["messages"][-1]["content"]):
                 raise RuntimeError("Unexpected model input")
             calls+=1
             return send(gateway, config, payload)
@@ -223,7 +230,8 @@ def main():
             return 1
         measured=json.loads(proc.stdout)
         assert local_requests[0]=="GET /v1/models" and local_requests.count("POST /v1/chat/completions")>=2
-        assert calls==2 and before==checksums() and requests==["catalog","probe","review","review"]
+        expected = 2 if live else 4  # local fixture includes a final consistency pass per report
+        assert calls==expected and before==checksums() and requests==["catalog","probe"]+["review"]*expected
         assert not any(token.encode() in p.read_bytes() for p in (temporary/"store").rglob("*") if p.is_file())
         check_files(out,"rules",measured["standard"])
         check_files(out,"semantic",measured["modelCount"])

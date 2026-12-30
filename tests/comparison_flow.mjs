@@ -77,6 +77,7 @@ try {
     assert.equal(posted.status(),201,info.error?.message);
     assert.equal(info.tasks.length,2);
     assert(info.tasks[0].comparisonId && info.tasks[1].comparisonId===info.tasks[0].comparisonId);
+    await click("scope-confirm");
     step="open results";
     await visible("results-panel");
     await click("results-comparison");

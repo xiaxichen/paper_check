@@ -52,7 +52,7 @@ def test_purged_request_can_never_recreate_old_review(api,docs):
     entry,=move(api,reviews(record))
     apply(api,PURGE,entry)
     api.restart()
-    api.reject("/api/reviews",dict(projectId="alpha",requestId="record-a",modelConfigId="rules-only",
+    api.reject("/api/reviews",dict(projectId="alpha",requestId="record-a",modelConfigId="server-env",
                                     file=str(source)),codes=(409,))
     assert history(api)==[]
     assert start(api,source,"record-b")["taskId"]!=record["taskId"]
@@ -181,7 +181,7 @@ def test_single_upload_cannot_reinstate_material_after_its_removal(api,docs,monk
         return actual
     monkeypatch.setattr(DocxParseEngine,"validate_snapshot",paused)
     headers={"X-Papercheck-Project":"alpha","X-Papercheck-Request":"pending",
-            "X-Papercheck-Name":quote(name),"X-Papercheck-Model":"rules-only"}
+            "X-Papercheck-Name":quote(name),"X-Papercheck-Model":"server-env"}
     with ThreadPoolExecutor(max_workers=1) as pool:
         job=pool.submit(api.send,"/api/reviews/upload",docs[REPORT],headers=headers,status=None)
         try:

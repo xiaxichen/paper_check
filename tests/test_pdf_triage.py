@@ -9,7 +9,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters
-from server.ai.pdf_review import PDFReview, _receipt_diagnostic
+from server.ai.pdf_review import _receipt_diagnostic
+from server.ai.full_review import FullReview
 from server.ai.vision_records import PREFIX
 from server.review_diagnostics import diagnostic
 from test_pdf_independent import SECRET, _reference, review
@@ -22,7 +23,7 @@ FENCE = chr(96) * 3
 @pytest.fixture
 def inspect_review(review, monkeypatch):
     """Inspect the private receipt before the orchestrator moves its pending rows."""
-    original = PDFReview.review
+    original = FullReview.run
     metadata = []
 
     def capture(self, *args, **kwargs):
@@ -30,7 +31,7 @@ def inspect_review(review, monkeypatch):
         metadata.append(deepcopy(meta))
         return response, meta
 
-    monkeypatch.setattr(PDFReview, "review", capture)
+    monkeypatch.setattr(FullReview, "run", capture)
 
     def run(**options):
         store, task, calls = review(**options)
@@ -47,7 +48,7 @@ def inspect_review(review, monkeypatch):
 def _pending(units, visual_count=11):
     visual = f"Control group ｜ {visual_count}"
     return {
-        "category": "报告遗漏",
+        "category": "报告遗漏", "verdict": "uncertain",
         "source": _reference(units, visual, visual),
         "related": [_reference(units, "enrolled", "Control group enrolled 11 patients")],
         "reason": "请核对入组标准和退出情况是否另有说明。",
@@ -67,16 +68,16 @@ def test_valid_referral_and_safety_exclusion_preserve_image_coverage(inspect_rev
             ]
 
     task, meta, calls = inspect_review(respond=respond, pause_at=pause_at)
-    assert calls == [("read", (1,)), ("audit", (1,))]
-    assert meta["status"] == "completed" and not meta["reason"] and "diagnostic" not in meta
-    assert meta["reviewedUnits"] == meta["submittedUnits"] == 1
+    assert calls == [("read", (1,)), ("audit", (1,)), ("synthesis", ())]
+    assert meta["status"] == "partial" and "diagnostic" not in meta
+    assert meta["reviewedUnits"] == meta["submittedUnits"]-1
     visual = task["coverage"]["pdfVision"]
     assert visual["reviewedPages"] == [1] and not visual["unreviewedPages"]
     summary = meta["candidateReview"]
     assert (summary["returned"], summary["admitted"], summary["rejected"]) == (3, 1, 1)
     assert summary["exclusions"][0]["code"] == "safety"
     pending, = summary["pending"]
-    assert pending["checkCode"] == "omission" and pending["id"] == "candidate-1-1"
+    assert pending["checkCode"] == "uncertain" and pending["id"] == "candidate-1-1"
     assert pending["source"]["unitId"].startswith(PREFIX)
     assert pending["source"]["extractedBy"] == "vision"
     assert pending["source"]["page"] == 1 and pending["source"]["excerpt"] == "Control group ｜ 11"
@@ -90,16 +91,16 @@ def test_unreadable_or_disputed_visual_citation_stays_out_of_both_lists(inspect_
         if phase == "read" and mode == "disputed":
             response["pages"][0]["blocks"][0]["rows"][0][1] = "19"
         if phase == "audit":
-            if mode == "unclear":
-                response["unreadablePages"] = [1]
+            response["unreadablePages"] = [1]
+            response["missing"] = {"1": "转录的读数待原页核实。" if mode == "disputed" else "原图无法辨认。"}
             response["findings"] = [_pending(units, 19 if mode == "disputed" else 11)]
 
     task, meta, _ = inspect_review(respond=respond)
     assert meta["status"] == "partial" and meta["diagnostic"] == diagnostic("image")
-    assert meta["submittedUnits"] == 1 and meta["reviewedUnits"] == 0
+    assert meta["submittedUnits"] > meta["reviewedUnits"] > 0
     assert task["coverage"]["pdfVision"]["unreviewedPages"] == [1]
     summary = meta["candidateReview"]
-    assert summary["returned"] == summary["rejected"] == 1
+    assert summary["returned"] == summary["rechecks"] == 1
     assert not summary["pending"] and not summary["admitted"]
 
 
@@ -133,16 +134,16 @@ def test_read_failure_preserves_retry_policy_and_the_successful_text_pass(
             raise adapters.ModelRequestError(diagnostic(code)["title"] + PRIVATE)
 
     task, meta, calls = inspect_review(respond=reject_read)
-    assert calls == [("read", (1,))] * attempts + [("audit", (1,))]
+    assert calls == [("read", (1,))] * attempts + [("text", ()), ("synthesis", ())]
     assert meta["status"] == "partial" and not meta.get("allRequestsFailed")
     assert meta["diagnostic"] == diagnostic(code)
-    assert meta["reviewedUnits"] == 0 and meta["submittedUnits"] == 1
+    assert meta["reviewedUnits"] == meta["submittedUnits"] > 0
     visual = task["coverage"]["pdfVision"]
-    assert visual["coveredTextBatches"] == 1 and visual["unreviewedPages"] == [1]
+    assert visual["coveredTextBatches"] == 0 and visual["unreviewedPages"] == [1]
     assert visual["details"][0]["reason"] == diagnostic(code)["title"]
 
 
-@pytest.mark.parametrize("pages", [1, 3])
+@pytest.mark.parametrize("pages", [1, 4])
 def test_failed_audit_preserves_transcription_and_prior_batch_candidates(inspect_review, pages):
     def reject_last(phase, units, response):
         if phase == "audit":
@@ -151,16 +152,17 @@ def test_failed_audit_preserves_transcription_and_prior_batch_candidates(inspect
             response["findings"] = [_pending(units)]
 
     task, meta, calls = inspect_review(count=pages, respond=reject_last)
-    assert len(calls) == pages + (pages + 1) // 2
-    assert task["status"] == "partial" and task["resultId"]
+    assert len(calls) == pages + (pages + 2) // 3
+    assert task["status"] == ("failed" if pages == 1 else "partial")
+    assert bool(task.get("resultId")) == (pages > 1)
     assert meta["status"] == ("failed" if pages == 1 else "partial")
-    assert meta["diagnostic"] == diagnostic("http_402") and not meta.get("allRequestsFailed")
-    assert meta["submittedUnits"] == pages and meta["reviewedUnits"] == pages - 1
+    assert meta["diagnostic"] == diagnostic("http_402") and bool(meta.get("allRequestsFailed")) == (pages == 1)
+    assert meta["submittedUnits"] > meta["reviewedUnits"]
     assert len(meta["candidateReview"]["pending"]) == int(pages > 1)
     visual = task["coverage"]["pdfVision"]
     assert visual["coveredTextBatches"] == int(pages > 1)
     assert visual["transcribedPages"] == list(range(1, pages + 1))
-    assert visual["unreviewedPages"] == visual["unreviewedTextPages"] == [pages]
+    assert visual["unreviewedPages"] == visual["unreviewedTextPages"] == list(calls[-1][1])
     assert "HTTP 402" in visual["details"][-1]["reason"]
 
 
@@ -182,10 +184,10 @@ def test_read_stage_requires_a_single_json_document_and_explicit_page_ids(
     monkeypatch.setattr(adapters.LocalModelGateway, "complete_pdf", wrapped)
     task, meta, calls = inspect_review()
     if code:
-        assert len(calls) == 4 and meta["diagnostic"] == diagnostic(code)
+        assert len(calls) == 5 and meta["diagnostic"] == diagnostic(code)
         assert meta["status"] == "partial" and task["coverage"]["pdfVision"]["failedPages"] == [1]
     else:
-        assert len(calls) == 2 and meta["status"] == "completed" and "diagnostic" not in meta
+        assert len(calls) == 3 and meta["status"] == "completed" and "diagnostic" not in meta
 
 
 def test_cached_error_text_is_rebuilt_from_a_known_code_only():

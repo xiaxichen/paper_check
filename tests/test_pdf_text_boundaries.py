@@ -1,4 +1,4 @@
-"""Regression cases for rules applied to PDF lines with lost layout."""
+"""Receipt and location fidelity for AI-reviewed PDF text with lost layout."""
 
 from pathlib import Path
 import sys
@@ -8,7 +8,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 
-from server.ai import NumericChecker, StructureChecker, TextChecker, build_units
+from server.ai.semantic import verify_candidates
+from server.ai.receipt_contract import validate_receipts
+from server.ai.review_plan import Target
+from server.ai.review_tools import calculate
 from server.ai.pipeline import _unit
 from server.ai.units import DocumentText
 
@@ -22,13 +25,29 @@ def pdf_lines(*texts):
     return DocumentText(units=units, page_count=1)
 
 
-def hits(checker, doc, rule):
-    return [item for item in checker.check(doc).findings if item["ruleId"] == rule]
+def verify(doc, *opinions):
+    fragments = {f"U{n}": (u, u.text) for n, u in enumerate(doc.units, 1)}
+    targets = [Target(k, "main", (k,)) for k in fragments]
+    decisions = {r["source"]["id"] for r in opinions}
+    rows = [{"id": k, "verdict": "issue" if k in decisions else "clear",
+             "evidence": [{"id": k, "quote": text}]} for k, (_, text) in fragments.items()]
+    receipts, errors = validate_receipts({"batch": "test", "receipts": rows}, "test", targets, fragments)
+    assert not errors and len(receipts) == len(doc.units)
+    reply = verify_candidates(opinions, fragments, {}, targets=targets, receipts=receipts)
+    assert all(c["status"] == "accepted" for c in reply["candidates"])
+    return reply["findings"]
+
+
+def opinion(doc, first, other=None, *, quote=None, category="疑似重复", reason="AI 判断两处需对照。"):
+    return {"category": category, "reason": reason, "severity": "Warning", "minTier": "standard",
+            "source": {"id": f"U{first}", "quote": quote or doc.units[first-1].text},
+            "related": [] if not other else [{"id": f"U{other}", "quote": doc.units[other-1].text}]}
 
 
 def test_dotted_abbreviation_keeps_actual_punctuation_issue():
     text = "Record the units, e.g., hours, i.e., elapsed time. Do it., Then repeat."
-    issues = hits(TextChecker(), pdf_lines(text), "AI02-PUNCT-DUP")
+    doc = pdf_lines(text)
+    issues = verify(doc, opinion(doc, 1, quote="., Then", category="标点"))
     assert [item["source"]["offset"] for item in issues] == [text.index("., Then")]
 
 
@@ -51,13 +70,13 @@ def test_dotted_abbreviation_keeps_actual_punctuation_issue():
 def test_short_final_line_or_list_continues_the_text(lines):
     doc = pdf_lines(*lines)
     assert doc.units[1].kind == "heading"
-    assert not hits(TextChecker(), doc, "AI02-FRAGMENT")
+    assert [u.text for u in doc.units] == list(lines) and verify(doc) == []
 
 
 @pytest.mark.parametrize("end", ["Discussion", "•"])
 def test_real_heading_or_empty_bullet_leaves_fragment(end):
     doc = pdf_lines("The missing data included:", end)
-    (issue,) = hits(TextChecker(), doc, "AI02-FRAGMENT")
+    issue, = verify(doc, opinion(doc, 1, 2, category="疑似残句", reason="冒号后需要核对。"))
     assert "冒号" in issue["reason"]
     assert issue["related"][0]["excerpt"] == end
 
@@ -76,7 +95,7 @@ def test_repeated_pdf_table_cells_are_not_paragraphs():
         "Follow-up",
     )
     assert doc.units[2].kind == doc.units[3].kind == "paragraph"
-    assert not hits(StructureChecker(), doc, "AI03-DUP-PARA")
+    assert verify(doc) == []
 
 
 def test_short_complete_sentences_in_table_area_are_still_checked():
@@ -93,14 +112,15 @@ def test_short_complete_sentences_in_table_area_are_still_checked():
         "Counts",
         "Total",
     )
-    (issue,) = hits(StructureChecker(), doc, "AI03-DUP-PARA")
+    issue, = verify(doc, opinion(doc, 4, 7))
     assert issue["source"]["line"] == 4
     assert issue["related"][0]["line"] == 7
 
 
 def test_isolated_duplicate_short_prose_is_retained():
     text = "All records were validated"
-    (issue,) = hits(StructureChecker(), pdf_lines(text, text), "AI03-DUP-PARA")
+    doc = pdf_lines(text, text)
+    issue, = verify(doc, opinion(doc, 1, 2))
     assert issue["source"]["excerpt"] == text
 
 
@@ -116,7 +136,7 @@ def test_dense_unpunctuated_prose_without_columns_is_retained():
         "The results were exported",
         "The files were archived",
     )
-    (issue,) = hits(StructureChecker(), doc, "AI03-DUP-PARA")
+    issue, = verify(doc, opinion(doc, 3, 6))
     assert issue["source"]["excerpt"] == repeated
 
 
@@ -125,7 +145,7 @@ def test_long_row_labels_embedded_between_statistics():
     doc = pdf_lines(
         "Arm", "14 (70.0)", label, "10 (50.0)", "3 (15.0)", "8 (40.0)", label, "11 (55.0)", "9 (45.0)"
     )
-    assert not hits(StructureChecker(), doc, "AI03-DUP-PARA")
+    assert verify(doc) == []
 
 
 def test_list_titles_and_repeated_items_have_different_roles():
@@ -142,7 +162,7 @@ def test_list_titles_and_repeated_items_have_different_roles():
         "•",
         "Record the temperature.",
     )
-    (issue,) = hits(StructureChecker(), doc, "AI03-DUP-PARA")
+    issue, = verify(doc, opinion(doc, 3, 5))
     assert issue["source"]["excerpt"] == item
 
 
@@ -159,12 +179,14 @@ def test_list_titles_and_repeated_items_have_different_roles():
     ],
 )
 def test_matching_pairs_and_independent_percentages(text):
-    assert not hits(NumericChecker(), build_units([{"text": text}]), "AI04-CALC-PCT")
+    assert verify(pdf_lines(text)) == []
 
 
 def test_mismatch_is_reported_only_against_its_own_bracketed_percentage():
     text = "Samples were lost in 2/10 [20%] and 3/8 [25%] of observations."
-    (issue,) = hits(NumericChecker(), pdf_lines(text), "AI04-CALC-PCT")
+    doc = pdf_lines(text)
+    issue, = verify(doc, opinion(doc, 1, quote="3/8 [25%]", category="计算核实",
+                                 reason="3 ÷ 8 = 37.5%，原文标注为 25%。"))
     assert "3 ÷ 8 = 37.5%" in issue["reason"]
     assert "标注为 25%" in issue["reason"]
     assert issue["source"]["offset"] == text.index("3/8")
@@ -172,11 +194,17 @@ def test_mismatch_is_reported_only_against_its_own_bracketed_percentage():
 
 def test_two_wrong_pairs_in_same_sentence_keep_both_offsets():
     text = "Reported 40% (3/10) and 2/4 (35%) compared with 30% (3/10)."
-    items = hits(NumericChecker(), pdf_lines(text), "AI04-CALC-PCT")
-    assert [item["source"]["offset"] for item in items] == [text.index("3/10"), text.index("2/4")]
+    doc = pdf_lines(text)
+    items = verify(doc, opinion(doc, 1, quote="40% (3/10)"), opinion(doc, 1, quote="2/4 (35%)"))
+    assert [item["source"]["offset"] for item in items] == [text.index("40%"), text.index("2/4")]
 
 
 @pytest.mark.parametrize("text", ["(1,000/2,000, 42%)", "(42%; 1,000/2,000)", "1,000÷2,000＝42％"])
 def test_mismatch_in_an_explicit_pair_preserves_thousands(text):
-    (issue,) = hits(NumericChecker(), build_units([{"text": text}]), "AI04-CALC-PCT")
-    assert "1,000 ÷ 2,000 = 50.0%" in issue["reason"]
+    doc = pdf_lines(text)
+    request = {"id": "portion", "operation": "percent",
+               "operands": [{"id": "U1", "quote": text, "value": n} for n in ("1,000", "2,000")]}
+    result = calculate(request, {"U1": (doc.units[0], text)})
+    assert result["status"] == "completed" and result["value"] == "50"
+    assert [r["value"] for r in result["operands"]] == ["1,000", "2,000"]
+    assert verify(doc) == []

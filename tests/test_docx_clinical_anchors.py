@@ -9,12 +9,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "papercheck"))
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.docxparse import DocxParseEngine
 from server.locator import LocatorQuery, load_locator_index, validate_anchors
-from server.orchestrator import Orchestrator
 from server.results import ResultService
-from server.snapshot import SnapshotService
-from server.store import Store
 
 
 def add_table(doc, rows):
@@ -24,16 +23,12 @@ def add_table(doc, rows):
             table.cell(i, j).text = value
 
 
-def review(tmp_path, doc):
+def review(tmp_path, doc, proposals=()):
     path = tmp_path / "synthetic.docx"
     doc.save(path)
-    store = Store(tmp_path / "local")
-    snapshots = SnapshotService(store)
-    snapshots.create_project("trial")
-    task, _ = snapshots.create_review("trial", "req", str(path))
-    completed = Orchestrator(store).start_review("trial", task["taskId"])
+    store,completed,_ = fixed.exercise(tmp_path,path,proposals)
     assert completed["status"] == "completed"
-    version = task["documentVersion"]
+    version = completed["documentVersion"]
     parsed = DocxParseEngine(store).load_index("trial", version)
     index = load_locator_index(store, "trial", version)
     query = LocatorQuery(index)
@@ -54,7 +49,8 @@ def test_xml_order_and_printed_labels_roundtrip(tmp_path):
     doc.add_heading("附录表 E6  其他统计", 2)
     add_table(doc, [["组别", "例数"], ["乙组", "62"]])
 
-    parsed, query, findings = review(tmp_path, doc)
+    people = fixed.issue("前后矛盾","最终分析集 139 人",("128 人","128 人",2),reason="最终分析集分别记录了 139 人和 128 人。")
+    parsed, query, findings = review(tmp_path, doc,[people])
     assert [t.sectionNo for t in parsed.tables] == [4, 5]
     assert [t.captionParagraphNo for t in parsed.tables] == [6, 7]
     assert [t.tableLabel for t in parsed.tables] == ["D4", "E6"]
@@ -106,11 +102,13 @@ def test_ratio_points_to_its_column_even_when_lower_limit_matches(tmp_path, rati
     values.insert(ratio_col, "0.75")
     add_table(doc, [header, values])
 
-    _, query, findings = review(tmp_path, doc)
-    mismatch = next(f for f in findings if "B04" in f["ruleId"])
+    ratio = fixed.issue("比值",("S5","0.75",ratio_col+1),("比值（预测/实测）","比值（预测/实测）",ratio_col+1),
+                        ("S5","S5",1),("S5","135",values.index("135")+1))
+    _, query, findings = review(tmp_path,doc,[ratio])
+    mismatch, = findings
     position = mismatch["source"]
     assert position["col"] == ratio_col and position["row"] == 1
-    assert "S5" in position["excerpt"] and "135" in position["excerpt"]
+    assert {r["excerpt"] for r in mismatch["related"]} >= {"S5","135"}
     assert position["tableLabel"] == "C9" and position["sectionNo"] == 2
     assert query.locate_source(position).excerpt == "0.75"
     assert any(query.locate_source(s).excerpt == "比值（预测/实测）" for s in mismatch["related"])
@@ -122,8 +120,9 @@ def test_guideline_gap_identifies_population_cell_instead_of_scenario(tmp_path):
     doc.add_paragraph("研究设计详见附录表 C7。")
     doc.add_heading("附录表 C7 模拟设置", 2)
     add_table(doc, [["情景", "人群", "指标"], ["S8", "成人虚拟人群", "清除率"]])
-    _, query, findings = review(tmp_path, doc)
-    gap = next(f for f in findings if "VIRTUAL-POP" in f["ruleId"])
+    population=fixed.issue("人群资料",("S8","成人虚拟人群",2),("S8","S8",1))
+    _,query,findings = review(tmp_path,doc,[population])
+    gap, = findings
     assert gap["source"]["sectionNo"] == 2
-    assert "S8" in gap["source"]["excerpt"]
+    assert gap["related"][0]["excerpt"]=="S8"
     assert query.locate_source(gap["source"]).excerpt == "成人虚拟人群"

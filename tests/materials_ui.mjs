@@ -1,5 +1,6 @@
 // Offline UI regression. node tests/materials_ui.mjs [playwright-package] [chromium-executable]
 // Everything except the actual web UI is an in-memory fixture. No project, API key or provider is used.
+import {scopeReply} from "../tests/coverage_fixture.mjs";
 import assert from "node:assert/strict";
 import {existsSync,mkdirSync,mkdtempSync,readdirSync,writeFileSync} from "node:fs";
 import {createRequire} from "node:module";
@@ -116,6 +117,19 @@ await context.route("**/*",async route => {
       const source = header.files[0].path;
       if (source === "损坏.zip") return reply({error:{message:"ZIP 无法解析"}},400);
       const data = preview(header.kind,header.kind === "zip" ? mockRows : header.files,source);
+      if (source === "加密.doc") {
+        data.files = data.reports = [];
+        data.skipped.push({path:source,reason:"文件受密码保护，请另存为可读取的 DOCX 副本。"});
+      } else {
+        for (const row of data.files) if (/\.doc$/i.test(row.path)) {
+          const report = data.reports.find(r => r.path === row.path);
+          row.convertedFrom = {path:row.path,size:row.size};
+          row.path += "（转换）.docx";
+          row.size = 321;
+          if (source === "回执异常.doc") row.convertedFrom.size++;
+          if (report) report.path = row.path;
+        }
+      }
       if (source === "等待.zip") await delayPreview;
       return reply(data);
     }
@@ -144,7 +158,10 @@ await context.route("**/*",async route => {
         if (failSubmission) { failSubmission = false; return reply({error:{message:"请重试"}},503); }
         return reply(accept(data),201);
       }
+      if (["/api/reviews/scope","/api/reviews/authorize"].includes(path))
+        return reply(scopeReply(history,data,path.split("/").at(-1)));
       if (path === "/api/reviews/start") {
+        assert(history.every(t => t.fullReview));
         const task = history.find(t => t.taskId === data.taskId);
         active = history.slice(1);
         Object.assign(task,{status:"partial",sequence:9,resultId:"rs-1",coverage:{
@@ -276,6 +293,32 @@ try {
     await has("message",word);
   }
   assert.equal(previews.length,count);
+  assert.ok((await el("file-input").getAttribute("accept")).split(",").includes(".doc"));
+  await files("早期报告.DOC");
+  await has("pending-name","早期报告.DOC（转换）.docx");
+  await has("doc-conversion-note","原件保留");
+  await has("pending-note","本机已暂存转换副本");
+  await has("pending-format","DOCX");
+  assert.equal(calls("/api/reviews/start").length,0);
+  await layout(740,500,"legacy-doc");
+  await layout(375,560,"legacy-narrow");
+  await layout(1230,800);
+  await files("加密.doc");
+  await has("message","密码保护");
+  await has("pending-name","早期报告.DOC（转换）.docx");
+  await files("回执异常.doc");
+  await has("message","不匹配");
+  await has("pending-name","早期报告.DOC（转换）.docx");
+  await click("btn-remove-file");
+  await hidden("doc-conversion-note");
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["TEST"],"拖放报告.doc",{type:"application/msword"}));
+    $("file-drop").dispatchEvent(new DragEvent("drop",{dataTransfer:dt,bubbles:true,cancelable:true}));
+  });
+  await has("pending-name","拖放报告.doc（转换）.docx");
+  await click("btn-remove-file");
+  console.log("PASS DOC 选择、拖放、转换提示、密码保护、回执不符和原草稿保留");
   await files("甲报告.pdf","甲附件.xlsx","未定.docx","说明.txt",".DS_Store","~$临时.docx");
   await has("material-count","报告 1");
   assert.equal(previews.at(-1).kind,"files");
@@ -326,13 +369,20 @@ try {
   await layout(1230,800);
   await click("btn-material-match");
   const checks = () => el("material-list").locator("input:checked").evaluateAll(nodes => nodes.map(n => n.value));
+  assert.deepEqual(await checks(),[]);
+  assert(await el("btn-material-reset").isHidden());
+  await has("material-warning","未勾选佐证");
+  await el("material-list").locator('input[value="甲/附件.xlsx"]').check();
   assert.deepEqual(await checks(),["甲/附件.xlsx"]);
   await click("material-all");
   assert.equal((await checks()).length,2);
   await click("btn-material-next");
+  assert.deepEqual(await checks(),[]);
+  assert(await el("btn-material-reset").isHidden());
+  await el("material-list").locator('input[value="乙/附件.xlsx"]').check();
   assert.deepEqual(await checks(),["乙/附件.xlsx"]);
   await click("material-all");
-  await click("btn-material-reset");
+  await el("material-list").locator('input[value="甲/附件.xlsx"]').uncheck();
   assert.deepEqual(await checks(),["乙/附件.xlsx"]);
   await el("material-overview").locator("summary").click();
   await has("material-overview","乙/报告.docx");
@@ -351,8 +401,8 @@ try {
   await click("btn-save-settings");
   await hidden("settings-overlay");
   await has("pending-note","demo.test");
-  await has("pending-note","96 次");
-  await has("pending-note","24 次");
+  await has("pending-note","各页图像");
+  await has("pending-note","按实际内容安排请求");
   await has("btn-start-review","开始审查 2 份");
   await layout(1230,800,"references");
   await layout(850,630,"references-small");
@@ -363,6 +413,7 @@ try {
   await click("btn-start-review");
   await has("message","请重试");
   await click("btn-start-review");
+  await click("scope-confirm");
   await visible("results-panel");
   const jobs = calls("/api/reviews/materials");
   assert.equal(jobs.length,2);
@@ -371,8 +422,8 @@ try {
   assert.equal(jobs[0].projectId,"p1");
   assert.equal(jobs[0].modelConfigId,model.modelConfigId);
   assert.deepEqual(jobs[0].plans,[
-    {main:"甲/报告.pdf",references:["甲/附件.xlsx","乙/附件.xlsx"],pdfVision:true,modelCallLimit:96},
-    {main:"乙/报告.docx",references:["乙/附件.xlsx"],pdfVision:false,modelCallLimit:24}
+    {main:"甲/报告.pdf",references:["甲/附件.xlsx","乙/附件.xlsx"],pdfVision:true,modelCallLimit:"all"},
+    {main:"乙/报告.docx",references:["乙/附件.xlsx"],pdfVision:false,modelCallLimit:"all"}
   ]);
   assert.deepEqual(calls("/api/reviews/start"),[{projectId:"p1",taskId:"task-0"}]);
   await has("results-materials","已核对 1 / 2 份");
@@ -381,7 +432,7 @@ try {
   await has("results-materials","部分工作表受限");
   await has("results-materials","乙/报告.docx");
   await has("results-materials","甲/附件.xlsx · 读取 4 行");
-  await has("results-materials","AI 复核选用 3 条摘录");
+  await has("results-materials","计划选用 3 条佐证摘录，逐行送审情况未知");
   await has("findings-body","跨文件核对 · 本机");
   assert(!(await el("findings-body").innerText()).includes("AI31"));
   await screen("results");
@@ -421,7 +472,7 @@ try {
   assert.deepEqual(calls("/api/projects/new-0/directory"),[{directory:"/示例/资料夹"}]);
   assert.equal(calls("/api/reviews/start").length,1);
   assert.deepEqual(errors,[]);
-  console.log("PASS 多份报告独立分配、草稿、模型上限、提交重试、证据与历史");
+  console.log("PASS 多份报告独立分配、草稿、范围确认、提交重试、证据与历史");
   console.log("截图目录",temp);
 } catch (error) {
   console.error("页面错误",errors,"截图目录",temp);

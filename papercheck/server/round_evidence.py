@@ -1,9 +1,9 @@
 """Read-only access to a finished report. Never reparse or rewrite a prior round."""
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
-import re
 
 from .locator import LocatorQuery, load_locator_index
 from .local_files import check_id
@@ -40,8 +40,11 @@ def stored_indexes(store,task,*,verify_snapshot=True):
         raise ValueError("缺少本轮索引")
     data = read_json(parse)
     index = load_locator_index(store,project,version)
-    if (not index or index.documentVersion!=version or (index.taskId and index.taskId!=task["taskId"])
-            or (index.snapshotSha256 and index.snapshotSha256 != task["sourceSha256"])
+    required = task.get("reviewMode") == "ai-only"
+    if (not index or index.documentVersion!=version or len(index.units)!=len(index._unit_map)
+            or (required or index.taskId) and index.taskId!=task["taskId"]
+            or (required or data.get("taskId")) and data.get("taskId")!=task["taskId"]
+            or (required or index.snapshotSha256) and index.snapshotSha256 != task["sourceSha256"]
             or index.format != task["format"] or data.get("documentVersion")!=version
             or data.get("snapshotSha256")!=task["sourceSha256"]):
         raise ValueError("索引与本轮不符")
@@ -76,46 +79,47 @@ def main_rows(data,query):
     return rows, lookup, spans
 
 
-def cited_location(fact,lookup,spans,query):
-    """Move a wrapped quotation's anchor to the actual PDF line with its number."""
-    location = fact["location"]
-    if location in spans and location in lookup:
-        value = str(fact.get("value",""))
-        text = lookup[location].text
-        candidate = re.search(r"(?<![\d.])"+re.escape(value)+r"(?![\d.])",text) if value else None
-        if candidate:
-            location = next((key for offset,key in reversed(spans[location]) if offset<=candidate.start()),location)
-    anchor = query.locate(location)
-    if not anchor.found or anchor.kind == "material":
-        raise ValueError("主报告证据无法定位")
-    return anchor
+def material_matches(task, source, unit, verified_paths):
+    """A quotation may be part of a cell. Its locator always hashes the full stored value.
 
-
-def fact_source(task, fact, lookup, spans, query):
-    anchor = cited_location(fact,lookup,spans,query)
-    path = actual_report(task)
-    location = anchor.locationId
-    unit = lookup.get(fact["location"])
-    text = unit.text if unit else anchor.excerpt
-    # Never put a normalized number, synthetic header or algorithmic paraphrase
-    # in an evidence slot. Keep the row and the actual cell/line separately.
-    source = {**anchor.detail,"locationId":location,"locator":anchor.kind,
-              "taskId":task["taskId"], "documentVersion":task["documentVersion"],
-              "reportPath":path, "excerpt":text, "anchorText":anchor.excerpt,
-              "memberPath":task["materials"]["main"], "sourceSha256":task["sourceSha256"]}
-    source["checkedValue"] = str(fact.get("value",""))
-    source["positionText"] = format_location(source)
-    return source
+    Check the selected path, frozen membership and original physical address before
+    comparing the literal quote. Identical text in a different column, file or
+    document version can never supply the evidence for this position.
+    """
+    if (not unit or unit.kind!="material" or source.get("locator","material")!="material"
+            or unit.documentVersion!=task["documentVersion"]
+            or unit.locationId!=source.get("locationId") or source.get("unitId",unit.locationId)!=unit.locationId
+            or not unit.materialPath or unit.materialPath!=source.get("materialPath")
+            or not unit.materialPosition or unit.materialPosition!=source.get("materialPosition")):
+        return False
+    meta = task.get("materials") or {}
+    names = physical_paths(task)
+    logical = [entry["path"] for entry in meta.get("files",[])[1:]
+               if names.get(entry["path"],entry["path"])==unit.materialPath]
+    if (len(logical)!=1 or logical[0] not in verified_paths
+            or source.get("logicalPath",logical[0])!=logical[0]):
+        return False
+    quote = source.get("excerpt")
+    if not isinstance(quote,str) or not quote.strip() or not isinstance(unit.excerpt,str) or quote not in unit.excerpt:
+        return False
+    key = "\0".join((task["documentVersion"],meta["fingerprint"],logical[0],unit.materialPosition,unit.excerpt))
+    if unit.locationId!="mat-"+sha256(key.encode()).hexdigest()[:32]:
+        return False
+    if quote!=unit.excerpt and any(c.isdigit() for c in quote):
+        from .ai.semantic import _intact_number
+        return _intact_number(quote.strip(),unit.excerpt)
+    return True
 
 
 def evidence_for(store,task,source):
     """Resolve a server-owned evidence slot. Never accept a client-provided path."""
-    base = {"reportPath":source.get("reportPath") or source.get("materialPath") or actual_report(task),
+    base = {"reportPath":source.get("materialPath") or source.get("reportPath") or actual_report(task),
             "reviewExcerpt":source.get("excerpt",""),"taskId":task["taskId"],
             "documentVersion":task["documentVersion"],"displayText":source.get("positionText","")}
     missing = {**base,"found":False,"reason":"当前版本的定位或原文校验未通过，以下为本轮保存的摘录。"}
     try:
-        if any(source.get(k,task.get(k))!=task.get(k) for k in ("taskId","documentVersion","sourceSha256")):
+        if any(source.get(k,task.get(k))!=task.get(k)
+               for k in ("projectId","taskId","documentVersion","resultId","sourceSha256")):
             return missing
         _,query = stored_indexes(store,task)
         loc = query.locate(source.get("locationId",""))
@@ -123,15 +127,11 @@ def evidence_for(store,task,source):
             return missing
         if "anchorText" in source and source["anchorText"]!=loc.excerpt:
             return missing
-        if source.get("materialPath"):
-            if (loc.detail.get("materialPath")!=source["materialPath"] or
-                    loc.detail.get("materialPosition")!=source.get("materialPosition")
-                    or loc.excerpt!=source["excerpt"]):
-                return missing
+        if loc.kind=="material" or source.get("materialPath") or source.get("locator")=="material":
             from .material_batches import reference_sources
-            names = physical_paths(task)
-            if not any(names.get(path,path)==source["materialPath"] for file,path in reference_sources(store,task)):
+            paths = {path for _,path in reference_sources(store,task)}
+            if not material_matches(task,source,query.index.get_unit(loc.locationId),paths):
                 return missing
         return {**loc.to_dict(),**base,"displayText":base["displayText"] or loc.displayText,"found":True}
-    except (ValueError, TypeError, KeyError, OSError, ApiError, RuntimeError):
+    except (ValueError, TypeError, LookupError, AttributeError, OSError, ApiError, RuntimeError):
         return missing

@@ -4,19 +4,16 @@
 """
 from __future__ import annotations
 
-from collections import defaultdict
-from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
-import unicodedata
+from sys import getsizeof
 from zipfile import ZipFile
 
 from lxml import etree
 from openpyxl.utils.cell import column_index_from_string, get_column_letter
 import pymupdf
 
-from .caption_role import DISPLAY_CODE
 from .local_files import reading
 from .pdfvision import _RENDER_LOCK
 
@@ -26,17 +23,30 @@ MAX_FILE_BYTES = 200 * _MIB
 MAX_PARTS = 3_000
 MAX_EXPANDED_BYTES = 500 * _MIB
 MAX_XML_BYTES = 128 * _MIB
-MAX_CELL_CHARS = 1_024
-MAX_COLUMNS = 128
-MAX_ROWS = 16_000
-MAX_CHARS = 2_000_000
-MAX_FIELDS = 80_000
-MAX_PAGES = 400
-MAX_SHEETS = 64
+# Full reads are bounded by the memory of retained rows, not a sample length.
+# A four-byte character can have several live copies during cleaning/joining.
+MAX_RESULT_BYTES = 128 * _MIB
+MAX_CELL_CHARS = MAX_RESULT_BYTES // 32
+MAX_ROW_CHARS = MAX_RESULT_BYTES // 16
+MAX_COLUMNS = 16_384  # Excel XFD
+MAX_ROWS = MAX_RESULT_BYTES // 256  # below the minimum cost of one row
+MAX_ISSUES = 10_000
 
 
 class _Limit(Exception):
     """A named reading limit. Never interpolate underlying parser exceptions."""
+
+    def __init__(self, reason: str, position: str = ""):
+        super().__init__(reason)
+        self.position = position
+
+
+def row_bytes(row: dict) -> int:
+    """Approximate retained CPython bytes, excluding shared dict keys and allocator overhead."""
+    fields = row["fields"] + row["cells"]
+    return (8 + getsizeof(row) + getsizeof(row["text"]) + getsizeof(row["location"])
+            + getsizeof(fields) + getsizeof(row["headers"])
+            + sum(getsizeof(f) + sum(map(getsizeof, f.values())) for f in fields))
 
 
 def _clean(value: str) -> str:
@@ -44,36 +54,80 @@ def _clean(value: str) -> str:
 
 
 class _Reader:
-    def __init__(self, preview: bool):
+    def __init__(self, preview: bool, legacy: bool, include_hidden: bool):
+        self.legacy = legacy
+        self.include_hidden = include_hidden is True and not preview and not legacy
         self.preview = preview
         self.rows = []
         self.sheets = []
         self.limited = []
+        self.issues = []
+        self._last_cell = {}
+        self.position = "整份材料"
+        self.remaining = MAX_RESULT_BYTES
         self.chars = self.fields = 0
-        self.max_rows = 512 if preview else MAX_ROWS
-        self.max_chars = 60_000 if preview else MAX_CHARS
-        self.max_fields = 2_000 if preview else MAX_FIELDS
+        self.max_rows = 512 if preview else 16_000 if legacy else MAX_ROWS
+        self.max_cell_chars = 1_024 if preview or legacy else MAX_CELL_CHARS
+        self.max_columns = 128 if preview or legacy else MAX_COLUMNS
 
-    def note(self, reason):
-        if reason in self.limited:
+    def note(self, reason, position="", *, cell=None):
+        """Keep the short compatibility summary separate from exact, value-free locations."""
+        if not self.preview:
+            position = position or self.position
+            if cell:
+                sheet, col, row = cell
+                key = (sheet, col, reason)
+                previous = self._last_cell.get(key)
+                if previous and previous[0] + 1 == row:
+                    _, start, item = previous
+                    item["position"] = f"{start}:{get_column_letter(col)}{row}"
+                    self._last_cell[key] = row, start, item
+                    return
+            if len(self.issues) >= MAX_ISSUES:
+                raise _Limit("未读位置过多，已停止读取以保护内存。", f"从 {position} 起至材料末尾")
+            item = {"position": position, "reason": reason}
+            self.issues.append(item)
+            if cell:
+                self._last_cell[key] = row, position, item
+        self.summary(reason, position)
+
+    def summary(self, reason, position=""):
+        message = f"{position} {reason}" if position else reason
+        if message in self.limited:
             return
         if len(self.limited) < 12:
-            self.limited.append(reason)
+            self.limited.append(message)
         elif len(self.limited) == 12:
-            self.limited.append("其余受限项已省略。")
+            self.limited.append("其余受限项请查看未读位置。" if not self.preview else "其余受限项已省略。")
 
-    def put(self, text: str, location: str, fields=None):
+    def stop(self, reason, position=""):
+        """A final range is always retained, including when the issue budget is exhausted."""
+        position = position or self.position
+        if not self.preview:
+            self.issues.append({"position": position, "reason": reason})
+        self.summary(reason, position)
+
+    def reserve(self, size, position):
+        if size > self.remaining:
+            raise _Limit("解析结果达到本机内存保护上限，后续内容待核。", f"从 {position} 起至材料末尾")
+        self.remaining -= size
+
+    def put(self, text: str, location: str, fields=None, *, cells=None, headers=None, header_location=""):
         if not text:
             return
         if len(self.rows) >= self.max_rows:
-            raise _Limit(f"读取达到 {self.max_rows} 行，后续内容待核。")
-        self.chars += len(text)
-        if self.chars > self.max_chars:
-            raise _Limit(f"摘录达到 {self.max_chars} 字符上限，后续内容待核。")
-        self.fields += len(fields or ())
-        if self.fields > self.max_fields:
-            raise _Limit(f"表格达到 {self.max_fields} 个字段上限，后续内容待核。")
-        self.rows.append({"text": text, "location": location, "fields": fields or []})
+            raise _Limit(f"读取达到 {self.max_rows} 行，后续内容待核。", f"从 {location} 起至材料末尾")
+        if self.preview or self.legacy:
+            self.chars += len(text)
+            self.fields += len(fields or ())
+            chars, count = (60_000, 2_000) if self.preview else (2_000_000, 80_000)
+            if self.chars > chars or self.fields > count:
+                raise _Limit(f"摘录达到 {chars} 字符或 {count} 字段上限，后续内容待核。")
+        row = {"text": text, "location": location, "fields": fields or [],
+               "cells": cells or [], "headers": headers or {},
+               "headerLocation": header_location if headers else ""}
+        self.reserve(row_bytes(row), location)
+        self.rows.append(row)
 
 
 _NUMBER = re.compile(r"^[<>=≤≥~约±+\-−（(\s]*(?:\d|\.\d)")
@@ -88,18 +142,34 @@ class _Table:
         self.reader = reader
         self.name = name
         self.excel = excel
+        self.header_location = ""
         self.headers = {}
 
     def add(self, row: int, cells: dict[int, str]):
         values = {}
+        length = 0
+        row_position = f"{self.name} 第 {row} 行"
         for col, value in cells.items():
-            if col > MAX_COLUMNS:
-                self.reader.note(f"仅提取前 {MAX_COLUMNS} 列。")
-                break
-            value = _clean(value or "")
-            if len(value) > MAX_CELL_CHARS:
-                self.reader.note(f"已跳过超过 {MAX_CELL_CHARS} 字符的长单元格。")
-            elif value:
+            if not value:
+                continue
+            if col > self.reader.max_columns:
+                self.reader.note(f"列号超出可读取范围（前 {self.reader.max_columns} 列），已跳过。",
+                                 f"{row_position} 第 {col} 列")
+                continue
+            if len(value) > self.reader.max_cell_chars:
+                address = (f"{self.name}!{get_column_letter(col)}{row}" if self.excel
+                           else f"{row_position} 第 {col} 列")
+                self.reader.note(f"单元格超过 {self.reader.max_cell_chars} 字符，已跳过。", address,
+                                 cell=(self.name, col, row) if self.excel else None)
+                continue
+            # Repeated shared-string references may expand one tiny XML row by gigabytes.
+            length += len(value) + 3
+            if length > MAX_ROW_CHARS:
+                self.reader.note("整行展开后超过本机内存保护上限，已跳过此行。", row_position)
+                self.headers = {}
+                return
+            value = _clean(value)
+            if value:
                 values[col] = value
         if not values:
             self.headers = {}
@@ -111,18 +181,21 @@ class _Table:
                 loc += f":{get_column_letter(last)}{row}"
         else:
             loc = f"{self.name} 第 {row} 行"
+        raw_cells = [{"column": col, "value": value,
+                      "location": (f"{self.name}!{get_column_letter(col)}{row}" if self.excel
+                                   else f"{loc} 第 {col} 列")}
+                     for col, value in values.items()]
         numeric = {col for col, v in values.items() if _NUMBER.match(v)}
-        raw = " | ".join(values.values())
-        if len(values) <= 2 and _ids(_key(raw)):
-            self.headers = {}
-            self.reader.put(raw, loc)
-            return
         # A one-cell title can precede a whole header row. A key/value row
         # starting immediately with data needs no synthetic header.
-        if not numeric and (not self.headers or len(self.headers) == 1 < len(values)
-                            or any(v in ("指标", "项目", "参数", "组别", "单位") for v in values.values())):
+        if not numeric and (not self.headers or len(self.headers) < len(values)):
             self.headers = values
-            self.reader.put(raw, loc)
+            self.header_location = loc
+            self.reader.put(" | ".join(values.values()), loc, cells=raw_cells,
+                            headers=self.headers, header_location=loc)
+            return
+        if length + sum(len(self.headers.get(col, "")) + 1 for col in values) > MAX_ROW_CHARS:
+            self.reader.note("整行连同表头超过本机内存保护上限，已跳过此行。", loc)
             return
         units = {col for col, v in values.items() if self.headers.get(col, "").lower()
                  in ("单位", "unit", "units") or _UNIT.fullmatch(v)}
@@ -147,13 +220,16 @@ class _Table:
             if (col not in numeric or _ID_COLUMN.search(header) or col in units
                     or header in ("组", "组别", "分组", "队列", "阶段", "周期", "中心", "场景")):
                 continue
-            label = " ".join(dict.fromkeys([*labels[:3], header])).strip()
-            if unit and unit not in label:
-                label += f"（{unit}）"
+            # Only the derived lookup label is bounded. Keep the full original
+            # cell in the row and numeric field, without copying a long label per column.
+            label = " ".join(dict.fromkeys(s[:300] for s in [*labels[:3], header])).strip()
+            if unit and len(label) < 300 and unit not in label:
+                label += f"（{unit[:300]}）"
             address = (f"{self.name}!{get_column_letter(col)}{row}" if self.excel
                        else f"{loc} 第 {col} 列")
             fields.append({"label": label[:300], "value": value, "location": address})
-        self.reader.put(" | ".join(text), loc, fields)
+        self.reader.put(" | ".join(text), loc, fields, cells=raw_cells,
+                        headers=self.headers, header_location=self.header_location)
 
 
 # OOXML 部件只在压缩包内按名称读取。跳过嵌入对象、超链接、外部关系和公式正文。
@@ -170,13 +246,23 @@ def _xml(package: ZipFile, name: str, tags):
         for _, node in etree.iterparse(source, tag=tags, no_network=True,
                                        resolve_entities=False, load_dtd=False):
             # A Word cell owns its paragraphs until the row is emitted.
-            if node.tag.startswith(_W) and next(node.iterancestors(_W + "tc"), None) is not None:
-                continue
+            if name == "word/document.xml":
+                parent = node.getparent()
+                if node.tag == _W + "tr":
+                    if parent.tag != _W + "tbl" or parent.getparent().tag != _W + "body":
+                        continue
+                elif parent.tag != _W + "body":
+                    continue
             yield node
             node.clear()
             parent = node.getparent()
-            while node.getprevious() is not None:
-                del parent[0]
+            if node.tag == _W + "tr":
+                # Visibility can be inherited from tblPr, retain it for every row.
+                while node.getprevious() is not None and node.getprevious().tag == _W + "tr":
+                    parent.remove(node.getprevious())
+            else:
+                while node.getprevious() is not None:
+                    del parent[0]
 
 
 def _word_text(paragraph):
@@ -186,28 +272,42 @@ def _word_text(paragraph):
 
 
 def _docx(package: ZipFile, reader: _Reader):
+    from .word_scope import WordScope, word_extras
+
+    visibility = WordScope(package)
+
     # Count empty paragraphs as well so the location follows Word's body order.
     para = table_no = 0
     row = 0
+    reader.position = "Word 正文"
     for node in _xml(package, "word/document.xml", (_W + "p", _W + "tr", _W + "tbl")):
-        if node.tag == _W + "p":
-            para += 1
-            reader.put(_word_text(node), f"第 {para} 段")
-            continue
         if node.tag == _W + "tbl":
             row = 0
-            continue
-        if not row:
             table_no += 1
-            table = _Table(reader, f"表 {table_no}")
-        row += 1
+            continue
+        if node.tag == _W + "p":
+            para += 1
+            reader.position = f"第 {para} 段"
+        else:
+            if not row:
+                table = _Table(reader, f"表 {table_no+1}")
+            row += 1
+            reader.position = f"表 {table_no+1} 第 {row} 行"
+        gaps, _ = visibility.filter(node)
+        if not reader.preview:
+            for reason in gaps:
+                reader.note(reason, reader.position)
+        if node.tag == _W + "p":
+            reader.put(_word_text(node), reader.position)
+            continue
         cells = {}
-        col = 1
-        for tc in node.iterchildren(_W + "tc"):
-            cells[col] = " ".join(_word_text(p) for p in tc.iter(_W + "p"))
-            span = tc.find(f"{_W}tcPr/{_W}gridSpan")
-            col += max(1, int(span.get(_W + "val", "1"))) if span is not None else 1
+        for col, tc in visibility.columns(node):
+            cells[col] = " ".join(_word_text(p) for p in tc.iterchildren(_W + "p"))
         table.add(row, cells)
+    if not reader.preview:
+        for position, reason, excluded in word_extras(package, material=True):
+            if not excluded:
+                reader.note(reason, position)
 
 
 def _rich_text(node):
@@ -215,7 +315,120 @@ def _rich_text(node):
                    if t.getparent().tag != _S + "rPh")
 
 
+_CELL_REF = re.compile(r"([A-Za-z]{1,3})([1-9][0-9]{0,6})")
+
+
+def _hidden(node, size, default=False):
+    # Treat malformed visibility flags conservatively. Reading extra cells requires
+    # an explicit, snapshot-bound selection, including zero-width/height dimensions.
+    return (node.get("hidden", "1" if default else "0").lower() not in ("0", "false", "off")
+            or float(node.get(size, "1")) <= 0)
+
+
+def _sheet_visibility(package, target, note=None):
+    """Read dimensions separately, including metadata following sheetData."""
+    hidden, default = set(), False
+    for node in _xml(package, target, tuple(_S + name for name in
+                     ("sheetFormatPr", "col", "row", "hyperlink", "drawing", "legacyDrawing"))):
+        if node.tag == _S + "sheetFormatPr":
+            default = node.get("zeroHeight", "0").lower() not in ("0", "false", "off")
+        elif node.tag == _S + "col" and _hidden(node, "width"):
+            start, end = int(node.get("min")), int(node.get("max"))
+            if not 1 <= start <= end <= MAX_COLUMNS:
+                raise ValueError("隐藏列位置异常")
+            hidden.update(range(start, end + 1))
+            if note:
+                note(f"{get_column_letter(start)}:{get_column_letter(end)}", "隐藏列")
+        elif note and node.tag == _S + "hyperlink":
+            address = node.get("ref", "")
+            note(address if re.fullmatch("[A-Z0-9:]{1,30}", address) else "链接",
+                 "仅核对单元格显示值，链接目标已排除。")
+        elif note and node.tag in (_S + "drawing", _S + "legacyDrawing"):
+            note("图形对象", "图片、图表或批注对象未纳入单元格核查。")
+    return hidden, default
+
+
+def _sheet_rows(package, reader, name, target, shared):
+    table = _Table(reader, name, excel=True)
+    previous = 0
+    reader.position = f"工作表“{name}”"
+    hidden, default = (set(), False) if reader.include_hidden else _sheet_visibility(package, target)
+    for ordinal, row in enumerate(_xml(package, target, _S + "row"), 1):
+        if reader.preview and ordinal > 20:
+            reader.note("每张工作表预检前 20 行。")
+            break
+        # OOXML permits omitted row numbers. Prefer an explicit cell address over
+        # a physical ordinal, especially after a stretch of empty rows.
+        first = row.find(_S + "c")
+        ref = _CELL_REF.fullmatch(first.get("r", "")) if first is not None else None
+        raw = row.get("r", ref[2] if ref else str(previous + 1))
+        if not re.fullmatch(r"[1-9][0-9]{0,6}", raw) or int(raw) > 1_048_576:
+            reader.note("原始行号无效，已跳过此行。", f"工作表“{name}”第 {ordinal} 条行记录")
+            table.headers = {}
+            continue
+        number = int(raw)
+        if number != previous + 1:
+            table.headers = {}
+        previous = number
+        if not reader.include_hidden and _hidden(row, "ht", default):
+            continue
+        position = reader.position = f"{name} 第 {number} 行"
+        cells = {}
+        col = 0
+        for order, cell in enumerate(row.iterchildren(_S + "c"), 1):
+            coord = cell.get("r", "")
+            if coord:
+                match = _CELL_REF.fullmatch(coord)
+                if not match or int(match[2]) != number:
+                    reader.note("单元格地址无效或与原始行号不符，已跳过。",
+                                f"{position} 第 {order} 个单元格")
+                    continue
+                col = column_index_from_string(match[1])
+            else:
+                col += 1
+            if col > reader.max_columns:
+                if reader.preview:
+                    reader.note(f"仅提取前 {reader.max_columns} 列。")
+                    break
+                reader.note("列号超出 Excel 工作表范围，已跳过。", f"{position} 第 {col} 列")
+                continue
+            if col in hidden:
+                continue
+            address = f"{name}!{get_column_letter(col)}{number}"
+            reader.position = address
+            kind = cell.get("t", "n")
+            value = cell.findtext(_S + "v", "")
+            reason = ""
+            if col in cells:
+                reason = "单元格地址重复，已跳过重复记录。"
+            elif kind == "e":
+                reason = "含 Excel 错误值，已跳过。"
+            elif cell.find(_S + "f") is not None and not value.strip():
+                reason = "公式缺少缓存值，已跳过。"
+            elif kind == "inlineStr":
+                value = _rich_text(cell)
+            elif kind == "s":
+                if not re.fullmatch(r"[0-9]{1,9}", value) or int(value) >= len(shared):
+                    reason = "缺少共享文本，已跳过。"
+                else:
+                    value = shared[int(value)]
+                    if value is None:
+                        reason = f"共享文本超过 {reader.max_cell_chars} 字符，已跳过。"
+            elif kind == "b":
+                value = {"1": "TRUE", "0": "FALSE", "true": "TRUE", "false": "FALSE"}.get(value)
+                if value is None:
+                    reason = "布尔值无法识别，已跳过。"
+            if reason:
+                reader.note(reason, address, cell=(name, col, number))
+                continue
+            if value:
+                cells[col] = value
+        table.add(number, cells)
+        reader.position = f"工作表“{name}”第 {number} 行之后"
+
+
 def _spreadsheet(package: ZipFile, reader: _Reader):
+    reader.position = "工作簿目录"
     links = {}
     for rel in _xml(package, "xl/_rels/workbook.xml.rels", "{*}Relationship"):
         if rel.get("TargetMode", "Internal") != "Internal":
@@ -224,63 +437,58 @@ def _spreadsheet(package: ZipFile, reader: _Reader):
         if target.startswith("xl/worksheets/") and target.endswith(".xml"):
             links[rel.get("Id")] = target
     sheets = []
-    maximum = 24 if reader.preview else MAX_SHEETS
+    maximum = 24 if reader.preview else 64 if reader.legacy else MAX_PARTS
     for sheet in _xml(package, "xl/workbook.xml", _S + "sheet"):
-        if len(sheets) >= maximum:
-            reader.note(f"仅读取前 {maximum} 张工作表。")
+        if len(reader.sheets) >= maximum:
+            reader.note(f"仅读取前 {maximum} 张工作表。", f"第 {maximum + 1} 张工作表起至末尾")
             break
         name = sheet.get("name", "")
+        if not name or len(name) > 255:
+            reader.note("工作表名称缺失或过长，已跳过。", f"第 {len(reader.sheets) + 1} 张工作表")
+            continue
+        if not reader.include_hidden and sheet.get("state", "visible") != "visible":
+            continue
         reader.sheets.append(name)
-        if sheet.get(_RID) in links:
-            sheets.append((name, links[sheet.get(_RID)]))
+        target = links.get(sheet.get(_RID))
+        if target and target in package.NameToInfo:
+            sheets.append((name, target))
         else:
-            reader.note(f"工作表“{name}”缺少内部数据。")
+            reader.note("缺少内部数据，已跳过。", f"工作表“{name}”")
     shared = []
     if "xl/sharedStrings.xml" in package.namelist():
-        limit = 12_000 if reader.preview else 150_000
-        for item in _xml(package, "xl/sharedStrings.xml", _S + "si"):
-            if len(shared) >= limit:
-                reader.note(f"仅读取前 {limit} 条共享字符串。")
-                break
-            shared.append(_rich_text(item)[:MAX_CELL_CHARS + 1])
-    for name, target in sheets:
-        table = _Table(reader, name, excel=True)
-        previous = 0
-        for ordinal, row in enumerate(_xml(package, target, _S + "row"), 1):
-            if reader.preview and ordinal > 20:
-                reader.note("每张工作表预检前 20 行。")
-                break
-            number = int(row.get("r", previous + 1))
-            if number > previous + 1:
-                table.headers = {}
-            previous = number
-            cells = {}
-            col = 0
-            for cell in row.iterchildren(_S + "c"):
-                ref = cell.get("r", "")
-                col = column_index_from_string(ref.rstrip("0123456789")) if ref else col + 1
-                if col > MAX_COLUMNS:
-                    reader.note(f"仅提取前 {MAX_COLUMNS} 列。")
+        reader.position = "工作簿共享文本"
+        try:
+            for item in _xml(package, "xl/sharedStrings.xml", _S + "si"):
+                if reader.preview and len(shared) >= 12_000:
+                    reader.note("仅读取前 12000 条共享字符串。")
                     break
-                kind = cell.get("t", "n")
-                value = cell.findtext(_S + "v", "")
-                if cell.find(_S + "f") is not None and not value:
-                    reader.note(f"{name}!{ref} 公式缺少缓存值，已跳过。")
-                    continue
-                if kind == "e":
-                    reader.note(f"{name}!{ref} 含 Excel 错误值，已跳过。")
-                    continue
-                if kind == "inlineStr":
-                    value = _rich_text(cell)
-                elif kind == "s":
-                    if not value.isdecimal() or int(value) >= len(shared):
-                        reader.note(f"{name}!{ref} 缺少共享文本，已跳过。")
-                        continue
-                    value = shared[int(value)]
-                elif kind == "b":
-                    value = {"1": "TRUE", "0": "FALSE"}.get(value, "")
-                cells[col] = value
-            table.add(number, cells)
+                if reader.legacy and len(shared) >= 150_000:
+                    reader.note("本轮沿用原范围，仅提取前 150000 条共享字符串。")
+                    break
+                value = _rich_text(item)
+                # Preserve indices even for oversized strings. Report the actual
+                # affected cells when they are referenced, not unused strings.
+                if len(value) > reader.max_cell_chars:
+                    value = None
+                size = 8 + getsizeof(value)
+                if reader.remaining - size < MAX_RESULT_BYTES // 2:
+                    reader.note("共享文本达到本机内存保护上限，后续引用将逐格标记。",
+                                f"第 {len(shared) + 1} 条共享文本起至末尾")
+                    break
+                reader.remaining -= size
+                shared.append(value)
+        except (_Limit, etree.XMLSyntaxError, KeyError):
+            reader.note("共享文本部件过大或损坏，未读引用将逐格标记。",
+                        f"第 {len(shared) + 1} 条共享文本起至末尾")
+    for name, target in sheets:
+        try:
+            _sheet_rows(package, reader, name, target, shared)
+        except _Limit as exc:
+            if exc.position:
+                raise
+            reader.note(str(exc), reader.position)
+        except (etree.XMLSyntaxError, KeyError, ValueError):
+            reader.note("工作表数据损坏，后续行未提取。", reader.position)
 
 
 def _pdf(source, reader: _Reader):
@@ -292,22 +500,22 @@ def _pdf(source, reader: _Reader):
     with _RENDER_LOCK, pymupdf.open(stream=source.read(), filetype="pdf") as doc:
         if not doc.is_pdf or doc.needs_pass:
             raise _Limit("PDF 加密或格式异常，无法提取。")
-        maximum = 12 if reader.preview else MAX_PAGES
-        pages = range(min(maximum, doc.page_count))
-        if doc.page_count > maximum:
-            if reader.preview:
-                pages = [*range(9), *range(doc.page_count - 3, doc.page_count)]
-                reader.note("PDF 预检前 9 页和末 3 页。")
-            else:
-                reader.note(f"PDF 仅读取前 {maximum} 页。")
+        pages = range(doc.page_count)
+        if reader.legacy and doc.page_count > 400:
+            pages = range(400)
+            reader.note("本轮沿用原范围，仅提取前 400 页。", "第 401 页起至末尾")
+        if reader.preview and doc.page_count > 12:
+            pages = [*range(9), *range(doc.page_count - 3, doc.page_count)]
+            reader.note("PDF 预检前 9 页和末 3 页。")
         for i in pages:
-            prefix = f"第 {i + 1} 页"
+            prefix = reader.position = f"第 {i + 1} 页"
             try:
-                page = doc[i]
+                from .pdf_visible import content_page
+                page = content_page(doc, i)
                 index = PageIndex(pageNo=i + 1, width=page.rect.width, height=page.rect.height)
                 index.textLines = engine._extract_page_text(page, i + 1)
                 if not index.textLines:
-                    reader.note(f"{prefix}缺少文本层，需核对原页。")
+                    reader.note("未提取到可读文本层，需核对空白页或扫描页。", prefix)
                     continue
                 if not reader.preview:
                     index.tables = engine._extract_tables(page)
@@ -322,12 +530,13 @@ def _pdf(source, reader: _Reader):
             except _Limit:
                 raise
             except Exception:
-                reader.note(f"{prefix}提取异常，需核对原页。")
+                reader.note("页面提取异常，需核对原页。", prefix)
 
 
-def read_material(file: Path, path: str, *, preview: bool = False) -> dict:
+def read_material(file: Path, path: str, *, preview: bool = False,
+                  include_hidden: bool = False, legacy: bool = False) -> dict:
     """Extract from the supplied snapshot, even when its name has no extension."""
-    reader = _Reader(preview)
+    reader = _Reader(preview, legacy, include_hidden)
     suffix = PurePosixPath(path).suffix.lower()
     try:
         if file.lstat().st_size > MAX_FILE_BYTES:
@@ -340,276 +549,64 @@ def read_material(file: Path, path: str, *, preview: bool = False) -> dict:
                     parts = package.infolist()
                     if len(parts) > MAX_PARTS or sum(p.file_size for p in parts) > MAX_EXPANDED_BYTES:
                         raise _Limit("Office 包超过 3000 个部件或解压后超过 500 MiB，已跳过。")
+                    if len(parts) != len(package.NameToInfo):
+                        raise _Limit("Office 文件含重复部件，已跳过。")
                     if any(p.flag_bits & 1 for p in parts):
                         raise _Limit("Office 文件已加密，已跳过。")
                     (_docx if suffix == ".docx" else _spreadsheet)(package, reader)
             else:
                 raise _Limit("仅提取 DOCX、PDF、XLSX 材料。")
     except _Limit as exc:
-        reader.note(str(exc))
+        reader.stop(str(exc), exc.position)
+    except etree.XMLSyntaxError:
+        reader.stop("文档 XML 数据损坏，后续内容未提取。")
+    except MemoryError:
+        reader.stop("本机可用内存不足，后续内容未提取。", f"从 {reader.position} 起至材料末尾")
     except Exception:
-        reader.note("读取受限，请检查快照是否可读、已加密或损坏。")
+        reader.stop("读取受限，请检查快照是否可读、已加密或损坏。")
     if not reader.rows and not reader.limited:
-        reader.note("未提取到可核对的文字或表格数据。")
-    return {"path": path, "rows": reader.rows, "limited": reader.limited, "sheets": reader.sheets}
+        reader.stop("未提取到可核对的文字或表格数据。", "整份材料")
+    return {"path": path, "rows": reader.rows, "limited": reader.limited,
+            "sheets": reader.sheets, "issues": reader.issues}
 
 
-# 角色判断只看文档自身。关联判断随后逐份使用报告中的线索。
-_REPORT = re.compile(r"报告(?!表|单|清单|模板|填写)|总结稿|主稿|主文稿|正文|研究总结|"
-                     r"(?<![a-z])(?:csr|report|manuscript|main)(?![a-z])")
-_SUPPORT = re.compile(
-    r"附[件录表图]|补充材料|支持材料|佐证|指标定义|变量定义|术语表|口径说明|共用说明|"
-    r"底表|源数据|原始(?:数据|记录)|明细|汇总表|核对表|"
-    r"病例报告表|统计分析计划|试验方案|研究方案|方案修订|知情同意|说明书|操作手册|数据字典|"
-    r"参数表|数据集|清单|统计输出|模型输出|参考文献|签字页|^方案|^数据(?:表|汇总|说明|$)|^表\s*[a-z]?\s*\d|"
-    r"(?<![a-z])(?:appendix|annex|attachment|supplement\w*|protocol|listing|dataset|data|"
-    r"tables?|sap|crf|tlf|output)(?![a-z])")
-_SECTIONS = re.compile(r"摘要|研究目的|研究方法|研究设计|统计方法|研究结果|分析结果|模拟结果|讨论|结论|"
-                       r"abstract|objective|methods|results|discussion|conclusion")
-_NARRATIVE = re.compile(r"本(?:研究|试验|次分析|报告|模型)|共(?:计)?(?:纳入|入组|筛选)|"
-                        r"研究表明|结果显示|this (?:study|trial|analysis)|we (?:studied|included|enrolled)")
-_STUDY = re.compile(
-    r"(?:研究|试验|项目|方案|协议|study|trial|protocol)\s*"
-    r"(?:编\s*号|登记号|代号|代码|号|id|number|no\.?|code)\s*[=:为#|]*\s*"
-    r"([a-z\d]{1,18}(?:[-_/.][a-z\d]{1,15}){0,5})")
-_CODE = re.compile(r"(?<![a-z\d])(?:[a-z]{1,12}[-_]\d{1,9}|[a-z]{1,10}\d{3,9})"
-                   r"(?:-(?!(?:ppk|pbpk|report|csr|data|v\d+)(?![a-z\d]))[a-z\d]{1,8})*(?![a-z\d])")
-_DISPLAY = re.compile(
-    r"(表|(?<![a-z])table|(?<![a-z])t(?=\d+\.)|图|figure|附件|附录|appendix|listing)\s*"
-    r"(" + DISPLAY_CODE + r"|[一二三四五六七八九十甲乙丙丁])", re.I)
-_DOMAINS = {
-    "PPK": r"(?<![a-z])(?:poppk|ppk|nonmem|focei?)(?![a-z])|群体药(?:代|物代谢)|"
-           r"population\s*(?:pk|pharmacokinetic)|非线性混合效应|协变量筛选|个体间变异",
-    "PBPK": r"pbpk|生理药代|生理学药代|生理药动|physiologically\s*based|虚拟人群|虚拟队列|simcyp",
-    "临床": r"临床试验|临床研究|不良事件|随机分组|安慰剂|clinical (?:study|trial)|"
-            r"(?<![a-z])(?:csr|adsl|adae|crf)(?![a-z])",
-}
-_TOPICS = {
-    "入组人数": r"入组|纳入|受试者处置|受试者流转|人数|例数|样本量|筛选|脱落|enrol|disposition|adsl",
-    "分析集": r"分析集|分析人群|数据构成|观测记录",
-    "安全性": r"安全性|不良事件|不良反应|adverse event|safety|adae",
-    "疗效": r"疗效|有效性|研究终点|有效率|efficacy|endpoint",
-    "基线": r"人口学|基线|demographic|baseline",
-    "协变量": r"协变量|covariate",
-    "模型诊断": r"bootstrap|自助法|预测检验|vpc|诊断图",
-    "生理参数": r"器官|生理参数|酶活性|生理模型",
-    "虚拟人群": r"虚拟人群|虚拟队列|虚拟受试者|virtual population",
-    "预测与实测": r"预测值|实测值|预测比|模拟场景|模拟结果|预测结果",
-    "药物相互作用": r"相互作用|ddi",
-    "药代参数": r"药代参数|药动学参数|auc|cmax|清除率",
-    "浓度": r"血药浓度|浓度数据|浓度记录|采样时点|concentration",
-}
+def plan_materials(items: list[dict], *, roles=None, excerpts=None) -> dict:
+    """Offer format-based choices only. A submitted role is a separate, explicit decision.
 
-
-def _key(value: str):
-    return unicodedata.normalize("NFKC", value).casefold().translate(
-        str.maketrans({"\\": "/", "–": "-", "—": "-", "‑": "-"}))
-
-
-def _ids(value: str):
-    return {code.upper().replace("_", "-") for code in _STUDY.findall(value)
-            if any(c.isdigit() for c in code)}
-
-
-def _codes(value: str):
-    return {code.upper().replace("_", "-") for code in _CODE.findall(value)
-            if not re.match(r"^(?:v|ver|version|sheet|t|table|fig|figure|auc|cyp|page)[-_]?\d", code)}
-
-
-def _displays(value: str):
-    types = {"table": "表", "t": "表", "figure": "图", "appendix": "附录"}
-    return {types.get(kind, kind) + re.sub(r"\s+", "", code).upper()
-            for kind, code in _DISPLAY.findall(value)}
-
-
-def _classify(name, lines, rows):
-    if name.suffix == ".xlsx":
-        return "support", "Excel 工作表，作为核对数据。"
-    title = next((s for s in lines[:4] if len(s) <= 100 and not _NARRATIVE.search(s)
-                  and not re.search(r"[。!?]|\.(?:xlsx|docx|pdf)", s)), "")
-    if _SUPPORT.search(name.stem) or _SUPPORT.search(title) and not _REPORT.search(name.stem):
-        return "support", "文件名或标题标明附表、方案或支持材料。"
-    if _REPORT.search(name.stem):
-        return "report", "文件名标明报告或正文。"
-    if any(_REPORT.search(s) and len(s) <= 100 and not re.search(r"[。!?]|\.(?:docx|pdf)", s)
-           for s in lines[:5]):
-        return "report", "文档开头含报告标题。"
-    sample = "\n".join(lines)
-    if len(set(_SECTIONS.findall(sample))) >= 2 or _NARRATIVE.search(sample):
-        return "report", "正文含研究叙述、研究方法或结果与结论。"
-    if any(r["fields"] for r in rows) or _SUPPORT.search(str(name.parent)):
-        return "support", "材料以表格为主，或位于附件目录。"
-    return "uncertain", "尚缺少报告标题或明确的附件标识，请确认用途。"
-
-
-@dataclass
-class _Profile:
-    info: dict
-    name: PurePosixPath
-    text: str
-    sheets: set[str]
-    studies: set[str]
-    displays: set[str]
-    domains: set[str]
-    topics: set[str]
-    mentioned: set[str] = field(default_factory=set)
-
-    @property
-    def path(self):
-        return self.info["path"]
-
-
-def _profile(item):
-    path = item["path"]
-    name = PurePosixPath(_key(path))
-    sample = read_material(Path(item["file"]), path, preview=True)
-    rows = sample["rows"]
-    lines = [_key(r["text"]) for r in rows]
-    text = "\n".join(lines)
-    sheets = {_key(s) for s in sample["sheets"]}
-    role, reason = _classify(name, lines, rows)
-    info = {"path": path, "size": item["size"], "role": role, "reason": reason,
-            "limited": sample["limited"]}
-    # A study code inside a quoted filename is not the report's own identifier.
-    heading = "\n".join(line for line in lines[:6] if not re.search(
-        r"\.(?:docx|xlsx|pdf)|受试者编号|受试者id|个体编号|患者编号|subject ?id|usubjid|subjid", line))
-    identity = "\n".join([name.stem, *sorted(sheets)])
-    studies = (_ids(text) or _ids(identity) or _codes(identity) or _codes(heading)
-               or _codes(str(name.parent)))
-    info["studyIds"] = sorted(studies)[:8]
-    content = identity + "\n" + text
-    domains = {key for key, pattern in _DOMAINS.items() if re.search(pattern, content)}
-    if len(domains) > 1:
-        domains.discard("临床")
-    topics = {key for key, pattern in _TOPICS.items() if re.search(pattern, content)}
-    return _Profile(info, name, text, sheets, studies, _displays(content), domains, topics)
-
-
-def _citation(report, support):
-    """Prefer a cited path over a basename, even across neighbouring directories."""
-    name = support.name
-    relative = name.relative_to(report.name.parent, walk_up=True).as_posix()
-    if any("/" in token and token in report.text for token in (str(name), relative)):
-        return 6, "报告正文指明材料路径。"
-    if name.name in report.mentioned:
-        return 5, "报告正文引用了文件名。"
-    for token in [name.stem, *sorted(support.sheets)]:
-        if len(token) < 3 or token in ("汇总表", "汇总数据", "原始数据", "支持材料"):
-            continue
-        if token in report.text and re.search(
-                r"(?:详?见|引用|来自|来源|参照|参阅|依据|工作表|sheet|附表|附件|《)\s*[:“\"《「]*\s*"
-                + re.escape(token), report.text):
-            return 4, "报告点名了材料或工作表。"
-    return 0, ""
-
-
-def _proximity(a, b):
-    parts = a.parent.parts
-    other = b.parent.parts
-    shared = 0
-    for left, right in zip(parts, other):
-        if left != right:
-            break
-        shared += 1
-    return 2 * shared - len(parts) - len(other)
-
-
-def _match(report: _Profile, support: _Profile):
-    cite, reason = _citation(report, support)
-    study = report.studies & support.studies
-    if report.studies and support.studies and not study:
-        return None
-    display = report.displays & support.displays
-    domain = report.domains & support.domains
-    topic = report.topics & support.topics
-    near = _proximity(report.name, support.name)
-    if not cite:
-        if report.domains and support.domains and not domain:
-            return None
-        if support.displays and report.displays and not display:
-            return None
-        if display:
-            cite, reason = 3, f"报告和材料均标有{sorted(display)[0]}。"
-        elif study:
-            cite, reason = 2, f"研究或试验编号一致（{sorted(study)[0]}）。"
-        elif topic:
-            cite, reason = 1, f"报告及材料均涉及{sorted(topic)[0]}。"
-        elif domain:
-            cite, reason = 1, f"专业内容吻合（{sorted(domain)[0]}）。"
-        elif (near >= -1 and not support.displays and not support.studies
-              and not support.domains and not support.topics):
-            reason = "相邻目录的支持材料，建议核对用途。"
-        else:
-            return None
-    rank = (cite, bool(study), bool(display), len(domain), len(topic), near)
-    return rank, reason
-
-
-def plan_materials(items: list[dict], *, roles=None) -> dict:
-    """Infer roles first, then resolve each report's citations within this batch."""
-    profiles = [_profile(item) for item in items]
+    Only technical gaps and file types enter the local plan. Keep a separate
+    short preview for an optional, explicitly authorized request.
+    """
     explicit = roles or {}
-    for p in profiles:
-        if p.path in explicit:
-            p.info.update(role=explicit[p.path], reason="沿用提交时手动确认的文件用途。")
-    reports = [p for p in profiles if p.info["role"] == "report"]
-    unknown = [p for p in profiles if p.info["role"] == "uncertain" and p.path not in explicit]
-    if not reports and len(unknown) == 1 and unknown[0].text:
-        reports = unknown
-        reports[0].info.update(role="report", reason="本组唯一含正文的候选文档，请确认报告身份。")
-    # Mask longer filenames before searching for shorter suffixes. For instance
-    # “随机数据.xlsx” alone provides no evidence for a separate “数据.xlsx”.
-    names = sorted({p.name.name for p in profiles}, key=len, reverse=True)
-    for report in reports:
-        text = report.text
-        for name in names:
-            if name in text:
-                report.mentioned.add(name)
-                text = text.replace(name, "\0")
-    # A referenced record can contain prose such as “本研究共纳入…”. Prefer
-    # its explicit use as evidence unless the document itself looks like a report.
-    for source in reports:
-        if (source.path in explicit or _REPORT.search(source.name.stem) or _REPORT.search(source.text[:150])
-                or len(set(_SECTIONS.findall(source.text))) >= 2):
-            continue
-        if any(source.name.name in other.mentioned and other.name.name not in source.mentioned
-               for other in reports if other is not source):
-            source.info.update(role="support", reason="另一份报告点名引用该记录，未见独立报告标题。")
-    reports = [p for p in reports if p.info["role"] == "report"]
-    for source in unknown:
-        if source not in reports and any(_citation(report, source)[0] for report in reports):
-            source.info.update(role="support", reason="报告正文点名引用了该材料。")
-    supports = [p for p in profiles if p.info["role"] == "support"]
-    choices = defaultdict(list)
-    for report in reports:
-        by_name = defaultdict(list)
-        for support in supports:
-            match = _match(report, support)
-            if match:
-                rank, reason = match
-                by_name[support.name.name].append((rank, support.path, reason))
-        # Duplicate basenames require an unambiguous path, study or proximity.
-        for candidates in by_name.values():
-            best = max(c[0] for c in candidates)
-            selected = [c for c in candidates if c[0] == best or c[0][0] == 6]
-            if len(selected) > 1 and best[0] != 6:
-                report.info["limited"].append("多份同名支持材料的线索相同，请确认引用路径。")
-                continue
-            for rank, path, reason in selected:
-                choices[path].append((rank, report.path, reason))
-    links = defaultdict(list)
-    for path, candidates in choices.items():
-        best = max(c[0] for c in candidates)
-        for rank, report_path, reason in candidates:
-            # Sharing needs a specific citation, matching table or study.
-            # A weak directory/topic fallback can only go to a unique best match.
-            if rank[0] < 2 and (rank != best or sum(c[0] == best for c in candidates) > 1):
-                continue
-            links[report_path].append((rank, path, reason))
-    plans = []
-    for report in reports:
-        matches = sorted(links[report.path], key=lambda x: x[0], reverse=True)
-        refs = [{"path": path, "reason": reason} for rank, path, reason in matches
-                if rank[0] or matches[0][0][0] == 0]
-        plans.append({"path": report.path, "references": refs})
-    return {"files": [p.info for p in profiles], "reports": plans}
+    files, reports, spreadsheets = [], [], []
+    for item in items:
+        path = item["path"]
+        suffix = PurePosixPath(path).suffix.lower()
+        locked = path in explicit
+        if locked:
+            role, reason = explicit[path], "沿用已手动确认的文件用途。"
+        elif suffix == ".xlsx":
+            role, reason = "support", "按 Excel 格式列为佐证，待确认对应报告。"
+        elif suffix in (".docx", ".pdf"):
+            role, reason = "report", "按文件格式列为报告候选，待确认用途，可调整为佐证。"
+        else:
+            role, reason = "uncertain", "请确认文件格式及用途。"
+        preview = read_material(Path(item["file"]), path, preview=True)
+        if excerpts is not None:
+            excerpts[path] = "\n".join(row["text"] for row in preview["rows"])[:600]
+        row = {"path": path, "size": item["size"], "role": role, "roleLocked": locked,
+               "reason": reason, "limited": preview["limited"], "studyIds": []}
+        if origin := item.get("convertedFrom"):
+            row["convertedFrom"] = {k: origin[k] for k in ("path", "size")}
+        elif item.get("legacyName"):
+            row["legacyName"] = item["legacyName"]
+        files.append(row)
+        if role == "report":
+            reports.append({"path": path, "references": []})
+        elif role == "support" and suffix == ".xlsx":
+            spreadsheets.append(path)
+    if len(reports) == 1:
+        reports[0]["references"] = [
+            {"path": path, "reason": "本批只有一份报告候选，按 Excel 格式预选，待确认是否随稿核查。"}
+            for path in spreadsheets
+        ]
+    return {"files": files, "reports": reports}

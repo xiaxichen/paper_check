@@ -344,7 +344,8 @@ try {
   await row(prior).locator(".badge").filter({hasText:"已完成"}).waitFor();
   await row(gap).locator(".badge").filter({hasText:"部分完成"}).waitFor();
   await row(gap).locator("> button").click();
-  await has("review-range","已覆盖 12 / 19");
+  await has("review-range","已发起 16 / 19");
+  await has("review-range","已确认 12 / 19");
   await has("review-range","失败 1 批");
   await has("review-range","跳过 1 批");
   await has("coverage-note","长度");

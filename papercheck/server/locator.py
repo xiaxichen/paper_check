@@ -1192,6 +1192,14 @@ class LocatorQuery:
                 result["rowLabel"] = row
         if unit.row:
             column = self._labels.get((unit.pageNo, unit.tableNo, 0, unit.col))
+            if column and self.index.coverage.get("visibleTextOnly"):
+                # In a headerless table, a first measurement under another
+                # instance of the same row identifier is not a column label.
+                first = self._labels.get((unit.pageNo, unit.tableNo, 0, 0), "")
+                label = result.get("rowLabel", "")
+                if (re.fullmatch(r"[+−-]?[\d.,]+%?", column) and re.search(r"\d", first)
+                        and re.sub(r"\d+", "#", first) == re.sub(r"\d+", "#", label)):
+                    column = ""
             if column:
                 result["columnLabel"] = column
         return result

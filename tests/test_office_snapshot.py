@@ -1,4 +1,4 @@
-"""Synthetic, rules-only offline preview tests. Never start a server or a model."""
+"""Synthetic, offline previews with an explicit fixed model. No server or network."""
 from email.message import Message
 from hashlib import sha256
 from io import BytesIO
@@ -13,6 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from material_cases import envelope, portable, word, workbook
+from read_3033_config_fixture import review_model
 from server.locator import load_locator_index
 from server.material_batches import MaterialBatches, reference_sources
 from server.models import ApiError
@@ -36,6 +37,11 @@ def service(tmp_path):
 
 
 def submit(service, key, items, plans, project="alpha"):
+    with review_model() as model:
+        return _submit(service, key, items, plans, project, model)
+
+
+def _submit(service, key, items, plans, project, model):
     data = envelope(items, "files")
     headers = Message()
     headers["Content-Type"] = "application/octet-stream"
@@ -44,7 +50,7 @@ def submit(service, key, items, plans, project="alpha"):
     batches = MaterialBatches(service)
     try:
         preview = batches.preview(SimpleNamespace(rfile=BytesIO(data), headers=headers))
-        group, _ = batches.submit(dict(projectId=project, requestId=key, modelConfigId="rules-only",
+        group, _ = batches.submit(dict(projectId=project, requestId=key, modelConfigId=model,
                                       previewId=preview["previewId"], fingerprint=preview["fingerprint"],
                                       plans=plans))
     finally:
@@ -67,7 +73,9 @@ def round_with_sheet(service, key, value=108, *, shift=False, project="alpha"):
     request, = submit(service, key, {MAIN: main, SHEET: sheet},
                       [{"main": MAIN, "references": [SHEET]}], project)
     units = load_locator_index(service.store, project, request["documentVersion"]).units
-    anchor, = [u for u in units if u.kind == "material" and str(value) in u.excerpt]
+    # An AI round indexes both a contextual row and the selected physical cell.
+    anchor, = [u for u in units if u.kind == "material" and u.excerpt == str(value)
+               and u.materialPosition == "入组统计!B" + ("3" if shift else "2")]
     return dict(request, locationId=anchor.locationId), sheet
 
 
@@ -110,8 +118,9 @@ def test_standalone_paragraph_and_table_are_from_original(service, tmp_path):
     path = tmp_path / "正文.docx"
     raw = word("标题", ["", "本研究共纳入118例受试者。"], [["名称", "例数"], ["总计", 118]])
     path.write_bytes(raw)
-    job, _ = service.create_review("alpha", "start", str(path), "rules-only")
-    body = review(service.store, job)
+    with review_model() as model:
+        job, _ = service.create_review("alpha", "start", str(path), model)
+        body = review(service.store, job)
     path.write_bytes(REPORT)
     found = resolve_snapshot(service.store, body)
     assert found == {"content": raw, "sha256": sha256(raw).hexdigest(), "fileType": "docx",
@@ -141,9 +150,9 @@ def test_word_material_paragraph_and_table_locations_and_unsupported_pdf(service
     request, = submit(service, "notes", items,
                       [{"main": MAIN, "references": ["摘要.docx", "表格.docx", "附录.pdf"]}])
     units = load_locator_index(service.store, "alpha", request["documentVersion"]).units
-    anchors = {u.materialPath: u for u in units if u.kind == "material"}
+    anchors = {(u.materialPath,u.materialPosition): u for u in units if u.kind == "material"}
     for number, name, position in [(1, "摘要.docx", "第 2 段"), (2, "表格.docx", "表 1 第 2 行 第 2 列")]:
-        found = resolve_snapshot(service.store, dict(request, locationId=anchors[name].locationId))
+        found = resolve_snapshot(service.store, dict(request, locationId=anchors[name,position].locationId))
         assert found["fileIndex"] == number and found["content"] == items[name]
         assert found["detail"] == {"materialPath": name, "materialPosition": position}
     with pytest.raises(ApiError, match="DOCX"):
@@ -208,7 +217,7 @@ def test_reject_modified_index_manifest_and_same_size_snapshot(service):
         original = read_json(path)
         changed = read_json(path)
         if path == index:
-            next(u for u in changed["units"] if u["kind"] == "material")["materialPosition"] = "入组统计!B6"
+            next(u for u in changed["units"] if u["locationId"] == body["locationId"])["materialPosition"] = "入组统计!B6"
         else:
             changed["materials"]["files"][1]["path"] = "替换.xlsx"
         atomic_write_json(path, changed)

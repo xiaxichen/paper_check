@@ -142,9 +142,43 @@ private final class Smoke: NSObject, NSApplicationDelegate {
           $('settings-overlay').hidden && $('model-state-text').textContent.includes('desktop-smoke') &&
           $('pending-name').textContent.includes('合成稿 甲.docx') && !state.submitting && \(traffic(0))
           """)
+        await click("btn-open-settings")
+        await expect("模型诊断入口", "$('settings-overlay').open && !$('btn-diagnostics').disabled")
+        await click("btn-diagnostics")
+        await expect("模型验证的完整日志", """
+          $('diagnostics-dialog').open && !$('diagnostics-board').hidden &&
+          ['诊断编号','读取模型列表','模型接口 HTTP 200','启用模型','本机 HTTP 201']
+            .every(text => $('diagnostics-detail').textContent.includes(text)) &&
+          !/测试模型回复|Reply OK|合成稿|desktop-smoke|127[.]0[.]0[.]1/.test($('diagnostics-dialog').textContent) &&
+          \(traffic(0))
+          """)
+        await click("diagnostics-close")
+        await expect("清空诊断内容", """
+          !$('diagnostics-dialog').open && !$('diagnostics-detail').textContent && $('settings-overlay').open
+          """)
+        await click("btn-close-settings")
+        await expect("查看日志保留待审稿", """
+          $('settings-overlay').hidden && $('pending-name').textContent.includes('合成稿 甲.docx') && \(traffic(0))
+          """)
+        print("PASS  WebKit diagnostic stages, upstream and local codes, redaction and retained draft")
         await start("合成稿 甲.docx", total: 1)
         guard page.selected == 1 else { finish("file picker dispatch") }
-        print("PASS  unconfigured DOCX selection, keyless setup, explicit upload and strict rules plus AI review")
+        print("PASS  unconfigured DOCX selection, keyless setup, explicit upload and strict AI review")
+        do {
+            _ = try await view.evaluateJavaScript("""
+              document.querySelector('#findings-body .inspect-open').click();
+              $('inspect-input').value = '/evidence';
+              $('inspect-input').dispatchEvent(new Event('input', {bubbles:true}));
+              $('inspect-query').requestSubmit();
+              """)
+        } catch { finish("inspection command") }
+        await expect("查证详情与原文对照", """
+          $('inspect-dialog').open && $('inspect-content').textContent.includes('。。') &&
+          $('inspect-commands').hidden && \(traffic(1))
+          """)
+        await click("inspect-close")
+        await expect("关闭查证详情", "!$('inspect-dialog').open && !$('inspect-content').textContent")
+        print("PASS  WebKit /evidence opened only the saved DOCX evidence and cleared on close")
         for (button, status) in [("excel", "已取消保存"), ("excel", "已保存"), ("word", "已保存")] {
             _ = try? await view.evaluateJavaScript("document.getElementById('message').textContent = ''")
             await click("btn-export-" + button)
@@ -197,12 +231,30 @@ private final class Smoke: NSObject, NSApplicationDelegate {
 
     private func start(_ name: String, total: Int) async {
         await click("btn-start-review")
+        await expect("先核对本轮发送范围 " + name, """
+          $('scope-dialog').open && !$('scope-confirm').disabled &&
+          $('scope-body').textContent.includes('\(name)') &&
+          $('scope-target').textContent.includes('desktop-smoke') &&
+          performance.getEntriesByType('resource').filter(e =>
+            new URL(e.name).pathname === '/api/reviews/start').length === \(total - 1)
+          """)
+        await click("scope-confirm")
         await expect("严格档审查 " + name, """
           !$('results-panel').hidden && $('results-file').textContent === '\(name)' &&
           !$('btn-export-word').disabled && state.currentTier === 'strict' && $('tier-select').value === 'strict' &&
           $('review-mode').textContent.includes('AI') && $('review-mode').textContent.includes('desktop-smoke') &&
+          $('coverage-results').textContent.includes('自动核查完成') &&
           \(traffic(total))
           """)
+        await click("coverage-results-open")
+        let verdict = name.hasSuffix(".docx") ? "发现差异" : "本次未见差异"
+        await expect("查看已核对原文", """
+          $('coverage-dialog').open && $('coverage-counts').textContent.includes('逐项确认') &&
+          $('coverage-items').textContent.includes('\(verdict)')
+          """)
+        await click("coverage-close")
+        await expect("关闭并清空明细", "!$('coverage-dialog').open && !$('coverage-items').textContent")
+        print("PASS  WebKit local inventory, explicit authorization, acknowledgements and saved evidence")
     }
 
     private func click(_ id: String) async {
@@ -216,7 +268,7 @@ private final class Smoke: NSObject, NSApplicationDelegate {
             try? await Task.sleep(for: .milliseconds(75))
         }
         let status = try? await page.webView.evaluateJavaScript(
-            "['service-state','message','model-state-text','settings-error','pending-name','review-mode','export-status','status-detail'].map(id => document.getElementById(id)?.textContent).join(' | ')")
+            "['service-state','message','model-state-text','settings-error','pending-name','review-mode','export-status','status-detail','scope-message','coverage-results'].map(id => document.getElementById(id)?.textContent).join(' | ')")
         finish(label + " timeout, picker=\(page.selected), status=\(status as? String ?? "n/a")")
     }
 

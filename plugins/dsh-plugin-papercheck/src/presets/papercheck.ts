@@ -17,7 +17,7 @@ export const PAPERCHECK_REVIEW_PRESET_ID = 'papercheck-review'
 export const PAPERCHECK_REVIEW_PERSONA_PREFIX = [
   'Submit only the single PDF or DOCX explicitly selected for review.',
   'Use papercheck_review and papercheck_progress with the supplied project',
-  'and task identifiers. Default to rules-only and foreground execution.',
+  'and task identifiers. Require explicit model selection and default to foreground execution.',
   'Use server-env or dsh-agent only when explicitly named by the user.',
   'DSH child sessions retain their assigned excerpts. Report the returned status',
   'and counts, including any partial or failed status. Full findings and',

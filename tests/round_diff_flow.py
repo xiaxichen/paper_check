@@ -11,9 +11,38 @@ from threading import Thread
 
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from materials_flow import service, ROOT
-from comparison_flow import LocalStandIn
+from materials_flow import service, ROOT, SyntheticModel, acknowledged
 from material_cases import word, workbook
+
+
+class LocalStandIn(SyntheticModel):
+    """Simulate explicit per-round opinions on the selected five cell coordinates."""
+    def do_POST(self):
+        assert self.path=="/v1/chat/completions" and "Authorization" not in self.headers
+        body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert body["model"]=="case-check"
+        if body["messages"]==[{"role":"user","content":"Reply OK."}]:
+            text="OK"
+            self.server.calls.append("probe")
+        else:
+            data=json.loads(body["messages"][-1]["content"])
+            phase=data["targets"][0]["kind"]
+            self.server.calls.append(phase)
+            issues,rows=[],[]
+            if phase=="relation":
+                sheet=next(u for u in data["units"] if u.get("cellQuotes",{}).get("1")=="CL-101")
+                target=next(t["id"] for t in data["targets"] if sheet["id"] in t["refs"])
+                issues.append(target)
+                columns = [2,4,5,6] if sheet["cellQuotes"]["2"]=="108" else [3,4,5]
+                for col in columns:
+                    key={2:"共纳入",3:"完成研究",4:"筛选人数",5:"脱落人数",6:"建模集人数"}[col]
+                    line=next(u for u in data["context"] if key in u["text"])
+                    value=sheet["cellQuotes"][str(col)]
+                    rows.append(dict(category="记录核查",severity="Error",minTier="standard",targetId=target,
+                                     source=dict(id=line["id"],quote=line["text"]),reason=key+"需要核对。",
+                                     related=[dict(id=sheet["id"],column=col,quote=value)]))
+            text=acknowledged(data,rows,issues)
+        self._reply({"choices":[dict(finish_reason="stop",message=dict(content=text))]})
 
 
 def sample(folder, revision):
@@ -55,7 +84,7 @@ def run(args):
                     print(result.stderr.replace(session,"[session]")[-1600:],file=sys.stderr)
                     raise RuntimeError("comparison GUI failed in "+phase)
                 runs[phase] = json.loads(result.stdout)
-                assert sorted(model.calls)==sorted(["catalog","probe","FIRSTSTUDY","FIRSTSTUDY"]),model.calls
+                assert sorted(model.calls)==sorted(["catalog","probe"]+2*["main","material","relation","synthesis"]),model.calls
         model.shutdown()
         assert runs["first"]["counts"]==runs["reopen"]["counts"]
         assert len(list((workspace/"审查结果").glob("*/*.xlsx")))==2
@@ -64,7 +93,7 @@ def run(args):
         assert (workspace/"项目资料"/"修订版 2"/"附表.xlsx").read_bytes()==(base/"second"/"附表.xlsx").read_bytes()
         runs.update(modelCalls=model.calls,automaticPairs=2,source="bundle" if args.app else "workspace")
         (args.output/"results.json").write_text(json.dumps(runs,indent=2,ensure_ascii=False)+"\n")
-        print("PASS",runs["source"],"all five statuses, four anchors, two preserved versions and offline restart")
+        print("PASS",runs["source"],"change, retained, old-only and new-only, four anchors, two preserved versions and offline restart")
 
 
 if __name__=="__main__":

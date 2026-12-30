@@ -13,7 +13,7 @@ from docx import Document
 from openpyxl import load_workbook
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from materials_flow import service, SyntheticModel, ROOT
+from materials_flow import acknowledged, service, SyntheticModel, ROOT
 from material_cases import word, archive
 
 
@@ -29,9 +29,27 @@ class LocalStandIn(SyntheticModel):
             raw = body["messages"][-1]["content"]
             assert "/Users/" not in raw and "previewId" not in raw
             markers = [s for s in ("FIRSTSTUDY","SECONDSTUDY") if s in raw]
-            assert len(markers)==1
-            self.server.calls.extend(markers)
-            text = '{"findings":[]}'
+            data = json.loads(raw)
+            if data.get("task")=="compare_reports":
+                assert len(markers)==2
+                self.server.calls.append("comparison")
+                def quote(side,needle):
+                    row=next(r for r in data[side] if needle in r["text"])
+                    return {"id":row["id"],"quote":row["text"]}
+                rows=[dict(kind="findings",category="前后矛盾",severity="Error",minTier="standard",
+                           reason=f"两份合成报告的{label}人数不一致，请核对。",
+                           evidence=[quote(side, label) for side in ("L","R")])
+                      for label in ("入组","完成研究")]
+                verified=dict(batch=data["batch"],outcome="checked",checked=rows[0]["evidence"],items=rows)
+                self._reply({"choices":[dict(finish_reason="stop",message=dict(content=json.dumps(verified,ensure_ascii=False)))]})
+                return
+            if data["targets"][0]["kind"] == "synthesis":
+                assert len(markers) <= 1
+                self.server.calls.append("synthesis")
+            else:
+                assert len(markers)==1
+                self.server.calls.extend(markers)
+            text = acknowledged(data)
         self._reply({"choices":[{"finish_reason":"stop","message":{"content":text}}]})
 
 
@@ -77,7 +95,7 @@ def run(args):
                     print(result.stderr.replace(session,"[session]")[-1600:],file=sys.stderr)
                     raise RuntimeError("comparison GUI failed in "+phase)
                 runs[phase] = json.loads(result.stdout)
-                assert sorted(model.calls)==sorted(["catalog","probe","FIRSTSTUDY","SECONDSTUDY"]),model.calls
+                assert sorted(model.calls)==sorted(["catalog","probe","FIRSTSTUDY","SECONDSTUDY","synthesis","synthesis","comparison"]),model.calls
         model.shutdown()
         assert runs["first"]["group"]==runs["reopen"]["group"]
         auto = workspace/"审查结果"

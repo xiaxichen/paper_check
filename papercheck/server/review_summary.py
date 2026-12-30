@@ -13,6 +13,17 @@ from .review_diagnostics import diagnostic
 _OLD_FILTER = re.compile(r"已剔除 ([1-9]\d{0,4}) 条未通过本机核对的候选（([^。\n]{1,4096})）。")
 
 
+# The old summary stored fixed Chinese labels in the receipt itself. Preserve
+# those exact meanings while never echoing an arbitrary provider string.
+_LEGACY_LABELS = {
+    "column":"表格引文未唯一定位到单元格，请核对对应列",
+    "relation":"引文间未找到共同的对象、指标或表格关系",
+    "omission":"缺少应当列出的文内依据",
+    "series":"原文另有测量来源或共用说明",
+}
+_LEGACY_CODES = {label:code for code,label in _LEGACY_LABELS.items()}
+
+
 def _count(value):
     return value if type(value) is int and value >= 0 else None
 
@@ -33,12 +44,17 @@ def _old_exclusions(model, rows):
         for part in re.split(r"(?<=条)、",raw):
             match = re.fullmatch(r"(.+) ([1-9]\d{0,4}) 条", part)
             if match:
-                category = exclusion_code(ValueError(match[1]))
-                breakdown[category] += int(match[2])
+                category = _LEGACY_CODES.get(match[1])
+                if category:
+                    label = _LEGACY_LABELS[category]
+                else:
+                    category = exclusion_code(ValueError(match[1]))
+                    label = EXCLUSIONS[category]
+                breakdown[category,label] += int(match[2])
         if sum(breakdown.values()) == count:
             totals.update(breakdown)
     total = sum(n for n,_ in filtered)
-    return total, ([{"code":k,"reason":EXCLUSIONS[k],"count":n} for k,n in totals.items()]
+    return total, ([{"code":code,"reason":label,"count":n} for (code,label),n in totals.items()]
                    if sum(totals.values()) == total else [])
 
 
@@ -100,7 +116,8 @@ def summary(task, findings=None):
         "returnedBatches": valid if rows or planned == 0 else None,
         "failedBatches": failed if rows or planned == 0 else None,
         "skippedBatches": skipped if planned is not None else None,
-        "attempts": _count(chapters.get("attempts", model.get("calls"))),
+        "attempts": _count(model.get("calls")) if task.get("reviewMode") == "ai-only"
+                    else _count(chapters.get("attempts", model.get("calls"))),
         "submittedUnits": _count(model.get("submittedUnits")),
         "reviewedUnits": _count(model.get("reviewedUnits")),
         "totalUnits": total_units, "unitLabel": "章节" if is_word else "页",
@@ -110,6 +127,12 @@ def summary(task, findings=None):
         "pending": _count(candidate.get("pending")),
         "rejected": rejected, "exclusions": reasons,
     }
+    full = cov.get("fullReview") or {}
+    main = full.get("groups", {}).get("main")
+    if main:
+        result.update(totalUnits=main["total"], unitLabel="项", submittedUnits=main["sent"],
+                      reviewedUnits=main["confirmed"], coverageLimited=full["status"] != "complete"
+                      or task.get("status") in ("partial", "failed", "interrupted"))
     if findings is not None:
         ai = joint = 0
         for finding in findings:

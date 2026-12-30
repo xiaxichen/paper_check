@@ -69,12 +69,26 @@ class Provider(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert body["model"] == "desktop-smoke"
         data = json.loads(body["messages"][-1]["content"])
-        assert set(data) == {"units"} and all(set(unit) == {"text", "id"} for unit in data["units"])
+        assert data["targets"] and data["batch"] and all("text" in unit and "id" in unit for unit in data["units"])
         text = "\n".join(unit["text"] for unit in data["units"])
         docx, pdf = "本次复核通过" in text, "A sample has 30 observations" in text
         assert docx != pdf and "/Users/" not in text and "/private/" not in text
         calls[-1] = "DOCX" if docx else "PDF"
-        self.reply({"choices": [{"message": {"content": '{"findings":[]}'}}]})
+        texts = {u["id"]: u["text"] for u in data["units"]}
+        result = {"batch": data["batch"], "findings": [], "receipts": [
+            {"id": t["id"], "verdict": "clear", "evidence": [{"id": k, "quote": texts[k]} for k in t["refs"]]}
+            for t in data["targets"]]}
+        if docx and data["targets"][0]["kind"] == "main":
+            receipt, = result["receipts"]
+            receipt["verdict"] = "issue"
+            result["findings"].append({
+                "targetId": receipt["id"], "category": "标点重复", "severity": "Error", "minTier": "strict",
+                "source": receipt["evidence"][0], "related": [], "reason": "段末连续使用了两个句号。",
+            })
+        elif docx:
+            prior, = data["priorFindings"]
+            result["keepIds"] = [prior["id"]]
+        self.reply({"choices": [{"message": {"content": json.dumps(result, ensure_ascii=False)}, "finish_reason": "stop"}]})
 
 
 calls = []
@@ -87,9 +101,9 @@ with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as model:
     finally:
         model.shutdown()
         worker.join()
-assert calls == ["probe", "DOCX", "PDF"], calls
+assert calls == ["probe", "DOCX", "DOCX", "PDF", "PDF"], calls
 assert not Path("papercheck/data-user/model-profiles.json").exists()
-print("PASS  no-key model probe, one request per synthetic document and no persisted profile")
+print("PASS  no-key model probe, review and synthesis per synthetic document and no persisted profile")
 assert (Path("papercheck/data-user") / "projects.json").is_file()
 assert not Path("papercheck/data-user/projects/review.docx").exists()
 assert Path("合成稿 甲.docx").read_bytes() == Path("original-copy").read_bytes()
@@ -106,8 +120,10 @@ print("PASS  DOCX and XLSX mode 0600, unchanged original, existing file and symb
 doc = Document("report.docx")
 summary = [[cell.text for cell in row.cells] for row in doc.tables[0].rows]
 assert ["档位", "严格"] in summary
-rows = [[cell.text for cell in row.cells] for row in doc.tables[-1].rows]
+rows = [[cell.text for cell in row.cells] for row in doc.tables[1].rows]
 book = load_workbook("report.xlsx", read_only=True)
+assert "审查覆盖" in book.sheetnames and "自动核查完成" in summary[3][1]
+assert doc.tables[2].rows[0].cells[-1].text == "逐项确认"
 data = list(book.active.values)
 book.close()
 assert [["" if cell is None else str(cell) for cell in row[:2]] for row in data[:len(summary)]] == summary

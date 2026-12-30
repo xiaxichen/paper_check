@@ -21,14 +21,16 @@ const Api = (() => {
       return { ok: false, transport: true, error: { code: "connection_failed",
         message: "无法连接本机服务。请重新打开文档自查，再从审查历史查看任务。" } };
     }
+    const id = res.headers?.get?.("X-Papercheck-Trace") || "";
+    const traceId = /^[0-9a-f]{16}$/.test(id) ? id : "";
     let data = null;
     try { data = await res.json(); } catch { /* 非 JSON 响应按错误处理 */ }
     if (!res.ok) {
       const err = (data && data.error) || { code: "http_" + res.status,
         message: "服务返回 HTTP " + res.status };
-      return { ok: false, transport: false, status: res.status, error: err };
+      return { ok: false, transport: false, status: res.status, error: err, traceId };
     }
-    return { ok: true, status: res.status, data };
+    return { ok: true, status: res.status, data, traceId };
   }
 
   async function readWithTimeout(path, message) {
@@ -40,7 +42,7 @@ const Api = (() => {
     } finally { clearTimeout(timer); }
   }
 
-  async function upload(file, projectId, requestId, modelConfigId, modelCallLimit=24, pdfVision=false) {
+  async function upload(file, projectId, requestId, modelConfigId, modelCallLimit="all", pdfVision=false) {
     const response = await fetch(base + "/api/reviews/upload", {
       method: "POST", body: file,
       headers: {
@@ -116,11 +118,13 @@ const Api = (() => {
     listTriage: (ids,signal) => request("POST","/api/triage/list",ids,signal),
     decideTriage: (payload,signal) => request("POST","/api/triage/decide",payload,signal),
     releaseMaterials: previewId => request("POST", "/api/materials/release", {previewId}, undefined, true),
+    suggestMaterials: (payload,signal) => request("POST","/api/materials/suggest",payload,signal),
     submitMaterials: payload => request("POST", "/api/reviews/materials", payload),
     getComparison: ({projectId,comparisonId},signal) => request("GET",comparisonPath(comparisonId) +
       "?" + new URLSearchParams({projectId}),undefined,signal),
-    updateComparison: ({projectId,comparisonId,resultId},action,signal) => request("POST",
-      comparisonPath(comparisonId) + "/" + action, action === "archive" ? {projectId,resultId} : {projectId},signal),
+    updateComparison: ({projectId,comparisonId,resultId,modelConfigId},action,signal) => request("POST",
+      comparisonPath(comparisonId) + "/" + action, action === "archive" ? {projectId,resultId} :
+        action === "resume" ? {projectId,modelConfigId} : {projectId},signal),
     comparisonEvidence: ({projectId,comparisonId,resultId},findingId,index,signal) => request("GET",
       comparisonPath(comparisonId) + "/evidence?" + new URLSearchParams({projectId,resultId,findingId,index}),undefined,signal),
     roundDiff: (pair,signal) => request("POST","/api/round-diff",pair,signal),
@@ -135,7 +139,23 @@ const Api = (() => {
     forgetProfile: modelConfigId => request("POST", "/api/model/forget", {modelConfigId}),
     releaseModel: modelConfigId => request("POST", "/api/model/release", {modelConfigId}),
     health: () => request("GET", "/api/health"),
+    diagnostics: (traceId, signal) => request("GET", "/api/diagnostics" +
+      (traceId ? "?" + new URLSearchParams({traceId}) : ""), undefined, signal),
     reviewSkills: () => request("GET", "/api/review-skills"),
+    reviewChat: (action,body,signal) => request("POST", "/api/chat/" + action, body, signal),
+    previewReviewTerms: (payload,signal) => request("POST", "/api/review-terms/preview",payload,signal),
+    reviewTermsTemplate: format => request("POST", "/api/review-terms/template",{format}),
+    reviewTerms: (projectId,scope) => readWithTimeout("/api/review-terms?" +
+      new URLSearchParams({projectId,scope}),"词表读取超时，请重试。"),
+    async saveReviewTerms(projectId,scope,terms,revision) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(),15000);
+      try {
+        const response = await request("POST","/api/review-terms",{projectId,scope,terms,revision},controller.signal);
+        return controller.signal.aborted ? {ok:false,transport:true,error:{code:"save_timeout",
+          message:"保存等待超时，请保留草稿，重新读取词表确认。"}} : response;
+      } finally { clearTimeout(timer); }
+    },
     listProjects: () => request("GET", "/api/projects"),
     listTrash: projectId => readWithTimeout("/api/trash" + (projectId ?
       "?" + new URLSearchParams({projectId}) : ""), "读取回收站超时，请稍后重试。"),
@@ -152,6 +172,9 @@ const Api = (() => {
     getProject: (projectId) => request("GET", "/api/projects/" + encodeURIComponent(projectId)),
     listTasks: (projectId) => request("GET", "/api/projects/" + encodeURIComponent(projectId) + "/tasks"),
     // BE02 创建审查。同 requestId 重发幂等：201 新建，200 返回原任务。
+    reviewScope: payload => request("POST", "/api/reviews/scope", payload),
+    authorizeScope: payload => request("POST", "/api/reviews/authorize", payload),
+    reviewCoverage: payload => request("POST", "/api/reviews/coverage", payload),
     createReview: (payload) => request("POST", "/api/reviews", payload),
     retryReview: (payload) => request("POST", "/api/reviews/retry", payload),
     recheckReview: (payload) => request("POST", "/api/reviews/recheck", payload),
@@ -178,8 +201,8 @@ const Api = (() => {
         + encodeURIComponent(resultId) + "?" + qs.toString(), "清单读取超时，请重新读取本轮清单。");
     },
     // FE03 启动审查：POST /api/reviews/start { projectId, taskId }
-    startReview: (projectId, taskId) => request("POST", "/api/reviews/start",
-      { projectId, taskId }),
+    startReview: (projectId, taskId, modelConfigId) => request("POST", "/api/reviews/start",
+      { projectId, taskId, modelConfigId }),
     // FE03 恢复中断任务：POST /api/reviews/resume { projectId, taskId }
     resumeReview: (projectId, taskId, modelConfigId) => request("POST", "/api/reviews/resume",
       { projectId, taskId, modelConfigId }),

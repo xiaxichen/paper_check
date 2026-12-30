@@ -390,6 +390,7 @@ const PapercheckActivity = (() => {
       $(id).addEventListener("click",event => { if (event.isTrusted) post("settings"); });
     }
     $("result-notice-coverage").addEventListener("click",() => {
+      if (state.currentTask?.coverage?.fullReview) return ReviewCoverage.open("results");
       const vision = $("results-vision");
       const materials = $("results-materials");
       const limited = !materials.hidden && materials.classList.contains("limited");

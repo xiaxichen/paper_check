@@ -2,6 +2,24 @@
 .tour-link.plain { margin-left:auto; flex:none; gap:5px; font-size:13px; font-weight:500 }
 button.tour-link.plain:hover:enabled { background:var(--tint) }
 #btn-tour .icon { stroke-width:1.7 }
+.tour-topic.plain { white-space:nowrap; padding:5px 8px; min-height:30px; border-radius:8px }
+.tour-topic.plain .icon { width:16px; height:16px }
+.tour-topic.plain:focus-visible { outline-offset:1px }
+#inspect-dialog #inspect-close,#office-dialog #office-close { margin-left:0 }
+#inspect-dialog .inspect-label { flex:none }
+#inspect-tabs button { transition:none }
+#inspect-file,#office-version { min-width:0 }
+#tour-text code { font:600 .94em/1.4 ui-monospace, "SFMono-Regular", monospace; color:#244ab2 }
+@media (max-width:700px) {
+  .tour-topic.plain { padding-inline:5px; font-size:12px }
+  .tour-topic.plain .icon { display:none }
+  #inspect-dialog > header .row { gap:6px }
+  #comparison-dialog > header .row { flex-wrap:wrap; min-width:0; gap:4px }
+}
+@media (max-width:480px) {
+  #office-dialog .tour-topic.plain span,#comparison-dialog .tour-topic.plain span { display:none }
+  #office-dialog .tour-topic.plain .icon,#comparison-dialog .tour-topic.plain .icon { display:block }
+}
 #tour-layer {
   --tx:0px; --ty:0px; --tw:0px; --th:0px;
   position:fixed; inset:0; z-index:2100; pointer-events:none;
@@ -78,4 +96,12 @@ button.tour-link.plain:hover:enabled { background:var(--tint) }
 @media (forced-colors:active) {
   #tour-focus { outline:3px solid Highlight }
   #tour-card { outline:1px solid CanvasText }
+}
+
+#scope-dialog .dialog-head, #coverage-dialog .dialog-head { display:flex; align-items:center; gap:6px; margin:0 }
+#scope-dialog .dialog-head h2, #coverage-dialog .dialog-head h2 { margin:0 }
+#coverage-dialog #coverage-close { margin-left:0 }
+@media (max-width:380px) {
+  #scope-dialog .tour-topic.plain span { display:none }
+  #scope-dialog .tour-topic.plain .icon { display:block }
 }

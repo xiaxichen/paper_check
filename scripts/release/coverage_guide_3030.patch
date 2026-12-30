@@ -1,0 +1,934 @@
+diff --git a/papercheck/frontend/app.js b/papercheck/frontend/app.js
+--- a/papercheck/frontend/app.js
++++ b/papercheck/frontend/app.js
+@@ -2583,16 +2583,22 @@
+     const problem = item => [item.report !== item.path && item.report,item.path,item.location,item.reason].filter(Boolean).join(" · ");
+     if (gaps.length) {
+       const gap = expandable("读取缺口 " + gaps.length + " 处，完成后仍需人工核实",gaps,problem);
++      gap.id = "scope-gaps";
+       gap.className = "coverage-alert";
+       gap.open = true;
+       body.append(gap);
+     }
+     if (view.scope.warnings?.length) {
+       const warnings = expandable("发送范围提醒 " + view.scope.warnings.length + " 处",view.scope.warnings,problem);
++      warnings.id = "scope-warnings";
+       warnings.open = true;
+       body.append(warnings);
+     }
+-    if (excluded.length) body.append(expandable("本轮排除 " + excluded.length + " 处，查看位置和原因",excluded,problem));
++    if (excluded.length) {
++      const skip = expandable("本轮排除 " + excluded.length + " 处，查看位置和原因",excluded,problem);
++      skip.id = "scope-excluded";
++      body.append(skip);
++    }
+     const mains = files.filter(file => file.role === "main");
+     const vision = view.task.pdfVision || (profile?.imageSupported && mains.some(file => /\.pdf$/i.test(file.path)));
+     el("notice").textContent = "仅发送以下主稿与各自勾选佐证中的可读文字和数值，以及核对所需的上下文。" +
+@@ -2651,10 +2657,12 @@
+     const view = current;
+     if (!view?.scope || view.saving || view.includeHidden !== el("hidden").checked) return;
+     if (state.projectId !== view.ids.projectId || state.modelConfigId !== view.task.modelConfigId) return finish(false);
++    $("btn-tour-scope").disabled = true;
+     view.saving = el("cancel").disabled = el("hidden").disabled = el("confirm").disabled = true;
+     el("message").textContent = "正在核对文件版本和发送范围…";
+     const result = await Api.authorizeScope({...view.ids,includeHidden:view.includeHidden,fingerprint:view.scope.fingerprint});
+     if (current !== view) return;
++    $("btn-tour-scope").disabled = false;
+     view.saving = el("cancel").disabled = el("hidden").disabled = false;
+     if (!result.ok || result.data?.fullReview !== true) return fail(result.error?.message);
+     view.task.fullReview = true;
+@@ -2667,6 +2675,7 @@
+         task.modelConfigId !== state.modelConfigId) return false;
+     return new Promise(resolve => {
+       current = {task,ids:{projectId:task.projectId,taskId:task.taskId},resolve,version:0};
++      $("btn-tour-scope").disabled = false;
+       el("hidden").checked = false;
+       el("hidden-option").hidden = true;
+       el("target").textContent = (profile.remote ? "外部服务" : "本机服务") + " · " + modelLabel(profile);
+@@ -2778,11 +2787,11 @@
+     if (!owner?.action || owner.busy || !live(owner)) return;
+     const {projectId,taskId,documentVersion,resultId} = owner.task;
+     const request = {...owner.action,projectId,taskId,documentVersion,resultId};
+-    owner.busy = state.submitting = el("close").disabled = el("do-action").disabled = el("cancel-action").disabled = true;
++    owner.busy = state.submitting = $("btn-tour-coverage").disabled = el("close").disabled = el("do-action").disabled = el("cancel-action").disabled = true;
+     let reply;
+     try { reply = await Api.reviewCoverage(request); }
+     finally {
+-      owner.busy = state.submitting = el("close").disabled = el("do-action").disabled = el("cancel-action").disabled = false;
++      owner.busy = state.submitting = $("btn-tour-coverage").disabled = el("close").disabled = el("do-action").disabled = el("cancel-action").disabled = false;
+     }
+     if (!live(owner)) return;
+     cancel();
+@@ -2818,6 +2827,7 @@
+
+   function card(row) {
+     const body = node("article");
++    body.dataset.receiptStatus = row.status || "";
+     body.append(node("strong",[statuses[row.status] || row.status,groups[row.group],row.id,row.path,row.location]
+       .filter(Boolean).join(" · ")));
+     if (knownCount(row.index)) {
+@@ -2836,6 +2846,7 @@
+     if (row.status === "gap") body.append(node("p","请补齐材料后重新审查。","hint"));
+     if (row.sources?.length) {
+       const details = node("details");
++      details.dataset.content = "source";
+       details.append(node("summary",row.sources.length > 1 ? "查看对照原文" : "查看原文"));
+       details.ontoggle = () => {
+         if (!details.open || details.childElementCount > 1) return;
+@@ -2852,6 +2863,7 @@
+     }
+     if (row.receipts?.length) {
+       const details = node("details");
++      details.dataset.content = "receipt";
+       details.append(node("summary",row.parts > 1 ? "查看分段回执" : "查看回执编号"));
+       details.ontoggle = () => {
+         if (!details.open || details.childElementCount > 1) return;
+@@ -2868,6 +2880,7 @@
+       for (const [key,label] of [["repair","只补查这一项"],["manual","转人工核实"]]) {
+         const button = node("button",label,key === "repair" ? "tinted" : "plain");
+         button.type = "button";
++        button.dataset.coverageAction = key;
+         button.onclick = () => prepare(key,row);
+         actions.append(button);
+       }
+diff --git a/papercheck/frontend/index.html b/papercheck/frontend/index.html
+--- a/papercheck/frontend/index.html
++++ b/papercheck/frontend/index.html
+@@ -570,7 +570,10 @@
+ </dialog>
+ <dialog id="scope-dialog" aria-labelledby="scope-title" aria-describedby="scope-target">
+   <header>
+-    <h2 id="scope-title">确认本轮送审范围</h2>
++    <div class="dialog-head">
++      <h2 id="scope-title">确认本轮送审范围</h2>
++      <button id="btn-tour-scope" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
++    </div>
+     <p id="scope-target"></p>
+     <p class="sub" id="scope-notice"></p>
+   </header>
+@@ -589,6 +592,7 @@
+   <header>
+     <div class="dialog-head">
+       <h2 id="coverage-title">覆盖明细</h2>
++      <button id="btn-tour-coverage" class="plain tour-link tour-topic" type="button" aria-label="使用引导" title="使用引导" aria-haspopup="dialog" aria-controls="tour-card"><svg class="icon" aria-hidden="true"><use href="#i-guide"/></svg><span>使用引导</span></button>
+       <button id="coverage-close" type="button" class="icon-btn" aria-label="关闭覆盖明细"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+     </div>
+     <p id="coverage-file" class="sub"></p>
+diff --git a/papercheck/frontend/onboarding.js b/papercheck/frontend/onboarding.js
+--- a/papercheck/frontend/onboarding.js
++++ b/papercheck/frontend/onboarding.js
+@@ -7,7 +7,8 @@
+     home:"新手引导", pending:"提交前确认", settings:"模型设置", history:"审查历史",
+     status:"审查进度", results:"问题清单", evidence:"证据回看", inspect:"查证详情",
+     triage:"人工核实", trash:"回收站", office:"只读预览", diagnostics:"诊断日志",
+-    comparison:"主报告互查", rounds:"跨轮追踪", recheck:"换模型复审", skills:"审稿技能", project:"新建项目"
++    comparison:"主报告互查", rounds:"跨轮追踪", recheck:"换模型复审", skills:"审稿技能", project:"新建项目",
++    scope:"送审范围", coverage:"覆盖明细"
+   };
+   // Guards are attached to the live controls. Never advance by triggering a
+   // payment, upload, verification, export, delete, decision or native picker.
+@@ -19,9 +20,11 @@
+     "按稿名或模型查找。可回看清单、继续暂停任务或批量整理记录。",true);
+   const file = () => step("btn-choose-file","选择报告和佐证材料",
+     "可多选 PDF、DOCX，或导入 ZIP、文件夹。XLSX 可作佐证。",true);
+-  const retryCost = "临时超时或限流时，系统会视剩余额度自动补查，每批最多再试两次。补查也计入用量。";
+-  const sourceLimit = "分批复核时只选取部分相关前文。比如人数写在摘要、口径藏在附录，跨章差异仍可能漏掉。";
++  const retryCost = "缺少回执、超时或限流时，通常会对未确认的内容再试最多两次。内容过长可拆分，候选可能另行复核，实际用量会增加。";
++  const sourceLimit = "分批会带上相关前文、表头或定义，还会综合复核。比如人数写在摘要、口径藏在附录，跨章差异仍可能漏掉。";
+   const hasBudget = () => !!$("cfg-call-limit");
++  const fullRound = task => task?.fullReview || task?.coverage?.fullReview ||
++    (task?.modelCallLimit ?? task?.coverage?.modelCallLimit) === "all";
+   const viewingRecords = () => $("evidence-panel").classList.contains("vision-reader");
+   const projectStep = () => step("project-select","按项目分开管理",
+     "这里切换个人项目，「+」可新建。项目旁的「⋯」或右键可以移到回收站，原稿和已导出文件会保留。",true);
+@@ -81,7 +84,7 @@
+         step("comparison-enable","需要比较多份报告时","开启「主报告互查」后选 2–10 份允许彼此查阅的主稿。本机另核对人数和去向，佐证只供各稿单独审查。"),
+         step("material-selected","核实附件中的关键数值",hasBudget() ?
+           "佐证先在本机核对，AI 每批只收到相关摘录。Excel 公式取已保存的值，纯扫描 PDF 佐证也请人工回查。" :
+-          "核对本轮所选佐证和送审范围。Excel 公式请查看已保存的值，纯扫描 PDF 佐证也请人工回查。"));
++          "确认范围内的佐证可读文字和数值会独立分批送审。Excel 公式取已保存的值。隐藏内容默认排除，授权时可另外勾选。"));
+     } else if (!m?.catalog) {
+       steps.push(step("btn-replace-file","核对选中的稿件","点「更换文件」可重新选择。移除本次选稿会清空预览，原文件保留。",true));
+     }
+@@ -91,12 +94,12 @@
+       : "Word 按章节、段落和表格定位。正文复核跳过页眉页脚。只写在页眉的版本号或内嵌图中的数字，请回原稿确认。";
+     return [...steps,
+       step("pending-note","确认发送范围",hasModel() ?
+-        "先核对服务地址、材料范围和本轮用量。图文复核还会发送必要的整页图或局部图。请先确认资料授权。" :
++        "先核对服务和材料。「开始审查」后先在本机清点，点「确认范围并开始」才会发送稿件。图文复核还会发必要页图。" :
+         "先按提示选用模型。验证连接使用测试消息，确认开始后才会送审稿件。"),
+       step("btn-start-review",hasModel() ? "确认后再开始" : modelSetupAction(),
+         !hasModel() ? "退出引导后选用模型，再点「开始审查」提交。模型验证和正式审查都可能计费。" :
+-          m && !m.single ? "按清单顺序逐份审查，各稿分开计量。首批直接开始时只提交本轮报告和勾选的佐证，可从历史查看各稿进度。" :
+-          "退出引导后，点「开始审查」才会提交本稿。模型调用可能产生费用，长稿会按需分批。"),
++          m && !m.single ? "先核对每份报告和勾选的佐证。下一页可看本批位置、缺口与排除项。确认范围后按顺序逐份审查，可能产生费用。" :
++          "点「开始审查」先在本机清点。确认范围后才发送，模型调用可能计费。"),
+       step("reading-scope","哪些内容容易漏掉",m && !m.single ? sourceLimit : scope,false,
+         m && !m.single ? "#material-count" : "#pending-name"),
+       history()];
+@@ -116,7 +119,7 @@
+          step("remember-model","决定是否记住模型","不勾选时只在本次运行使用。勾选后凭据由系统保管，重开应用时仍要「验证并选用」。",false,"#cfg-profile .profile-choice")]),
+       step("review-budget",hasBudget() ? "设置每份报告的请求上限" : "核对送审范围与用量",
+         hasBudget() ? "展开「长稿与用量」。自动档下，图文 PDF 每份最多 96 次，其他报告 24 次。正文、读图和自动补查共用额度。" :
+-          "展开查看送审范围。确认后按实际内容分批，读图和自动补查可能增加请求和费用。",true,"#review-budget > summary"),
++          "展开「送审范围与用量」。新任务按实际内容分批，读图和自动补查可能增加费用。原来设过次数上限的旧任务按原设置继续。",true,"#review-budget > summary"),
+       step("cfg-call-limit","用量按每份稿件设置","可选自动、24、96 或 240 次。文字按每批最多 12,000 字符或 100 个文本单元切分，图文批次可能更短。"),
+       step("model-notice","自动补查也会计入用量",retryCost),
+       step("settings-trace","查看这次验证的诊断","点击查看已保存的步骤、耗时和异常类型。检查凭据和模型服务前，可先定位失败环节。",true),
+@@ -131,11 +134,14 @@
+     const t = state.currentTask;
+     const active = ReviewTracker.isActive(t);
+     const limit = t?.modelCallLimit ?? t?.coverage?.modelCallLimit;
+-    const budget = Number.isSafeInteger(limit) || (limit == null && hasBudget());
++    const full = fullRound(t);
++    const budget = !full && (Number.isSafeInteger(limit) || (limit == null && hasBudget()));
+     return [
+       step("progress-stages","查看各阶段用时","读取文档、本机检查、AI 复核和生成清单按阶段计时。收起进度不会暂停任务，暂停期间停止计时。"),
+       step("progress-section","已处理也可能包含受限项","页数、检查项或批次数对应当前阶段。等待单次回复时显示活动条。读图与正文分开统计，进度走满仍需核对结果。"),
+-      step("progress-details","查看送审与用量",budget ?
++      step("coverage-status-open","查看当前逐项回执","点「覆盖明细」可查本轮已有记录。在进度页只能查看。等清单生成后，可从部分完成的清单处理待补查项。",true),
++      step("progress-details","查看送审与用量",full ?
++        "按内容和模型容量安排批次。过长或截断时可能拆分，补查另有请求并可能计费。批次返回后请再核对逐项回执。" : budget ?
+         "读图、正文和补查共用上限。比如上限 24 次、读图用了 6 次，正文和补查合计最多 18 次。达到上限时请查未送审范围。" :
+         "展开看当前步骤、复核批次和用量。超时或限流时可能自动补查，额外调用也可能计费。",true,"#progress-details > summary"),
+       step("progress-refresh","连接中断时先刷新","可等自动重连，或点「立即刷新」读取现有任务的进展。先确认状态，避免重复提交。"),
+@@ -157,15 +163,19 @@
+
+   function resultsSteps() {
+     const task = state.currentTask, summary = task?.reviewSummary;
+-    const legacy = summary?.legacy;
++    const legacy = summary?.legacy, full = task?.coverage?.fullReview;
+     const filtered = $("filter-error").getAttribute("aria-pressed") === "true" ||
+       $("filter-warning").getAttribute("aria-pressed") === "true" || $("category-select").value ||
+       !$("filter-skill").hidden;
+-    const filtering = legacy ? "旧记录只显示已保存的统计，缺少明细时无法逐条还原。":
++    const filtering = full?.candidates?.length ?
++      "在「覆盖明细」选「候选核验」，按记录看位置和过滤原因。定位有歧义的引文可能被过滤。" : legacy ? "旧记录只显示已保存的统计，缺少明细时无法逐条还原。":
+       "比如表中两格都是 10，缺少列号时难以确定引文位置，候选可能被过滤。";
+     return [
+       step("result-notice-coverage","优先核对未查全的范围","点「查看未核实范围」，检查受影响的章节、页图、佐证或检查项。即使当前档位为零条，也请先确认这些缺口。",true),
+-      step("review-breakdown","有效返回和查全问题有区别","点「核验详情」看已发起、返回、失败与跳过。有效返回可含部分完成的批次。即使 1/1 批返回，也仍可能漏掉跨章差异。",true),
++      step("coverage-results-open","先看哪些项目拿到了回执","点「覆盖明细」核对主稿、佐证、对照和综合复核。例如佐证 15/15，对照仍可能只有 14/15。逐项确认后仍要核对关键差异。",true),
++      step("review-breakdown","先分清批次和具体位置",full ?
++        "「核验详情」看请求和候选统计。格式有效的回复也可能漏掉某个位置，请到「覆盖明细」核对。跨章和图表仍有漏检风险。" :
++        "查看已保存的批次和候选统计。旧记录缺少逐项回执时，逐项核验情况未知。即使 1/1 批返回，仍可能漏掉跨章差异。",true),
+       step("review-candidates","看懂 AI 候选去向","初核通过后还要合并去重，存疑的部分意见转人工。过滤和漏送分开统计。"+filtering),
+       step("triage-open","单独核实候选","打开「人工核实清单」看模型理由、待核原因和原文。含已处理项，可按状态单独导出。采纳后原稿和正式清单保持原样。",true),
+       step("tier-select","切换严格程度","切换严格、标准和宽松只读取已保存的结果。当前档的清单按来源统计，AI 和本机共同命中的同一问题只计一次。",true),
+@@ -182,7 +192,7 @@
+       step("results-round-diff","比较两轮问题","在本机对照两轮严格档记录。请同时查看范围变化，后轮缺少核验时会显示「本次未核实」。",true),
+       step("results-archive","核对归档状态","查看本轮严格档文件的保存位置或失败提示。重试归档只补存结果，手动导出可另存当前档。"),
+       step("btn-result-skills","看本轮用了哪些方法","有技能记录时，可查看判断条件和当前档相关意见。跨章结论和复杂图表仍可能漏检，关键差异请逐一核实。",true),
+-      step("btn-export-excel","导出 Excel 或 Word","退出引导后，导出当前档的完整正式清单。临时筛选只改变显示。转人工的意见在人工核实清单中单独导出。"),
++      step("btn-export-excel","导出 Excel 或 Word","退出引导后导出本档完整清单。临时筛选只改变显示。"+(full ? "另附覆盖统计和未完成项。" : "")+"人工候选在人工核实清单中单独导出。"),
+       step("round-select","切换同稿审查记录","在同一份稿件和相同材料版本的已存结果间切换，无需再次调用模型。",true),
+       step("btn-recheck","用同一快照另开一轮","可沿用或更换模型。确认复审会重新发送本轮需要的材料并产生新用量。稿件内容变更后请重新选稿。")
+     ];
+@@ -193,7 +203,7 @@
+     return [
+       step("history-search","按报告或模型查找","输入文件名、模型、版本或归档路径筛选当前项目。多选时改变搜索范围，移出结果的勾选会清除。",true),
+       step("history-unread","找到待看的提醒","点「查看未读」打开对应任务，可能切到另一项目。看过后提醒会标为已读。",true),
+-      step("history-row","按状态选择下一步","已完成可回看清单，暂停或中断可查看状态并核对原模型。确认开始或重试前先看发送范围和用量。",false,"#history-list .history-item > button"),
++      step("history-row","按状态选择下一步","暂不送审的任务可从这里重新核对范围。旧任务按原设置继续。完成后回看清单，暂停或中断先核对原服务和模型。",false,"#history-list .history-item > button"),
+       step("history-more","整理单条审查记录","右键记录或点「⋯」可打开回收站。删除时先确认稿名、时间和版本，已提交材料保留。移走互查成员后，恢复齐全才能再看该组。",false,"#history-list .history-item > .trash-more"),
+       step("history-comparison","打开这一组的互查","查看成员版次、互查范围和共用的组内清单。各份单稿的审查意见仍可分别查看。",true,"#history-list .comparison-link"),
+       step("history-rounds","对照修改前后","同项目同名主稿可按提交顺序选择前后轮。对照使用严格档已存结果，未核实的部分会另列。",true,"#history-list .round-diff-link"),
+@@ -232,7 +242,7 @@
+       {...step("inspect-jump","从引文回看完整语境","结束引导后，选「原文对照」，点某一处的「回看原文」。详情会关闭，回到该处证据。定位受限时请对照摘录和原稿。",false,
+         "#inspect-content [data-inspect-source]"),panel:"evidence"},
+       tab("why","判断依据 · /why","看判断理由和来源。正式意见有记录时会列出规则编号、适用档位或引用依据。人工候选另有待核原因。点下方的对照按钮可回到引文页。"),
+-      tab("scope","核查范围 · /scope","先看本条涉及的证据与检查方法，再看整份报告的批次和未核实范围。比如全批返回，复杂图表仍可能有遗漏。"),
++      tab("scope","核查范围 · /scope","先看本条的证据和方法，再看整份报告的已存统计。"+(state.currentTask?.coverage?.fullReview ? "要逐项看回执，请关闭详情并到结果页点「覆盖明细」。" : "旧记录可能缺少逐项回执。") + "复杂图表仍可能漏检。"),
+       {...step("inspect-menu","从详情底部打开快捷命令","点左侧「/」或在输入框键入 /，可看到四条命令。点选一项，或用 ↑ ↓ 选择、回车确认，与点上方对应标签作用相同。",false),panel:"scope"},
+       {...step("inspect-input","用关键词切换页面","可输入 /evidence 或「原文在哪里」看引文，输入 /why 或「为什么」看依据。也可用 /trace 查过程、/scope 查范围。",false),panel:"scope"},
+       {...step("inspect-submit","「查询」只查本轮记录","点「查询」或按回车，只在本机切换这四页。这里不联网、不调用模型、不重新审稿。若未识别关键词，请用 / 选命令。",false,
+@@ -241,6 +251,50 @@
+   }
+
+   function modalSteps(scope) {
++    if (scope === "scope") return [
++      step("scope-target","先确认接收材料的服务","这里显示本次使用的模型和目的地址。当前是本机清点，确认前稿件仍留在本机。"),
++      step("scope-notice","确认会发送什么","确认范围内主稿和所选佐证的全部可读文字、数值及必要上下文会分批送审。图文复核还会发送必要的 PDF 页图，请先核对授权和费用。"),
++      step("scope-gaps","先处理读取缺口","展开查看哪些内容没读到。例如 Excel 公式缺少已保存的结果。请核对原文件，需要补齐材料时先选「暂不送审」。",false,"#scope-gaps > summary"),
++      step("scope-warnings","检查发送范围提醒","展开看需要特别留意的位置和原因。请留意 Excel 隐藏内容、公式缓存或 PDF 页图中可能带出的信息。",false,"#scope-warnings > summary"),
++      step("scope-excluded","核对本轮排除项","展开查看排除位置和原因。只在 Word 页眉、页脚出现的版本号请回原文件核对。",false,"#scope-excluded > summary"),
++      step("scope-files","核对主稿、佐证和版本","逐稿核对关联文件和版本。展开文件下的位置列表，查看本机清点的编号、位置与格址。清点数字只表示读到的范围。",false,"#scope-body h3"),
++      step("scope-hidden-option","隐藏的 Excel 内容单独授权","隐藏工作表、行和列默认排除。勾选会重新清点本批所选 Excel，连同隐藏内容一起送审前请再核对。引导保持当前选择。"),
++      step("scope-reload","重新获取清点结果","清点失败或文件版本变化时，退出引导后点「重新清点」，再核对模型、版本和授权范围。"),
++      step("scope-cancel","还需要确认时先停在这里","「暂不送审」保留这次任务。稍后可从「审查历史」打开它，再核对范围。修订了原文件请重新选稿。"),
++      step("scope-confirm","确认后才开始送审","退出引导后，确认允许发送这些材料，再点「确认范围并开始」。长稿、读图和补查可能增加用量。")
++    ];
++    if (scope === "coverage") {
++      if (!$("coverage-actions").hidden) return [
++        step("coverage-action-note","核对这次操作的范围","补查前核对内容、接收服务和用量。转人工只标记选中的位置并保留原因。走完引导后仍由你决定。"),
++        step("coverage-cancel-action","想再看原文时","退出引导后点「取消」，返回刚才的记录。确认补查会使用原授权，可能产生费用。")
++      ];
++      const kind = $("coverage-kind").value;
++      const info = {
++        missing:"待补查表示缺少有效回执。读取缺口要回原文件核对，必要时补齐材料重新审查。",
++        manual:"这里是需要人工核实的位置。要判断 AI 提出的疑点，请回清单打开「人工核实清单」。",
++        excluded:"核对本轮主动排除的位置和原因，尤其是隐藏内容与页边信息。",
++        warnings:"检查材料发送范围和提醒原因，回到原始版本核对相关内容。",
++        candidates:"查看初核、过滤或安排复核的原因。部分记录只保留原因。初次和后续复核可分别留下记录。",
++        main:"按主稿中的文字或表格行查回执，留意长段是否分片。",
++        material:"佐证独立核查。行和单元格位置帮助定位，还需另看它与主稿的对照关系。",
++        relation:"查看主稿和佐证的对应位置。有差异也可能已确认，请回正式清单核对数字。",
++        synthesis:"这里查跨段或跨章的综合复核。即使回执齐全，关键推论仍需人工核对。",
++        recheck:"部分 AI 候选会再次交模型核实。对照「候选核验」查看记录。"
++      };
++      return [
++        step("coverage-counts","从应查到逐项确认","分开看应查、读取、发出、有效返回和逐项确认。回复格式有效也可能缺号。比如佐证 15/15，对照关系可能仅确认 14/15。"),
++        step("coverage-kind","按核查类型查看", "下拉列表只列有记录的类型。" + (info[kind] || "进度页只读，清单生成后再处理缺项。")),
++        step("coverage-query","按位置或编号查找","可按编号、位置、批次或原因查找。搜索和翻页只改变显示。查证详情底部的「查询」另用于查看一条意见的本机记录。"),
++        step("coverage-source","展开回看原文","退出引导后展开「查看原文」或「查看对照原文」。两侧都可定位时，对照原文、单位和统计口径。",false,'#coverage-items [data-content="source"] > summary'),
++        step("coverage-receipts","查看回执和片段","长行或过长的段落可能拆成多片。展开查看各片编号和批次。逐项确认后仍可能发现差异，也可能漏检。",false,'#coverage-items [data-content="receipt"] > summary'),
++        step("coverage-item-repair","只想补查这一处","用该行「只补查这一项」。沿用原授权、服务和模型，发送相应原文与必要背景，可能计费。确认后另存一轮，保留原报告。",false,'#coverage-items [data-coverage-action="repair"]'),
++        step("coverage-item-manual","把这个位置留给人工","「转人工核实」标记这处位置并保留原因，后续补查会跳过它。它会列入这里的「待人工」，与可采纳的 AI 候选分开。",false,'#coverage-items [data-coverage-action="manual"]'),
++        step("coverage-repair","顶部按钮处理全部待补查项","「只补查缺项」涵盖本轮全部待补查项，包括搜索或翻页后看不到的项。请核对确认框里的总数。只查一处请用行内按钮。"),
++        step("coverage-range","回到原记录",page() === "status" ?
++          "进度页只读。清单生成后，可在部分完成的结果页处理待补查项。列表一页最多 25 条。" :
++          "每页最多 25 条。关闭后回到清单，按意见点「查证详情」。补查只补回执，补齐后仍需核对关键数字。")
++      ];
++    }
+     if (scope === "project") return [
+       step("new-project-name","为一组报告命名","建议用研究编号和阶段区分不同项目。项目内管理各轮记录、材料和清单。",true),
+       step("new-project-directory","工作目录可以稍后再选","建议为项目选择独立的文件夹。目录中的已有文件需另行导入和确认，创建项目不会自动开始审查。"),
+@@ -303,7 +357,7 @@
+     if (scope === "recheck") return [
+       step("recheck-file","先确认复审版本","复审使用同一轮的稿件和材料快照。若已经改稿，返回选稿页面重新选择修订版。"),
+       step("recheck-model","选择本轮模型","可沿用原模型，也可添加或选用其他配置。请核对接收材料的服务与用量。"),
+-      step("btn-recheck-confirm","另存一轮复审","确认后才会开始新一轮并可能产生费用。原清单保留，可在「审查记录」切换查看。")
++      step("btn-recheck-confirm","另存一轮复审","点「开始复审」先在本机清点，确认范围后才会发给模型并可能产生费用。原清单保留。")
+     ];
+     if (scope === "skills") return [
+       step("skills-title","核对检查方法","先选一类检查，再读右侧的示例和判断条件。首页介绍可用方法，结果页按当时保存的技能记录说明。"),
+@@ -318,7 +372,8 @@
+     settings:"settings-overlay", inspect:"inspect-dialog", triage:"triage-dialog",
+     trash:"trash-dialog", diagnostics:"diagnostics-dialog", office:"office-dialog",
+     comparison:"comparison-dialog", rounds:"round-diff-dialog", skills:"skills-overlay",
+-    recheck:"recheck-overlay", project:"new-project-dialog"
++    recheck:"recheck-overlay", project:"new-project-dialog",
++    scope:"scope-dialog", coverage:"coverage-dialog"
+   };
+
+   function stepsFor(scope) {
+@@ -766,15 +821,16 @@
+     if (tour.direct && tour.target.contains(e.target) && tour.target !== $("btn-start-review") &&
+         !["dragenter","dragover","drop","contextmenu","submit","wheel","touchmove"].includes(e.type)) {
+       if (["click","change","input"].includes(e.type)) {
+-        const inspect = e.type === "click" &&
+-          ["inspect-open","btn-inspect-evidence","triage-inspect"].includes(tour.steps[tour.index].target);
++        const target = tour.steps[tour.index].target;
++        const follow = e.type !== "click" ? "" :
++          ["inspect-open","btn-inspect-evidence","triage-inspect"].includes(target) ? "inspect" :
++          ["coverage-results-open","coverage-status-open"].includes(target) ? "coverage" : "";
+         end(true,true);
+         // Follow only an explicit click on the real detail button. "Next"
+         // never opens a record. Let the existing click handler check ownership.
+-        if (inspect) setTimeout(() => {
+-          const button = $("btn-tour-inspect");
+-          if (!tour && $("inspect-dialog").open && visible(button) &&
+-              $("inspect-dialog").contains(document.activeElement)) start(button);
++        if (follow) setTimeout(() => {
++          const button = $("btn-tour-"+follow), dialog = $(dialogs[follow]);
++          if (!tour && dialog.open && visible(button) && dialog.contains(document.activeElement)) start(button);
+         },0);
+       }
+       return;
+diff --git a/papercheck/frontend/onboarding.css b/papercheck/frontend/onboarding.css
+--- a/papercheck/frontend/onboarding.css
++++ b/papercheck/frontend/onboarding.css
+@@ -97,3 +97,11 @@
+   #tour-focus { outline:3px solid Highlight }
+   #tour-card { outline:1px solid CanvasText }
+ }
++
++#scope-dialog .dialog-head, #coverage-dialog .dialog-head { display:flex; align-items:center; gap:6px; margin:0 }
++#scope-dialog .dialog-head h2, #coverage-dialog .dialog-head h2 { margin:0 }
++#coverage-dialog #coverage-close { margin-left:0 }
++@media (max-width:380px) {
++  #scope-dialog .tour-topic.plain span { display:none }
++  #scope-dialog .tour-topic.plain .icon { display:block }
++}
+diff --git a/tests/full_review_flow.mjs b/tests/full_review_flow.mjs
+--- a/tests/full_review_flow.mjs
++++ b/tests/full_review_flow.mjs
+@@ -29,6 +29,25 @@
+   return route.continue();
+ });
+ const count = name => requests.filter(path=>path.endsWith("/reviews/"+name)).length;
++async function walk(topic, required, prefix) {
++  const before = ["scope","authorize","coverage","start"].map(count);
++  const visited = new Set();
++  await click("btn-tour-"+topic);
++  await el("tour-layer").waitFor({state:"visible"});
++  assert.equal(await el("tour-layer").getAttribute("data-context"),topic);
++  while(await el("tour-layer").isVisible()) {
++    const key=await el("tour-layer").getAttribute("data-target");
++    assert.ok(!visited.has(key),key);
++    visited.add(key);
++    assert.equal(await el("tour-layer").getAttribute("data-direct"),"false",key);
++    if (required.includes(key)) await shot(prefix+"-"+key);
++    await el("tour-next").press("Enter");
++  }
++  for (const key of required) assert.ok(visited.has(key),key);
++  assert.deepEqual(["scope","authorize","coverage","start"].map(count),before);
++  assert.equal(await page.evaluate(()=>document.activeElement.id),"btn-tour-"+topic);
++}
++
+ async function intake(folder,first) {
+   await el("file-input").setInputFiles([join(out,folder,main),join(out,folder,ref)]);
+   await page.getByLabel(main+" 的分类").selectOption("report");
+@@ -49,7 +68,11 @@
+   await has("scope-body","15 行");
+   await has("scope-body","16 处");
+   assert.equal(count("start"),first ? 0 : 2);
+-  if(first) await shot("01-本机清点与授权");
++  if(first) {
++    await shot("01-本机清点与授权");
++    await walk("scope",["scope-target","scope-notice","scope-files","scope-hidden-option","scope-cancel","scope-confirm"],"06");
++    assert.equal(await el("scope-hidden").isChecked(),false);
++  }
+   await click("scope-confirm");
+ }
+ async function record(name,complete,changed) {
+@@ -78,6 +101,14 @@
+   await click("tour-close");
+   await intake("数字改动",true);
+   await record("缺少回执",false,true);
++  await el("findings-body").locator(".inspect-open").first().click();
++  await walk("inspect",["inspect-trace","inspect-evidence","inspect-jump","inspect-why","inspect-scope","inspect-menu","inspect-input","inspect-submit"],"07");
++  await el("inspect-input").fill("/evidence");
++  await el("inspect-query").locator("button[type=submit]").click();
++  await has("inspect-content","299");
++  await has("inspect-content","213");
++  await shot("07-两处原文");
++  await click("inspect-close");
+   await click("coverage-results-open");
+   await has("coverage-items","重试 2 次");
+   await has("coverage-items","A13:G13");
+@@ -87,7 +118,10 @@
+   await el("coverage-items").locator("summary").nth(1).click();
+   await has("coverage-items","缺少回执");
+   await shot("03-配对明细与原文");
++  await walk("coverage",["coverage-counts","coverage-kind","coverage-query","coverage-source","coverage-receipts","coverage-item-repair","coverage-item-manual","coverage-repair","coverage-range"],"08");
++  assert.equal(await el("coverage-items").locator("details[open]").count(),2);
+   await el("coverage-items").getByRole("button",{name:"只补查这一项"}).click();
++  await walk("coverage",["coverage-action-note","coverage-cancel-action"],"09");
+   await click("coverage-do-action");
+   await record("补查完成",true,true);
+   await click("btn-review-another");
+diff --git a/tests/guide_coverage.mjs b/tests/guide_coverage.mjs
+new file mode 100644
+--- /dev/null
++++ b/tests/guide_coverage.mjs
+@@ -0,0 +1,444 @@
++// node tests/guide_coverage.mjs <playwright-package> <chromium-executable> <new-output-directory>
++// Offline only. Synthetic full_review_ui data, scopeReply contract and guide_paths layout checks.
++import assert from "node:assert/strict";
++import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
++import {createRequire} from "node:module";
++import {tmpdir} from "node:os";
++import {join,resolve} from "node:path";
++import {fileURLToPath} from "node:url";
++import {scopeReply} from "./coverage_fixture.mjs";
++
++const {chromium} = createRequire(import.meta.url)(process.argv[2] || "playwright");
++const root = fileURLToPath(new URL("../papercheck/frontend/",import.meta.url));
++const output = process.argv[4] ? resolve(process.argv[4]) : mkdtempSync(join(tmpdir(),"pc-coverage-guide-"));
++if (process.argv[4]) mkdirSync(output); // Fail closed on collisions. Preserve evidence of earlier runs.
++const home = mkdtempSync(join(output,".browser-"));
++const origin = "https://guide-coverage.test";
++const profile = {configured:true,modelConfigId:"session-"+"b".repeat(32),model:"offline-XQ9",host:"model-XQ9.test",remote:true};
++const projectId = "p";
++const task = (taskId,extra={}) => ({projectId,taskId,originalName:"样本-XQ9-"+taskId+".docx",format:"docx",
++  documentVersion:"version-"+taskId,sequence:1,status:"queued",modelCallLimit:"all",modelConfigId:profile.modelConfigId,
++  modelIdentity:profile,createdAt:"2026-12-29T09:00:00Z",...extra});
++const plain = task("plain"), excel = task("excel"), stale = task("stale");
++const book = "账表-XQ9.xlsx";
++excel.materials = {kind:"files",main:excel.originalName,groupId:"g",index:1,count:1,fingerprint:"pair",
++  files:[excel.originalName,book].map(path => ({path,size:10}))};
++const gap = {path:book,location:"明细!C6",reason:"公式缓存缺失"};
++const excluded = {path:book,location:"明细!第 8 行",reason:"隐藏行"};
++const warning = {path:book,location:"明细",reason:"本次包含隐藏行"};
++const sources = [{location:"表 2 第 5 行",text:"<em>主稿-XQ9 150</em>"},{location:"明细!G13",text:"佐证-XQ9 151"}];
++const relation = {id:"R13",group:"relation",location:"表 2 第 5 行 ↔ 明细!G13",reason:"片段回执不完整",
++  attempts:3,batch:2,status:"pending",diagnostic:"trace-XQ9",parts:2,confirmedParts:1,sources,
++  receipts:[{id:"receipt-A",status:"confirmed",batch:2,evidence:["A","B"]},{id:"receipt-B",status:"pending",batch:3}]};
++const confirmed = (group,n) => Array.from({length:n},(_,i) =>
++  ({id:group+(i+1),group,status:"confirmed",location:"第 "+(i+1)+" 行"}));
++const total = (n,c=n) => ({total:n,read:n,sent:n,returned:n,confirmed:c});
++const complete = {status:"complete",calls:4,groups:{main:total(28),material:total(1),relation:total(2),synthesis:total(1)},
++  items:[...confirmed("main",28),...confirmed("material",1),...confirmed("relation",2),...confirmed("synthesis",1)]};
++const review = {...complete,status:"partial",groups:{...complete.groups,relation:total(2,0),recheck:total(1,0)},
++  items:[...complete.items.filter(x=>x.group!=="relation"),relation,{...relation,id:"R14",location:"另一处配对"},
++    {id:"C1",group:"recheck",status:"recheck",reason:"按批次复核"}],
++  gaps:[gap],excluded:[excluded],warnings:[warning],candidates:[
++    {status:"admitted",index:1,batch:1,locations:["第 1 章"],reason:"初核通过"},
++    {status:"rejected",index:2,batch:2,locations:["明细!C13","表 2 第 5 行"],reason:"数字未核实"}]};
++const issue = {id:"01",reason:"本轮记录-XQ9 中数字需要核实。",severity:"Warning",directions:["AI04"],category:"人数",
++  source:{locationId:"L1",positionText:sources[0].location,excerpt:sources[0].text},related:[]};
++const partial = task("partial",{status:"partial",resultId:"saved",fullReview:true,
++  coverage:{modelReview:{status:"partial",calls:4},fullReview:review}});
++const old = task("old",{status:"completed",resultId:"legacy",modelCallLimit:24,coverage:{modelReview:{status:"completed",calls:1}}});
++const history = [old,plain,stale,excel,partial];
++const actions = [], errors = [], tours = [], screenshots = [], requests = [];
++let expected = [], fault = true;
++const expect = (...ops) => {assert.deepEqual(expected,[]);expected=ops;};
++async function routeFixture(route) {
++  const req = route.request(), {origin:host,pathname:path,searchParams:q} = new URL(req.url());
++  assert.equal(host,origin);
++  assert.doesNotMatch(decodeURIComponent(req.url()),/draft-secret|XQ9/);
++  const reply = (json,status=200) => route.fulfill({status,json});
++  if (path.startsWith("/api/") && path!=="/api/reviews/activity") requests.push(path);
++  if (req.method()==="GET") {
++    if (path==="/" || /^\/[\w-]+\.(css|js)$/.test(path))
++      return route.fulfill({path:join(root,path==="/" ? "index.html" : path.slice(1))});
++    if (path==="/api/projects") return reply({projects:[{projectId,name:"演示-XQ9"}]});
++    if (path==="/api/health") return reply({version:"test"});
++    if (path==="/api/model/capability") return reply(profile);
++    if (path==="/api/reviews/activity") return reply({active:[],unread:[],tourSeen:true});
++    if (path==="/api/projects/p/history") return reply({history});
++    const row = history.find(t => t.resultId && path==="/api/reviews/"+t.taskId+"/results/"+t.resultId);
++    assert.ok(row,path);
++    assert.equal(q.get("projectId"),projectId);
++    assert.equal(q.get("tier"),"strict");
++    return reply({...row,header:{tier:"strict",originalName:row.originalName,checkedScope:row.coverage},
++      findings:row===partial ? [issue] : []});
++  }
++  assert.equal(req.method(),"POST");
++  const body = req.postDataJSON();
++  assert.equal(body.projectId,projectId);
++  const op = path==="/api/reviews/coverage" ? body.action : path.split("/").at(-1);
++  assert.equal(path,"/api/reviews/"+(["manual","repair"].includes(op) ? "coverage" : op));
++  assert.equal(op,expected.shift(),"Unapproved request "+op);
++  actions.push(op);
++  if (op==="scope") {
++    const base = scopeReply(history,body,op);
++    if (body.taskId==="stale" && fault) {
++      fault=false;
++      return reply({error:{message:"文件清点失败，请重新清点。"}},409);
++    }
++    if (body.taskId!=="excel") return reply(base);
++    const hidden = body.includeHidden;
++    return reply({...base,includeHidden:hidden,fingerprint:base.fingerprint+"-"+hidden,
++      files:base.files.map(f => f.role==="main" ? {...f,tables:["表 1","表 2"],rows:16,cells:105} :
++        {...f,sheets:["明细"],rows:hidden ? 16 : 15,cells:105,items:[{id:"M13",location:"明细!A13:G13",cells:["G13"]}]}),
++      gaps:[gap],excluded:hidden ? [] : [excluded],warnings:hidden ? [warning] : []});
++  }
++  if (op==="start") {
++    const row = history.find(r=>r.taskId===body.taskId);
++    assert.equal(row.taskId,"repair");
++    return reply(Object.assign(row,{status:"completed",resultId:"saved-repair",sequence:7,
++      coverage:{modelReview:{status:"completed",calls:4},fullReview:complete}}));
++  }
++  assert.equal(body.taskId,partial.taskId);
++  assert.equal(body.documentVersion,partial.documentVersion);
++  assert.equal(body.resultId,partial.resultId);
++  if (op==="manual") {
++    assert.deepEqual(body.ids,["R14"]);
++    assert.ok(!body.modelConfigId);
++    review.items.find(r=>r.id==="R14").status="manual";
++    return reply(review);
++  }
++  assert.equal(op,"repair");
++  assert.deepEqual(body.ids,["R13"]);
++  assert.equal(body.modelConfigId,profile.modelConfigId);
++  const repaired = task("repair",{repairOf:partial.taskId,fullReview:true});
++  history.push(repaired);
++  return reply(repaired);
++}
++
++const wide = {width:1240,height:820}, compact = {width:740,height:500}, narrow = {width:375,height:560};
++let browser,page,passed=false;
++try {
++  browser = await chromium.launch({headless:true,executablePath:process.argv[3] || undefined,downloadsPath:home,
++    env:{HOME:home,TMPDIR:home,PATH:"/usr/bin:/bin"},
++    args:["--no-proxy-server","--use-mock-keychain","--password-store=basic","--disable-notifications",
++      "--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
++  const context = await browser.newContext({offline:true,serviceWorkers:"block",locale:"zh-CN",timezoneId:"Asia/Shanghai",
++    reducedMotion:"reduce",viewport:wide});
++  await context.route("**/*",route => routeFixture(route).catch(e => {errors.push(e.stack);return route.abort();}));
++  page = await context.newPage();
++  page.setDefaultTimeout(4800);
++  page.on("pageerror",e=>errors.push(e.stack));
++  for (const event of ["download","popup","filechooser"]) page.on(event,()=>errors.push("unexpected "+event));
++  await page.addInitScript(id => sessionStorage.setItem("papercheck.profile",id),profile.modelConfigId);
++  const el = id => page.locator("#"+id);
++  const click = id => el(id).click();
++  const has = (id,hasText) => el(id).filter({hasText}).waitFor();
++  const hidden = id => el(id).waitFor({state:"hidden"});
++  const esc = () => page.keyboard.press("Escape");
++  const focused = async id => assert.ok(await el(id).evaluate(e=>e===document.activeElement),"focus "+id);
++  const shot = async name => {
++    const file = name+".png";
++    await page.screenshot({path:join(output,file)});
++    screenshots.push(file);
++  };
++  const original = scope => page.evaluate(key => {
++    const field = id => document.getElementById(id), dialog=field(key+"-dialog");
++    return {open:dialog.open,hidden:field("scope-hidden").checked,kind:field("coverage-kind").value,
++      query:field("coverage-query").value,actions:field("coverage-actions").hidden,
++      command:field("inspect-input").value,range:field("coverage-range").textContent,
++      details:[...dialog.querySelectorAll("details")].map(d=>d.open),note:field("coverage-action-note").textContent,
++      scroll:[dialog,...dialog.querySelectorAll("#scope-body,#coverage-items,#inspect-content")].map(e=>[e.scrollTop,e.scrollLeft])};
++  },scope);
++  async function guide(scope,name,{stop=false,capture=[],started=false}={}) {
++    const button = "btn-tour-"+scope, layer=el("tour-layer"), seen=[], copy=[];
++    if (!started) await el(button).scrollIntoViewIfNeeded();
++    const before = await original(scope), n = requests.length;
++    if (!started) await click(button);
++    await layer.waitFor();
++    for (let i=0;i<25;i++) {
++      const data = await layer.evaluate(async host=>{
++        await new Promise(requestAnimationFrame);
++        const byId = id=>document.getElementById(id), target=Onboarding.target();
++        if (!target) return {error:"Missing active highlight",context:host.dataset.context};
++        const card=byId("tour-card"), box=card.getBoundingClientRect(), r=byId("tour-focus").getBoundingClientRect();
++        const targetBox=target.getBoundingClientRect(), text=byId("tour-copy");
++        const inside=b=>b.x>=-1 && b.y>=31 && b.right<=innerWidth+1 && b.bottom<=innerHeight+1 && b.width>0 && b.height>0;
++        const intersects=(a,b)=>Math.min(a.right,b.right)-Math.max(a.left,b.left)>1 &&
++          Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1;
++        const hit=b=>{const rect=b.getBoundingClientRect();return inside(rect) &&
++          b.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));};
++        const blocked = "#scope-confirm,#scope-hidden-option,#scope-hidden,#scope-cancel,#scope-reload,"+
++          "#coverage-repair,#coverage-do-action,#coverage-cancel-action,"+
++          "#coverage-items article button,#inspect-query [type=submit]";
++        const focus=document.activeElement;
++        return {key:host.dataset.target,context:host.dataset.context || host.dataset.tourContext,
++          owner:host.closest("dialog")?.id,last:byId("tour-next").dataset.last==="true",copy:text.innerText,
++          direct:host.dataset.direct==="true",control:target.id,blocked:target.matches(blocked)||!!target.querySelector(blocked),
++          center:[r.x+r.width/2,r.y+r.height/2],checks:{card:inside(box),highlight:inside(r),active:card.contains(focus),
++            real:target.isConnected && !target.disabled && !target.closest("[hidden]"),aligned:intersects(r,targetBox),
++            clear:!intersects(r,box),controls:[...card.querySelectorAll("button:not([hidden])")].every(hit),
++            textFits:text.scrollWidth<=text.clientWidth+1}};
++      });
++      assert.equal(data.context,scope,JSON.stringify(data));
++      assert.equal(data.owner,scope+"-dialog");
++      assert.ok(Object.values(data.checks).every(Boolean),name+" "+JSON.stringify(data));
++      assert.doesNotMatch(data.copy,/XQ9|draft-secret|receipt-A/);
++      assert.ok(!seen.includes(data.key),"Guide stalled at "+data.key);
++      seen.push(data.key);
++      copy.push(data.copy);
++      if (capture.includes(data.key) || capture.includes(i)) await shot(name+"-"+data.key);
++      if (data.blocked) {
++        assert.equal(data.direct,false,data.key+" should be shielded");
++        await page.mouse.click(...data.center);
++        assert.equal(await layer.getAttribute("data-target"),data.key);
++        assert.equal(requests.length,n);
++      }
++      if (scope==="coverage" && !before.actions) {
++        const rect = await el("coverage-do-action").boundingBox();
++        await page.mouse.click(rect.x+rect.width/2,rect.y+rect.height/2);
++        assert.equal(await layer.getAttribute("data-target"),data.key);
++        assert.ok(await el("coverage-actions").isVisible());
++        assert.equal(requests.length,n);
++      }
++      if (i===0) {
++        await page.keyboard.press("Tab");
++        assert.ok(await page.evaluate(()=>document.getElementById("tour-card").contains(document.activeElement) ||
++          Onboarding.target().contains(document.activeElement)));
++        await page.keyboard.press("Shift+Tab");
++      }
++      if (stop && (i===1||data.last)) {await esc();break;}
++      await el("tour-next").press("Enter");
++      if (data.last) break;
++    }
++    await hidden("tour-layer");
++    await focused(button);
++    assert.deepEqual(await original(scope),before,name+" changed underlying selection or draft");
++    assert.deepEqual(requests.slice(n),[],name+" caused requests");
++    assert.deepEqual(errors,[]);
++    tours.push({name,scope,viewport:page.viewportSize(),steps:seen});
++    return {seen,copy:copy.join("\n"),text:Object.fromEntries(seen.map((key,i)=>[key,copy[i]]))};
++  }
++
++  // Only a user click on the real highlighted opener should bring up the nested guide.
++  async function follow(area) {
++    const target="coverage-"+area+"-open", layer=el("tour-layer"), n=requests.length;
++    await click("btn-tour");
++    await layer.waitFor();
++    for (let i=0;i<30 && await layer.getAttribute("data-target")!==target;i++) {
++      assert.equal(await layer.getAttribute("data-context"),area);
++      assert.equal(await el("tour-next").getAttribute("data-last"),"false",target);
++      await el("tour-next").press("Enter");
++    }
++    assert.equal(await layer.getAttribute("data-target"),target);
++    assert.equal(await layer.getAttribute("data-direct"),"true");
++    assert.ok(await el(target).evaluate(e=>Onboarding.target()===e));
++    await click(target);
++    await page.locator('#tour-layer[data-context="coverage"][data-target="coverage-counts"]').waitFor();
++    assert.deepEqual(requests.slice(n),[]);
++  }
++  const confirmation=async (name,stop=false)=>{
++    const result=await guide("coverage",name,{stop,capture:["coverage-action-note"]});
++    assert.deepEqual(result.seen,["coverage-action-note","coverage-cancel-action"]);
++    assert.match(result.copy,/转人工/);
++    assert.match(result.copy,/费用|计费/);
++    for (const id of ["coverage-tools","coverage-items"]) assert.ok(await el(id).evaluate(e=>e.inert));
++  };
++
++  const row=t=>page.locator('.history-item[data-task="'+t.taskId+'"] > button');
++  const openHistory=async t=>{
++    await page.setViewportSize(wide);
++    await click("btn-history-home");
++    await row(t).click();
++    await has("results-file",t.originalName);
++  };
++  const scopeFor=async t=>{
++    expect("scope");
++    await row(t).click();
++    await el("scope-dialog").waitFor();
++    if (t!==stale) await has("scope-body","份主稿");
++    else await has("scope-message","清点失败");
++  };
++  await page.goto(origin);
++  await page.evaluate(()=>document.documentElement.style.setProperty("--window-inset","32px"));
++  await has("model-state-text",profile.model);
++  await click("btn-history-home");
++  await scopeFor(plain);
++  assert.ok(await el("scope-hidden-option").isHidden());
++  const simple=await guide("scope","01-plain",{capture:[0]});
++  assert.ok(!simple.seen.some(x=>x.includes("hidden")));
++  assert.ok(simple.seen.includes("scope-files") && simple.seen.includes("scope-confirm"));
++  await esc();
++  await hidden("scope-dialog");
++
++  await scopeFor(stale);
++  assert.ok(await el("scope-confirm").isDisabled());
++  const errorSteps=await guide("scope","02-scope-error",{capture:["scope-reload"]});
++  assert.ok(errorSteps.seen.includes("scope-reload") && !errorSteps.seen.includes("scope-confirm"));
++  expect("scope");
++  await click("scope-reload");
++  await has("scope-body","份主稿");
++  await click("scope-cancel");
++  await hidden("scope-dialog");
++
++  await scopeFor(excel);
++  await has("scope-body",gap.reason);
++  await el("scope-body").locator("section details summary").click();
++  await has("scope-body","明细!A13:G13");
++  assert.ok(!(await el("scope-hidden").isChecked()));
++  await guide("scope","03-esc",{stop:true});
++  const hiddenSteps=await guide("scope","04-excel",{capture:["scope-hidden","scope-hidden-option","scope-confirm"]});
++  assert.match(hiddenSteps.copy,/隐藏/);
++  for (const k of ["scope-gaps","scope-excluded","scope-hidden-option","scope-confirm"]) assert.ok(hiddenSteps.seen.includes(k),k);
++  assert.ok(!(await el("scope-hidden").isChecked()));
++  expect("scope");
++  await el("scope-hidden").check();
++  await has("scope-body",warning.reason);
++  await page.setViewportSize(narrow);
++  const allowed=await guide("scope","05-narrow-excel",{capture:["scope-warnings","scope-hidden-option",0]});
++  assert.ok(allowed.seen.includes("scope-warnings") && !allowed.seen.includes("scope-excluded"));
++  assert.ok(await el("scope-hidden").isChecked());
++  await click("scope-cancel");
++  await hidden("scope-dialog");
++  assert.deepEqual(actions,["scope","scope","scope","scope","scope"]);
++
++  await openHistory(partial);
++  await has("coverage-results","待补查 2 项");
++  await has("coverage-results","读取缺口 1 处");
++  await page.locator("#findings-body .inspect-open").click();
++  const input=el("inspect-input"), n=requests.length;
++  await input.fill("draft-secret 尚未提交");
++  const inspection=await guide("inspect","06-inspect",{capture:["inspect-submit"]});
++  assert.match(inspection.copy,/本机|本地/);
++  await input.fill("/scope");
++  await input.press("Enter");
++  await has("inspect-content","核查范围");
++  await input.fill("/repair");
++  await input.press("Enter");
++  await has("inspect-status",/请选择|命令/);
++  assert.deepEqual(requests.slice(n),[],"Read-only commands must not trigger repair");
++  await esc();
++  await hidden("inspect-dialog");
++
++  await click("btn-back-to-status");
++  await follow("status");
++  await has("coverage-items","R13");
++  assert.ok(await el("coverage-repair").isHidden());
++  assert.equal(await el("coverage-items").locator("article button").count(),0);
++  const readonly=await guide("coverage","07-progress",{capture:[0,"coverage-range"],started:true});
++  assert.ok(!readonly.seen.includes("coverage-repair"));
++  assert.match(readonly.copy,/只读|只能查看/);
++  await esc();
++  await hidden("coverage-dialog");
++  await openHistory(partial);
++  await follow("results");
++  await guide("coverage","08-results",{started:true,stop:true});
++  await has("coverage-counts","逐项确认");
++  await has("coverage-items","重试 2 次");
++  const items=el("coverage-items"), kind=el("coverage-kind"), query=el("coverage-query");
++  const choose=async (value,text)=>{
++    await kind.selectOption(value);
++    await has("coverage-items",text);
++  };
++  await query.fill("R13");
++  await items.getByText("查看对照原文",{exact:true}).click();
++  await items.getByText("查看分段回执",{exact:true}).click();
++  await has("coverage-items","receipt-B");
++  const pair=items.locator(".coverage-pair .coverage-source");
++  assert.deepEqual(await pair.allTextContents(),sources.map(s=>s.text));
++  assert.equal(await items.locator("em").count(),0);
++  await shot("08-originals");
++  await guide("coverage","09-esc",{stop:true});
++  const detail=await guide("coverage","10-pair",{capture:["coverage-repair","coverage-item-manual","coverage-source",
++    "coverage-item-repair","coverage-receipts"]});
++  assert.match(detail.text["coverage-counts"],/逐项确认/);
++  assert.match(detail.text["coverage-kind"],/读取缺口/);
++  assert.match(detail.text["coverage-item-repair"],/另存/);
++  assert.match(detail.text["coverage-item-manual"],/人工/);
++  assert.match(detail.text["coverage-repair"],/全部/);
++  assert.match(detail.text["coverage-source"],/对照/);
++  assert.match(detail.text["coverage-receipts"],/片/);
++  assert.equal(await query.inputValue(),"R13");
++  assert.equal(await items.locator("details[open]").count(),2);
++  await page.setViewportSize(narrow);
++  await guide("coverage","11-narrow",{capture:[0,"coverage-query","coverage-source","coverage-repair"]});
++  for (const id of ["coverage-dialog","coverage-items"]) {
++    assert.ok(await el(id).evaluate(e=>e.scrollWidth<=e.clientWidth+1),id+" overflow");
++  }
++  await page.setViewportSize(compact);
++  await guide("coverage","12-compact",{capture:["coverage-kind"]});
++  await page.setViewportSize(wide);
++
++  for (const [value,text,hint] of [["main","已核对",/主稿/],["material","已核对",/佐证/],["relation","R13",/对应|对照/],
++      ["synthesis","综合复核",/综合/],["recheck","已安排复核",/再次|复核/],["excluded","隐藏行",/排除/],
++      ["warnings","本次包含隐藏行",/提醒/],["candidates","数字未核实",/过滤/]]) {
++    await choose(value,text);
++    if (value==="main") {
++      await click("coverage-next");
++      await has("coverage-range","26–28");
++    }
++    const item=await guide("coverage","13-"+value,{capture:value==="candidates" ? [1] : []});
++    assert.match(item.text["coverage-kind"],hint);
++    assert.equal(item.seen.includes("coverage-item-repair"),value==="relation");
++  }
++  await choose("missing",gap.reason);
++  await query.fill("draft-secret");
++  await has("coverage-items","没有匹配");
++  await guide("coverage","14-empty");
++  await query.fill("R13");
++  await click("coverage-repair");
++  await has("coverage-action-note","全部 2 个");
++  await has("coverage-action-note","费用");
++  await shot("15-repair-all");
++  await confirmation("15-review-all",true);
++  await esc();
++  await hidden("coverage-actions");
++  assert.equal(await query.inputValue(),"R13");
++  await query.fill("R14");
++  await items.getByRole("button",{name:"转人工核实"}).click();
++  await has("coverage-action-note","R14");
++  await has("coverage-do-action","确认转人工");
++  await shot("16-manual-confirm");
++  await confirmation("16-review-manual");
++  expect("manual");
++  await click("coverage-do-action");
++  await has("coverage-action-note","已转人工");
++  assert.equal(await kind.inputValue(),"manual");
++  await has("coverage-items","待人工核实");
++  const manual=await guide("coverage","17-manual",{capture:[1]});
++  assert.match(manual.text["coverage-kind"],/人工/);
++  assert.ok(!manual.seen.includes("coverage-item-repair"));
++  await choose("missing","R13");
++  await items.getByRole("button",{name:"只补查这一项"}).click();
++  await has("coverage-action-note","R13");
++  await has("coverage-action-note","另存");
++  await shot("18-repair-one");
++  await page.setViewportSize(narrow);
++  await confirmation("18-narrow-confirm");
++  await page.setViewportSize(wide);
++  await confirmation("18-review-one");
++  expect("repair","start");
++  await click("coverage-do-action");
++  await has("coverage-results","自动核查完成");
++  await click("coverage-results-open");
++  await has("coverage-items","已核对");
++  assert.ok(await el("coverage-repair").isHidden());
++  await guide("coverage","19-complete");
++  await esc();
++  await hidden("coverage-dialog");
++  await openHistory(old);
++  await has("review-mode","逐项核验情况未知");
++  assert.ok(await el("coverage-results").isHidden());
++  assert.deepEqual(actions,["scope","scope","scope","scope","scope","manual","repair","start"]);
++  assert.deepEqual(expected,[]);
++  assert.deepEqual(errors,[]);
++  assert.equal(await page.locator("dialog[open],#tour-layer:not([hidden]),[inert]").count(),0);
++  passed=true;
++  console.log("PASS coverage guide",tours.length,"walkthroughs",screenshots.length,"screenshots",output);
++} catch(error) {
++  await page?.screenshot({path:join(output,"failure.png")}).catch(()=>{});
++  console.error({output,errors,actions,last:tours.at(-1)});
++  throw error;
++} finally {
++  writeFileSync(join(output,"coverage-report.json"),JSON.stringify({passed,tours,actions,errors,screenshots},null,2)+"\n");
++  await browser?.close();
++  rmSync(home,{recursive:true,force:true});
++}
+diff --git a/tests/macos/Workbench.swift b/tests/macos/Workbench.swift
+--- a/tests/macos/Workbench.swift
++++ b/tests/macos/Workbench.swift
+@@ -256,10 +256,16 @@
+         await expect("$('pending-name').textContent==='合成稿\(label).docx' && !$('btn-start-review').disabled")
+     }
+
+-    private func start(_ label: String) async -> ReviewActivity.Job {
++    private func start(_ label: String, tourToCheck: Bool = false) async -> ReviewActivity.Job {
+         await click("btn-start-review")
+         await expect("$('scope-dialog').open && !$('scope-confirm').disabled && $('scope-target').textContent.includes('BridgeOffline')")
+         check(!FileManager.default.fileExists(atPath: root.path+"/arrived-"+label), "sent before scope approval")
++        if tourToCheck {
++            await click("btn-tour-scope")
++            await walk(["scope-target","scope-notice","scope-files","scope-cancel","scope-confirm"],prefix:"tour-grant")
++            await expect("$('scope-dialog').open && !$('scope-confirm').disabled && !$('scope-hidden').checked")
++            check(!FileManager.default.fileExists(atPath: root.path+"/arrived-"+label), "tour must not approve a submission")
++        }
+         await click("scope-confirm")
+         await until("local model " + label) { FileManager.default.fileExists(atPath: self.root.path+"/arrived-"+label) }
+         await expect("PapercheckActivity.busy().active && state.currentTask?.status==='reviewing'")
+@@ -328,7 +334,7 @@
+         recorder.status = .unknown
+         monitor.focusChanged()
+         await expect("!$('notify-intro').hidden")
+-        let first = await start("甲")
++        let first = await start("甲",tourToCheck:true)
+         check(recorder.prompts == 0, "scripted start requested permission")
+         recorder.status = .granted
+         monitor.focusChanged()
+@@ -361,13 +367,20 @@
+         await result(first, firstNotice)
+         await snapshot("04-matched-report")
+         await click("btn-tour")
+-        await walk(["review-breakdown","review-candidates","tier-select","filter-error","inspect-open","source-link",
++        await walk(["coverage-results-open","review-breakdown","review-candidates","tier-select","filter-error","inspect-open","source-link",
+                     "btn-export-excel","btn-recheck"],prefix:"tour-results")
+         await expect("""
+             !state.export.open && !state.evidence.open && !$('inspect-dialog').open &&
+             !state.submitting && state.currentTier==='strict'
+             """)
+         check(page.saves == 0 && !page.isSaving, "result tour created an export")
++        await click("coverage-results-open")
++        await expect("$('coverage-dialog').open && $('coverage-repair').hidden")
++        await click("btn-tour-coverage")
++        await walk(["coverage-counts","coverage-kind","coverage-query","coverage-range"],prefix:"tour-receipts")
++        await expect("$('coverage-dialog').open && $('coverage-actions').hidden && !$('coverage-query').value")
++        await click("coverage-close")
++        print("PASS  no premature submission, verified preflight and itemized coverage in a native dialog")
+         await verifyInspection()
+         await script("document.querySelector('#findings-body .col-source button.loc-link').click()")
+         await expect("state.evidence.open && !!document.querySelector('#evidence-body .is-source h3')")
+diff --git a/tests/macos/verify_workbench.py b/tests/macos/verify_workbench.py
+--- a/tests/macos/verify_workbench.py
++++ b/tests/macos/verify_workbench.py
+@@ -173,7 +173,7 @@
+             thread.join()
+     layout = []
+     for name, expected in (("tour-layout", {"home", "small", "settings"}),
+-                           ("tour-context-layout", {"existing", "pending", "status", "paused", "results", "evidence",
++                           ("tour-context-layout", {"existing", "pending", "grant", "receipts", "status", "paused", "results", "evidence",
+                                                     "inspect", "inspect-small", "history", "selection"})):
+         steps = json.loads((work/"proof"/(name+".json")).read_text())
+         flows = set()

@@ -4,32 +4,62 @@ import { parseBatch, validatedReply, defineEvidenceTool, type Assignment } from 
 import { checkSelection, defineExportTool, defineFinalizeTool, selectedMode } from '../src/tools/delivery.ts'
 import { createKernelClient } from '../src/kernel/client.ts'
 
-const payload={units:[{id:'U1',text:'本次归档的巡检项目十分可观。'}],context:[{id:'U2',text:'先前核查情况。'}]}
-const finding={category:'词语误用',source:{id:'U1',quote:'十分可观'},related:[],reason:'此处用词需要核对。'}
+const request = {
+  batch:'1234567890abcdef',
+  targets:[{id:'C1_1',kind:'recheck',refs:['U1']}],
+  units:[{id:'U1',text:'正文表目录：',kind:'paragraph',position:'目录第79段'}],
+  context:[{id:'U2',text:'缩略语',kind:'heading',page:7}]
+}
+const payload=parseBatch(JSON.stringify(request))
 const validate=(value:unknown)=>validatedReply(JSON.stringify(value),payload)
+const reply={batch:request.batch,receipts:[{id:'C1_1',verdict:'clear',quotes:{U1:'正文表目录：'}}],findings:[]}
 describe('batch input and verified subagent receipts',()=>{
-  it('preserves the selected units and a permitted empty answer',()=>{
-    expect(parseBatch(JSON.stringify(payload))).toEqual(payload)
-    expect(validate({findings:[]})).toEqual({findings:[]})
-    expect(validate({findings:[finding]})).toEqual({findings:[finding]})
+  it('preserves the original doubt, physical cell, tool replies and per-target retries',()=>{
+    const question={category:'疑似残句',source:{id:'U1',quote:'正文表目录：'},related:[{id:'U2',quote:'缩略语'}],reason:'标题需核实'}
+    const correction={candidateQuestions:{C1_1:question},receiptQuestions:{C1_1:[question]},
+      lookupResults:[{targetId:'C1_1',status:'completed',ids:['U2'],more:false}],
+      validationFeedback:{C1_1:'表格列号待核对'},responseReminder:'逐项核对',expectedQuoteKeys:['U1'],
+      calculationResults:[{targetId:'C1_1',id:'a',operation:'sum',status:'completed',operands:[{id:'M1R1P2',quote:'7',value:'7',column:2}],value:'7'}]}
+    const extra={id:'M1R1P2',text:'7',file:'M1',cellQuotes:{2:'7'},cellSpans:[[2,0,1]],cellAddresses:{2:'B7'},position:'统计!A7:B7',origin:'M1R1',part:2,page:3}
+    const batch=parseBatch(JSON.stringify({...request,...correction,apiKey:'SECRET',context:[...request.context,extra],
+        targets:[{...request.targets[0],path:'PRIVATE'}]}))
+    const review=JSON.parse(batch.review)
+    expect(review).toMatchObject(correction)
+    expect(review.targets).toEqual(request.targets)
+    expect(review.descriptors[2]).toMatchObject({id:extra.id,cellSpans:extra.cellSpans,cellQuotes:extra.cellQuotes,
+      cellAddresses:extra.cellAddresses,position:extra.position})
+    expect(batch.review).not.toMatch(/SECRET|PRIVATE/)
+  })
+  it('relays only named opinion fields and the complete final decision',()=>{
+    const previous={id:'semantic-2-1',severity:'Warning',reasonExcerpt:'原意见节选',evidence:[{id:'U1'}]}
+    const packet = parseBatch(JSON.stringify({...request,
+      targets:[{id:'S2P1',kind:'synthesis',refs:['U1']}],priorFindings:[{...previous,endpoint:'SECRET'}],
+      priorOmitted:4,finalSynthesis:true}))
+    expect(JSON.parse(packet.review)).toMatchObject({priorFindings:[previous],finalSynthesis:true,priorOmitted:4})
+    expect(packet.review).not.toContain('SECRET')
+    const actions={...reply,receipts:[{id:'S2P1',verdict:'clear',quotes:{U1:'正文表目录：'}}],keepIds:[previous.id]}
+    expect(validatedReply(JSON.stringify(actions),packet)).toEqual(actions)
+  })
+  it('accepts zero issues and leaves category, grade and grounding to the model and kernel',()=>{
+    expect(validate(reply)).toEqual(reply)
+    const custom = {...reply, findings:[{category:'试验人群',severity:'Warning',minTier:'strict'}]}
+    expect(validate(custom)).toEqual(custom)
   })
   it.each([
+    {batch:undefined,targets:undefined},{batch:'abc'},{targets:[]},
     {units:[]},{units:[{id:'U1',text:' '}]},{units:[{id:'wrong',text:'message'}]},
-    {units:[{id:'U1',text:'字'.repeat(12001)}]},
-    {units:payload.units,context:payload.units},
-    {units:payload.units,context:[{id:'U2',text:'字'.repeat(1801)}]},
-    {units:Array.from({length:101},(_,i)=>({id:'U'+(i+1),text:'字'}))},
+    {units:[{id:'U1',text:'字'.repeat(110000)}]},
+    {context:request.units},{targets:[{id:'C1_1',kind:'recheck',refs:['U3']}]},
+    {candidateQuestions:{C1_2:{reason:'另一个目标'}}},
+    {receiptQuestions:{C1_2:[{}]}},{lookupResults:[{targetId:'unrelated'}]},
+    {calculationResults:[{targetId:'unrelated'}]},{imagePages:[1]},
   ])('rejects unassignable evidence %#',bad=>{
-    expect(()=>parseBatch(JSON.stringify(bad))).toThrow()
+    expect(()=>parseBatch(JSON.stringify({...request,...bad}))).toThrow()
   })
   it.each([
-    {findings:[],raw:'unexpected'},{findings:[{...finding,unsupported:true}]},{findings:'not a list'},
-    {findings:[{...finding,source:{id:'U2',quote:'先前核查情况'}}]},
-    {findings:[{...finding,source:{id:'U1',quote:'未找到'}}]},
-    {findings:[{...finding,source:{id:'U3',quote:'十分可观'}}]},
-    {findings:[{...finding,category:'other'}]},{findings:[{...finding,reason:'字'.repeat(241)}]},
-    {findings:Array.from({length:31},()=>finding)},
-  ])('rejects malformed or ungrounded child answer %#',bad=>{
+    {findings:[]},{...reply,batch:'unrelated'},{...reply,receipts:undefined},{...reply,findings:'not a list'},
+    {...reply,findings:['a'.repeat(270000)]},
+  ])('rejects malformed envelopes %#',bad=>{
     expect(()=>validate(bad)).toThrow()
   })
   it('requires the exact live child and permits just one read',async()=>{
@@ -52,7 +82,7 @@ describe('review selection and result ownership',()=>{
     return {toolStep:{},agent:{session:{snapshotEvents:()=>events}}} as unknown as ToolRunContext
   }
   it('permits an exact selection while refusing fragments and a model inferred from prose',()=>{
-    expect(()=>checkSelection(request('请检查\n'+path),path,'rules-only')).not.toThrow()
+    expect(()=>checkSelection(request('请检查\n'+path),path,'rules-only')).toThrow()
     expect(()=>checkSelection(request('请检查\n'+path+'x'),path,'rules-only')).toThrow()
     expect(()=>checkSelection(request('请检查\n'+path+'\n无需 dsh-agent'),path,'dsh-agent')).toThrow()
     expect(()=>checkSelection(request(path+'\nmode=dsh-agent'),path,'dsh-agent')).not.toThrow()

@@ -1,0 +1,408 @@
+{
+  "date": "2026-12-29",
+  "papercheck": "c5a4877e3f4a612e95817c115467145933df5eb4",
+  "scope": "Synthetic inputs and loopback model replies only. No change to the product. See 验证记录.md for fixture adjustments.",
+  "system": {
+    "os": "macOS 27.3.1 arm64",
+    "python": "3.12.12",
+    "agent-client-protocol": "1.2.0",
+    "PyYAML": "6.0.3",
+    "node": "26.15.1",
+    "pnpm": "11.28.5"
+  },
+  "scriptSha256": {
+    "verify_acp.py": "68bf93fe30ecf8879e0e76a110cbb74f3d9993ff6535c181b33ebd7557d1e74c",
+    "loopback.mjs": "389d021a2bd8885f3da424f184610e2a11cb819b0b5453d22540724d4237c642"
+  },
+  "npmDsh": {
+    "version": "0.4.0-rc.1",
+    "integrity": "sha512-Z255EeeCHrUA7b/4Wp2nR0NvlpqN/rG2Yd3Axci4/7ddnvGd/gsjLcnGjVSIEDp07eav5ZRci3g16hSOmHbJfQ=="
+  },
+  "acp": [
+    {
+      "dsh": "0.4.0-alpha.1",
+      "profileRows": 110,
+      "activeRows": 25,
+      "resumedWith": "0.4.0-alpha.1",
+      "mockModel": "deepseek-flash",
+      "mainModelRequests": 4,
+      "visibleTools": 2,
+      "successfulTools": 2,
+      "deniedScope": 1,
+      "followUpModelRequests": 2,
+      "rereadWithNewGrant": true,
+      "otherSession": "cancelled",
+      "otherSessionTools": 0,
+      "reopenedInFreshProcess": true,
+      "evidenceInTemporaryLog": true,
+      "controlTools": [
+        "mcp__papercheck__read_quote",
+        "mcp__papercheck__recheck_ratio"
+      ],
+      "extraToolFiltered": true,
+      "pythonBatchCalls": 1,
+      "admitted": 1,
+      "rejectedQuote": 1,
+      "reusedReceipt": true,
+      "environment": "local git e018ed8b99, Node arm64"
+    },
+    {
+      "dsh": "0.4.0-rc.1",
+      "profileRows": 111,
+      "activeRows": 25,
+      "resumedWith": "0.4.0-rc.1",
+      "mockModel": "deepseek-flash",
+      "mainModelRequests": 4,
+      "visibleTools": 2,
+      "successfulTools": 2,
+      "deniedScope": 1,
+      "followUpModelRequests": 2,
+      "rereadWithNewGrant": true,
+      "otherSession": "cancelled",
+      "otherSessionTools": 0,
+      "reopenedInFreshProcess": true,
+      "evidenceInTemporaryLog": true,
+      "controlTools": [
+        "mcp__papercheck__read_quote",
+        "mcp__papercheck__recheck_ratio"
+      ],
+      "extraToolFiltered": true,
+      "pythonBatchCalls": 1,
+      "admitted": 1,
+      "rejectedQuote": 1,
+      "reusedReceipt": true,
+      "environment": "npm, Node arm64"
+    },
+    {
+      "dsh": "0.3.0-rc.2",
+      "profileRows": 106,
+      "activeRows": 25,
+      "resumedWith": "0.3.0-rc.2",
+      "mockModel": "deepseek-flash",
+      "mainModelRequests": 4,
+      "visibleTools": 2,
+      "successfulTools": 2,
+      "deniedScope": 1,
+      "followUpModelRequests": 2,
+      "rereadWithNewGrant": true,
+      "otherSession": "cancelled",
+      "otherSessionTools": 0,
+      "reopenedInFreshProcess": true,
+      "evidenceInTemporaryLog": true,
+      "controlTools": [
+        "mcp__papercheck__excluded_control",
+        "mcp__papercheck__read_quote",
+        "mcp__papercheck__recheck_ratio"
+      ],
+      "extraToolFiltered": false,
+      "pythonBatchCalls": 1,
+      "admitted": 1,
+      "rejectedQuote": 1,
+      "reusedReceipt": true,
+      "environment": "PyPI runtime-bin, arm64"
+    },
+    {
+      "dsh": "0.3.0-rc.2",
+      "profileRows": 106,
+      "activeRows": 25,
+      "resumedWith": "0.3.0-rc.2",
+      "mockModel": "deepseek-flash",
+      "mainModelRequests": 4,
+      "visibleTools": 2,
+      "successfulTools": 2,
+      "deniedScope": 1,
+      "followUpModelRequests": 2,
+      "rereadWithNewGrant": true,
+      "otherSession": "cancelled",
+      "otherSessionTools": 0,
+      "reopenedInFreshProcess": true,
+      "evidenceInTemporaryLog": true,
+      "controlTools": [
+        "mcp__papercheck__excluded_control",
+        "mcp__papercheck__read_quote",
+        "mcp__papercheck__recheck_ratio"
+      ],
+      "extraToolFiltered": false,
+      "pythonBatchCalls": 1,
+      "admitted": 1,
+      "rejectedQuote": 1,
+      "reusedReceipt": true,
+      "environment": "PyPI runtime-bin, x86_64 via Rosetta"
+    }
+  ],
+  "acpUpgrade": {
+    "dsh": "0.4.0-alpha.1",
+    "profileRows": 110,
+    "activeRows": 25,
+    "resumedWith": "0.4.0-rc.1",
+    "mockModel": "deepseek-flash",
+    "mainModelRequests": 4,
+    "visibleTools": 2,
+    "successfulTools": 2,
+    "deniedScope": 1,
+    "followUpModelRequests": 2,
+    "rereadWithNewGrant": true,
+    "otherSession": "cancelled",
+    "otherSessionTools": 0,
+    "reopenedInFreshProcess": true,
+    "evidenceInTemporaryLog": true,
+    "controlTools": [
+      "mcp__papercheck__read_quote",
+      "mcp__papercheck__recheck_ratio"
+    ],
+    "extraToolFiltered": true,
+    "pythonBatchCalls": 1,
+    "admitted": 1,
+    "rejectedQuote": 1,
+    "reusedReceipt": true
+  },
+  "reviewContract": {
+    "pythonCategories": 16,
+    "tsCategories": 8,
+    "cases": [
+      {
+        "test": "词语误用",
+        "python": {
+          "returned": 1,
+          "admitted": 1,
+          "pending": [],
+          "rejected": 0,
+          "exclusions": []
+        },
+        "plugin": "pass"
+      },
+      {
+        "test": "错字",
+        "python": {
+          "returned": 1,
+          "admitted": 1,
+          "pending": [],
+          "rejected": 0,
+          "exclusions": []
+        },
+        "plugin": "invalid output schema"
+      },
+      {
+        "test": "重复数值带表头和列号",
+        "python": {
+          "returned": 1,
+          "admitted": 1,
+          "pending": [],
+          "rejected": 0,
+          "exclusions": []
+        },
+        "plugin": "invalid output schema"
+      },
+      {
+        "test": "5 处对照",
+        "python": {
+          "returned": 1,
+          "admitted": 1,
+          "pending": [],
+          "rejected": 0,
+          "exclusions": []
+        },
+        "plugin": "invalid evidence in reply"
+      },
+      {
+        "test": "已授权的佐证",
+        "python": {
+          "returned": 1,
+          "admitted": 1,
+          "pending": [],
+          "rejected": 0,
+          "exclusions": []
+        },
+        "plugin": "invalid evidence"
+      }
+    ],
+    "error422": {
+      "status": "failed",
+      "calls": 1,
+      "retryable": false,
+      "stop": true,
+      "diagnostic": {
+        "code": "http_422",
+        "title": "模型服务无法处理请求参数（HTTP 422）。",
+        "advice": "本批未取得有效的 AI 复核结果。请核对服务地址和模型名，确认服务支持 Chat Completions 后重试。"
+      },
+      "reason": "第 1 批模型服务无法处理请求参数（HTTP 422）。"
+    }
+  },
+  "plugin": {
+    "version": "0.2.1",
+    "archiveFixtureChanges": [
+      "Check the current 9/10 workflow plus completed 1/1 semantic receipt on pause, instead of historical 10/10.",
+      "For npm RC use package paths and version checks in place of the git checkout and alpha constants."
+    ],
+    "runs": [
+      {
+        "runtime": {
+          "node": "v26.15.1",
+          "pnpm": "11.28.5",
+          "dsh": "0.4.0-alpha.1",
+          "hostCommit": "e018ed8b99eca2bef24dcd5299146e4e9ab002c4"
+        },
+        "installed": {
+          "cli": "dsh plugin --profile web add",
+          "offline": true,
+          "archive": "dsh-plugin-papercheck-0.2.1.tgz",
+          "sha256": "ba310ae79d77f861d08a528e6195c904247aa5d25859b78fcc2802c4f494e01e",
+          "peerWarning": true,
+          "sourceMatched": true
+        },
+        "version-gate": {
+          "temporaryRange": ">=0.5.0",
+          "skipped": true,
+          "unchangedWebProfile": true
+        },
+        "checkpoint-at-pause": {
+          "state": {
+            "total": 10,
+            "completed": 9,
+            "failed": 0,
+            "pending": 1
+          },
+          "batches": 1,
+          "done": 1,
+          "attempts": 1
+        },
+        "pinned-resume": {
+          "checkpointedUnits": 9,
+          "job": "killed",
+          "paused": "interrupted",
+          "addressInUseRejected": true,
+          "modelRouteChangeRejected": true,
+          "freshSession": true,
+          "repeatedChildCalls": 0,
+          "status": "completed"
+        },
+        "parallel-units": {
+          "units": 210,
+          "batches": 3,
+          "overlapping": true,
+          "matchingIds": true,
+          "receipts": 3,
+          "attempts": 3
+        },
+        "relay-cleanup": {
+          "anonymousRejected": 6,
+          "uniqueSessions": 6,
+          "released": 6,
+          "portsClosed": true,
+          "temporaryCredentialOnDisk": false,
+          "blockedOrigins": 0
+        },
+        "kernel-exit": {
+          "stopped": true,
+          "nonLoopbackAttempts": 0
+        },
+        "summary": {
+          "executions": {
+            "registration": true,
+            "web-config-and-gate": true,
+            "native-delegation": true,
+            "unchanged-sample": true,
+            "unchanged-corrected": true,
+            "unchanged-kernel": true
+          }
+        },
+        "delegation": {
+          "kind": "PASS",
+          "test": "native-delegation",
+          "childActivations": 9,
+          "persistedToolResults": 3,
+          "rejectedNonconformingReply": true,
+          "rejectedMismatchedQuote": true
+        },
+        "kernelPythonSha256": "07b7ca53a17ae967637e9cdaf5aeec771389bcedeebd23924aa3f21dfe1bdc28"
+      },
+      {
+        "runtime": {
+          "node": "v26.15.1",
+          "pnpm": "11.28.5",
+          "dsh": "0.4.0-rc.1",
+          "hostPackage": "0.4.0-rc.1"
+        },
+        "installed": {
+          "cli": "dsh plugin --profile web add",
+          "offline": true,
+          "archive": "dsh-plugin-papercheck-0.2.1.tgz",
+          "sha256": "ba310ae79d77f861d08a528e6195c904247aa5d25859b78fcc2802c4f494e01e",
+          "peerWarning": true,
+          "sourceMatched": true
+        },
+        "version-gate": {
+          "temporaryRange": ">=0.5.0",
+          "skipped": true,
+          "unchangedWebProfile": true
+        },
+        "checkpoint-at-pause": {
+          "state": {
+            "total": 10,
+            "completed": 9,
+            "failed": 0,
+            "pending": 1
+          },
+          "batches": 1,
+          "done": 1,
+          "attempts": 1
+        },
+        "pinned-resume": {
+          "checkpointedUnits": 9,
+          "job": "killed",
+          "paused": "interrupted",
+          "addressInUseRejected": true,
+          "modelRouteChangeRejected": true,
+          "freshSession": true,
+          "repeatedChildCalls": 0,
+          "status": "completed"
+        },
+        "parallel-units": {
+          "units": 210,
+          "batches": 3,
+          "overlapping": true,
+          "matchingIds": true,
+          "receipts": 3,
+          "attempts": 3
+        },
+        "relay-cleanup": {
+          "anonymousRejected": 6,
+          "uniqueSessions": 6,
+          "released": 6,
+          "portsClosed": true,
+          "temporaryCredentialOnDisk": false,
+          "blockedOrigins": 0
+        },
+        "kernel-exit": {
+          "stopped": true,
+          "nonLoopbackAttempts": 0
+        },
+        "summary": {
+          "executions": {
+            "registration": true,
+            "web-config-and-gate": true,
+            "native-delegation": true,
+            "unchanged-sample": true,
+            "unchanged-corrected": true,
+            "unchanged-kernel": true
+          }
+        },
+        "delegation": {
+          "kind": "PASS",
+          "test": "native-delegation",
+          "childActivations": 9,
+          "persistedToolResults": 3,
+          "rejectedNonconformingReply": true,
+          "rejectedMismatchedQuote": true
+        },
+        "kernelPythonSha256": "07b7ca53a17ae967637e9cdaf5aeec771389bcedeebd23924aa3f21dfe1bdc28"
+      }
+    ]
+  },
+  "regression": {
+    "pythonPassed": 268,
+    "pythonWarnings": 5,
+    "pluginTestsPassedPerVersion": 108
+  }
+}

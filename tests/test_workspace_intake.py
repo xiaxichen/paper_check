@@ -1,4 +1,4 @@
-"""工作目录、材料预检和确认提交的 HTTP 联调。套接字使用内存通道，全程仅本地规则。"""
+"""工作目录、材料预检和确认提交的 HTTP 联调。套接字使用内存通道，模型由合成回执代替。"""
 
 from __future__ import annotations
 
@@ -104,6 +104,11 @@ class WorkspaceIntakeTest(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        from server import adapters
+        import chat_review_fixture
+        self.stack.enter_context(patch.dict(os.environ, PAPERCHECK_BASE_URL="http://127.0.0.1:51099/v1",
+                                              PAPERCHECK_MODEL="workspace-fixture", PAPERCHECK_API_KEY=""))
+        self.stack.enter_context(patch.object(adapters.LocalModelGateway,"complete",chat_review_fixture.clear))
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.work = self.root / "工作 甲"
         self.other = self.root / "工作 乙"
@@ -160,7 +165,7 @@ class WorkspaceIntakeTest(unittest.TestCase):
         return self.send(WORKSPACE, {})
 
     def submission(self, preview):
-        return {"projectId": "alpha", "requestId": "request-1", "modelConfigId": "rules-only",
+        return {"projectId": "alpha", "requestId": "request-1", "modelConfigId": "server-env",
                 "previewId": preview["previewId"], "fingerprint": preview["fingerprint"],
                 "plans": [{"main": "甲/报告.docx", "references": ["甲/附表.xlsx", "共用/方案.pdf"]},
                           {"main": "乙/报告.docx", "references": ["乙/附表.xlsx", "共用/方案.pdf"]}]}
@@ -243,7 +248,10 @@ class WorkspaceIntakeTest(unittest.TestCase):
         self.assertTrue(scratch.is_dir())
         self.assertNotIn(str(self.root), json.dumps(preview, ensure_ascii=False))
         self.assertEqual([s["path"] for s in preview["skipped"]], ["说明.txt"])
-        self.assertTrue({"甲/报告.docx", "乙/报告.docx"} <= {r["path"] for r in preview["reports"]})
+        self.assertEqual({"甲/报告.docx", "乙/报告.docx", "共用/方案.pdf", "丙/报告.pdf"},
+                         {r["path"] for r in preview["reports"]})
+        self.assertTrue(all(not r["references"] for r in preview["reports"]))
+        self.assertTrue(all(not f["roleLocked"] and "格式" in f["reason"] for f in preview["files"]))
         submission = self.submission(preview)
         self.send(SUBMIT, dict(submission, projectId="beta"), status=409)
         self.assertEqual(self.store.load_tasks("beta"), [])

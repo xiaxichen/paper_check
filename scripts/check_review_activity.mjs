@@ -1,6 +1,7 @@
 // Offline end-to-end UI checks. No service or native application is launched.
 // node scripts/check_review_activity.mjs [playwright-package] [chromium-executable]
 // Set PAPERCHECK_QA_ONLY to a case prefix for a focused run in a temporary directory.
+import {scopeReply} from "../tests/coverage_fixture.mjs";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,7 +23,7 @@ const only = process.env.PAPERCHECK_QA_ONLY;
 const out = process.env.PAPERCHECK_QA_OUTPUT ? join(process.env.PAPERCHECK_QA_OUTPUT, "进度回归") : home;
 mkdirSync(out, {recursive:true});
 const origin = "https://review-ui.test";
-const files = ["index.html","app.js","styles.css","models.js","skills.js","api.js","progress-view.js","review-tracker.js","activity.js","onboarding.js","onboarding.css"];
+const files = ["index.html","app.js","inspection.js","inspection.css","review-chat.js","diagnostics.js","styles.css","models.js","skills.js","api.js","progress-view.js","review-tracker.js","activity.js","onboarding.js","onboarding.css","review-terms.js","review-terms.css"];
 const assets = new Map(files.map(name => [name,readFileSync(join(root,"papercheck/frontend",name))]));
 const source = Object.fromEntries([...assets].map(([name,bytes]) => [name,createHash("sha256").update(bytes).digest("hex")]));
 const browser = await chromium.launch({
@@ -70,7 +71,7 @@ class Fixture {
   make(name, projectId=A, status="reviewing") {
     const index = this.tasks.length + 1;
     const pdfVision = name.endsWith(".pdf");
-    const task = {projectId,taskId:"task-" + index,originalName:name,format:pdfVision?"pdf":"docx",
+    const task = {projectId,reviewMode:"ai-only",taskId:"task-" + index,originalName:name,format:pdfVision?"pdf":"docx",
       modelConfigId:model.modelConfigId, modelIdentity:{host:model.host,model:model.model,remote:true},
       modelCallLimit:pdfVision?96:24,pdfVision,documentVersion:"version-" + index,sourceSha256:"sample-" + index,
       status,sequence:1,createdAt:stamp(index),resultId:null,requestId:"req-" + index,
@@ -172,7 +173,8 @@ class Fixture {
       const headers = req.headers();
       assert.equal(headers["x-papercheck-model"],model.modelConfigId);
       const t = this.make(decodeURIComponent(headers["x-papercheck-name"]),headers["x-papercheck-project"],"queued");
-      assert.equal(Number(headers["x-papercheck-call-limit"]),t.modelCallLimit);
+      assert.equal(headers["x-papercheck-call-limit"],"all");
+      t.modelCallLimit="all";
       assert.equal(headers["x-papercheck-pdf-vision"] === "1",t.pdfVision);
       Object.assign(entry,idFields(t));
       return reply(t);
@@ -181,6 +183,7 @@ class Fixture {
     assert(task, "意外接口 " + path);
     assert.equal(body.projectId || q.get("projectId"),task.projectId);
     entry.taskId = task.taskId;
+    if (op === "scope" || op === "authorize") return reply(scopeReply(this.tasks,body,op));
     if (op === "start" || op === "resume") {
       assert.equal(task.status,op === "start" ? "queued" : "interrupted");
       if (op === "resume") assert.equal(body.modelConfigId,model.modelConfigId);
@@ -313,6 +316,7 @@ async function run(id,title,test) {
     await file(name);
     await has("pending-note",model.host);
     await click("btn-start-review");
+    await click("scope-confirm");
     await has("progress-text","0 / 4 批");
     return f.tasks.at(-1);
   };
@@ -395,6 +399,7 @@ try {
     const startRequest=f.hold("start",failure);
     await file("延迟启动回执.pdf");
     await click("btn-start-review");
+    await click("scope-confirm");
     await until(()=>startRequest.entered,"启动请求在途");
     const t=f.tasks.at(-1);
     f.step(t,{processed:3});
@@ -663,6 +668,7 @@ try {
     const startGate = f.hold("start");
     await el("file-input").setInputFiles({name:"后台审查.pdf",mimeType:"application/pdf",buffer:Buffer.from("UI")});
     await click("btn-start-review");
+    await click("scope-confirm");
     await until(()=>startGate.entered,"后台任务已启动");
     const t = f.tasks.at(-1);
     await refresh();
@@ -986,6 +992,7 @@ try {
     await has("notify-intro","首次开始时会请求通知权限");
     await snap("00-intro");
     await click("btn-start-review");
+    await click("scope-confirm");
     await has("progress-text","0 / 4 批");
     const t=f.tasks.at(-1);
     check(await page.evaluate(()=>window.bridgeMessages.filter(m=>m.action==="started").length===1),

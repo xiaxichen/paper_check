@@ -111,11 +111,13 @@ def _word(meta, rows):
     return doc
 
 
-def render(fmt, task, rows, group, revision):
+def render(fmt, task, rows, group, revision, *, contexts=None):
     meta = [task["originalName"],
             f"稿件版本 {task['documentVersion']}    ·    复核修订 {revision}",
             f"原清单 {task['resultId']}    ·    {DECISIONS.get(group,'全部状态')}    ·    {len(rows)} 条"]
     doc=(_spreadsheet if fmt=="xlsx" else _word)(meta,rows)
+    from .context_export import add_sheet, add_appendix
+    (add_sheet if fmt=="xlsx" else add_appendix)(doc, {"findings":rows, "contexts":contexts})
     with BytesIO() as stream:
         doc.save(stream)
         return stream.getvalue()

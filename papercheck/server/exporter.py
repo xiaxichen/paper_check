@@ -185,6 +185,76 @@ def _format_reason_with_refs(reason: str, references: list[dict] | None) -> str:
     return "\n".join(parts)
 
 
+_REVIEW_GROUPS = {"main": "主稿", "material": "佐证", "relation": "对照关系", "synthesis": "综合复核",
+                  "recheck": "候选复核"}
+_REVIEW_FIELDS = ("类型", "编号", "原文位置", "状态", "原因", "批次", "重试次数", "诊断编号")
+
+
+def _full_review(query_result: dict):
+    scope = query_result.get("header", {}).get("checkedScope")
+    return scope.get("fullReview") if isinstance(scope, dict) else None
+
+
+def _review_note(review: dict) -> str:
+    """Only per-item acknowledgements enter the coverage numerator."""
+    counts = []
+    for key, label in _REVIEW_GROUPS.items():
+        group = review.get("groups", {}).get(key, {})
+        if group.get("total"):
+            counts.append(f"{label} {group.get('confirmed', 0)}/{group['total']}")
+    prior = review.get("priorReview") or {}
+    if prior.get("total"):
+        counts.append(f"已有意见复核 {prior['confirmed']}/{prior['total']} 条")
+    manual = sum(item.get("status") == "manual" for item in review.get("items", []))
+    seen = sum(bool(i.get("manualReview")) for i in review.get("items",[]) if i.get("status")=="manual")
+    gaps = len(review.get("gaps", []))
+    pending = sum(item.get("status") not in {"confirmed", "manual"} for item in review.get("items", []))
+    ready = not prior.get("pending") and all(r.get("confirmed")==r.get("total") for r in review.get("groups",{}).values())
+    status = "自动核查完成" if review.get("status") == "complete" and ready and not (gaps or pending or manual) else "部分完成"
+    return " · ".join([status, *counts, f"待补查 {pending}", f"读取缺口 {gaps}", f"待人工 {manual-seen}",
+                       *([f"人工已核对 {seen}（单独记录）"] if seen else []),
+                       "详见「审查覆盖」"])
+
+
+def _review_rows(review: dict):
+    """Share all outstanding items and scope exceptions between the two exports."""
+    main = {r["id"]:r.get("location","") for r in review.get("items",[]) if r.get("group")=="main"}
+    for item in review.get("items", []):
+        if item.get("status") == "confirmed":
+            continue
+        retries = item.get("retries", max(0, item.get("attempts", 0) - 1))
+        status = "待人工核实" if item.get("status") == "manual" else "待补查"
+        reason = item.get("reason")
+        mark = item.get("manualReview")
+        if mark:
+            status = {"reviewed":"人工已核对","matched":"人工确认一致","different":"人工确认有差异"}.get(mark.get("decision"),"人工已核对")
+            original = main.get(mark.get("mainId"))
+            reason = " · ".join(filter(None,[reason,"人工对照 " + original if original else "",mark.get("at"),"未计入 AI 确认"]))
+        elif item.get("attempts")==0 and item.get("status")=="pending":
+            reason = "本项尚未发送，请核对待补查范围。"
+        elif item.get("priorAttempts"):
+            reason = f"本轮请求 {item.get('currentSent',0)} 次，历史尝试 {item['priorAttempts']} 次 · " + (reason or "")
+        yield (_REVIEW_GROUPS.get(item.get("group"), "核查项"), item.get("id"), item.get("location"),
+               status, reason, item.get("batch"), retries, item.get("diagnostic"))
+    for key, status in (("gaps", "读取缺口"), ("excluded", "范围外")):
+        for item in review.get(key, []):
+            yield ("清点", item.get("id"), " · ".join(filter(None, (item.get("path"), item.get("location")))),
+                   status, item.get("reason"), "", "", "")
+
+
+def _review_counts(review: dict):
+    yield ("核查类型", "应核查", "已读取", "已发出", "有效返回", "逐项确认")
+    for key, label in _REVIEW_GROUPS.items():
+        group = review.get("groups", {}).get(key)
+        if group:
+            yield (label, *(group.get(k, "—") for k in ("total", "read", "sent", "returned", "confirmed")))
+    prior = review.get("priorReview") or {}
+    if prior.get("total"):
+        # Report the number of saved opinions separately from the number of
+        # synthesis batches. Opinions are not additional document fragments.
+        yield ("已有意见复核（条）", prior["total"], "—", prior["sent"], prior["returned"], prior["confirmed"])
+
+
 def _build_header_rows(query_result: dict) -> list[tuple[str, str]]:
     """构建表头行：(标签, 值) 列表。"""
     header = query_result.get("header", {})
@@ -196,22 +266,23 @@ def _build_header_rows(query_result: dict) -> list[tuple[str, str]]:
     # 检查范围格式化
     if isinstance(checked_scope, dict):
         scope_parts = []
+        ai_only = header.get("reviewMode") == "ai-only"
         if checked_scope.get("fixedPreviewPageCount"):
             scope_parts.append(f"Word 固定预览 {checked_scope['fixedPreviewPageCount']} 页")
         elif checked_scope.get("totalPageCount"):
             scope_parts.append(f"本稿 {checked_scope['totalPageCount']} 页")
-        if "totalUnits" in checked_scope:
+        if not ai_only and "totalUnits" in checked_scope:
             scope_parts.append(f"总单元数：{checked_scope['totalUnits']}")
-        if "completedUnits" in checked_scope:
+        if not ai_only and "completedUnits" in checked_scope:
             scope_parts.append(f"已完成：{checked_scope['completedUnits']}")
-        if "failedUnits" in checked_scope:
+        if not ai_only and "failedUnits" in checked_scope:
             scope_parts.append(f"失败：{checked_scope['failedUnits']}")
-        if "restrictedUnits" in checked_scope and checked_scope["restrictedUnits"]:
+        if not ai_only and "restrictedUnits" in checked_scope and checked_scope["restrictedUnits"]:
             scope_parts.append(f"受限单元：{len(checked_scope['restrictedUnits'])}")
         if domain := checked_scope.get("discipline",{}).get("label"):
             scope_parts.append(domain)
         summary = query_result.get("reviewSummary", {})
-        for key, name in (("text","文字"), ("semantic","AI 语义")):
+        for key, name in (() if ai_only else (("text","文字"), ("semantic","AI 语义"))):
             group = checked_scope.get("chapterReview",{}).get(key)
             if group:
                 returned = summary.get("returnedBatches") if key == "semantic" else None
@@ -224,11 +295,19 @@ def _build_header_rows(query_result: dict) -> list[tuple[str, str]]:
             count = len(pdf.get("plannedPages", []))
             checked = len(pdf.get("reviewedPages", []))
             scope_parts.append(f"PDF 图文复核 {checked}/{count} 页")
-            scope_parts.append(f"正文 {pdf.get('coveredTextBatches',0)}/{pdf.get('textBatches',0)} 批")
+            if not ai_only and pdf.get("textBatches"):
+                scope_parts.append(f"正文 {pdf.get('coveredTextBatches',0)}/{pdf.get('textBatches',0)} 批")
             if pdf.get("unreviewedPages"):
                 scope_parts.append(f"图文未完整复核 {len(pdf['unreviewedPages'])} 页")
         model = checked_scope.get("modelReview", {})
-        if model:
+        if ai_only:
+            mode = {"enabled":"思考开启","disabled":"思考关闭","service":"跟随服务设置"}.get(header.get("thinkingMode"))
+            scope_parts.append("AI 独立审稿")
+            if mode:
+                scope_parts.append(mode)
+            if type(model.get("calls")) is int:
+                scope_parts.append(f"本轮请求 {model['calls']} 次")
+        elif model:
             labels = {"disabled": "仅本机规则", "completed": "本机规则及 AI 语义审稿",
                       "failed": "AI 服务受限，保留规则结果", "partial": "AI 语义审稿部分受限"}
             if summary.get("legacy") and model.get("status") == "partial" and summary.get("coverageLimited") is False:
@@ -236,6 +315,10 @@ def _build_header_rows(query_result: dict) -> list[tuple[str, str]]:
                 scope_parts.append(labels["completed"])
             else:
                 scope_parts.append(labels.get(model.get("status"), "模型状态待核实"))
+        if review := checked_scope.get("fullReview"):
+            scope_parts.insert(0, _review_note(review))
+        elif model and model.get("status") != "disabled":
+            scope_parts.append("旧版记录，逐项核验情况未知")
         # The version already disambiguates rounds. Keep private endpoint and
         # configuration details out of both the spreadsheet and the document.
         name = header.get("modelIdentity", {}).get("model")
@@ -405,8 +488,7 @@ def export_to_xlsx(
 
     wb = _build_xlsx(query_result)
     _save_new_export(save_path, wb.save, store.root)
-    logger.info("Excel 导出完成：resultId=%s, tier=%s, findings=%d, path=%s",
-                result_id, tier, len(query_result.get("findings", [])), str(save_path))
+    logger.info("Excel 导出完成，清单共 %d 条", len(query_result.get("findings", [])))
     return _build_export_result(project_id, task_id, result_id, tier, save_path, query_result)
 
 
@@ -493,6 +575,33 @@ def _build_xlsx(query_result):
         last_col = get_column_letter(len(SEVEN_COLUMNS))
         ws.auto_filter.ref = f"A{header_row}:{last_col}{row - 1}"
 
+    if review := _full_review(query_result):
+        extra = wb.create_sheet("审查覆盖")
+        extra.sheet_view.showGridLines = False
+        extra.sheet_properties.pageSetUpPr.fitToPage = True
+        extra.page_setup.orientation = "landscape"
+        extra.page_setup.fitToWidth, extra.page_setup.fitToHeight = 1, 0
+        for col, width in zip("ABCDEFGH", (18, 20, 49, 17, 58, 16, 13, 26)):
+            extra.column_dimensions[col].width = width
+
+        def write_row(n, values, heading=False):
+            for col, value in enumerate(values, 1):
+                _write_cell(extra, n, col, value, bold=heading)
+                if heading:
+                    extra.cell(n, col).fill = header_fill
+
+        for n, values in enumerate(_review_counts(review), 1):
+            write_row(n, values, n == 1)
+        first = n + 2
+        write_row(first, _REVIEW_FIELDS, True)
+        extra.freeze_panes = f"C{first + 1}"
+        extra.print_title_rows = f"{first}:{first}"
+        for n, values in enumerate(_review_rows(review), first + 1):
+            write_row(n, values)
+        if extra.max_row > first:
+            extra.auto_filter.ref = f"A{first}:H{extra.max_row}"
+    from .context_export import add_sheet
+    add_sheet(wb, query_result)
     return wb
 
 
@@ -626,7 +735,9 @@ def _build_docx(
         _add_cell_text(label_cell, label, bold=True)
         _add_cell_text(value_cell, value)
 
-    doc.add_paragraph()  # 空行分隔（与 BE08 的空行一致）
+    spacer = doc.add_paragraph()
+    if query_result.get("contexts"):
+        _set_run_font(spacer.add_run("按意见序号查看文末「原文上下文」，可同时核对主引和对照。"), size=Pt(9))
 
     # ---- 七列清单表 ----
     findings = query_result.get("findings", [])
@@ -677,6 +788,33 @@ def _build_docx(
             ),
         )
 
+    if review := _full_review(query_result):
+        title = doc.add_paragraph()
+        title.paragraph_format.page_break_before = True
+        _set_run_font(title.add_run("审查覆盖"), size=_DOCX_TITLE_SIZE, bold=True)
+        _set_run_font(doc.add_paragraph().add_run(_review_note(review)), size=_DOCX_BODY_SIZE)
+
+        def add_table(labels, widths, rows):
+            details = doc.add_table(rows=1, cols=len(labels))
+            details.style, details.autofit = "Table Grid", False
+            top = details.rows[0]
+            _set_repeat_table_header(top)
+            for col, cell, width, label in zip(details.columns, top.cells, widths, labels):
+                col.width = cell.width = Cm(width)
+                _add_cell_text(cell, label, bold=True)
+            for values in rows:
+                for cell, width, value in zip(details.add_row().cells, widths, values):
+                    cell.width = Cm(width)
+                    _add_cell_text(cell, value)
+
+        counts = _review_counts(review)
+        add_table(next(counts), (5, 4, 4, 4, 4, 5.7), counts)
+        if (review.get("gaps") or review.get("excluded") or
+                any(item.get("status") != "confirmed" for item in review.get("items", []))):
+            _set_run_font(doc.add_paragraph().add_run("未完成项与范围说明"), size=_DOCX_HEADER_SIZE, bold=True)
+            add_table(_REVIEW_FIELDS, (2.4, 2.6, 5.5, 2.5, 6.1, 2.1, 1.8, 3.7), _review_rows(review))
+    from .context_export import add_appendix
+    add_appendix(doc, query_result)
     return doc
 
 
@@ -711,10 +849,7 @@ def export_to_docx(
 
     _save_new_export(save_path, doc.save, store.root)
 
-    logger.info(
-        "Word 导出完成：resultId=%s, tier=%s, findings=%d, path=%s",
-        result_id, tier, len(findings), str(save_path),
-    )
+    logger.info("Word 导出完成，清单共 %d 条", len(findings))
 
     return _build_export_result(project_id, task_id, result_id, tier, save_path, query_result)
 

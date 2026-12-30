@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,44 +54,8 @@ def _tier_at_least(tier: str, min_tier: str) -> bool:
 
 
 def _validate_min_tier(severity: str, category: str, min_tier: str, references: list[dict] | None) -> str | None:
-    """校验 minTier 合规性，返回错误信息或 None（合规）。
-
-    规则（契约 §3、BE07 完成标准）：
-    - Error 最低 relaxed（即 minTier 必须为 relaxed）
-    - I01 疑似图形复用、I02 疑似表内数据重复：Warning，最低 standard（minTier 不得低于 standard）
-    - 仅有国际补充依据的专业缺项：Warning，最低 standard（minTier 不得低于 standard）
-    """
-    if severity not in ("Error", "Warning"):
-        return f"severity 必须为 Error 或 Warning，实际为 {severity}"
-
-    if min_tier not in _TIER_INDEX:
-        return f"minTier 必须为 relaxed/standard/strict，实际为 {min_tier}"
-
-    if category in ("I01", "I02", "数据完整性", "图像重复") and severity != "Warning":
-        return f"{category} 仅可作为 Warning 留待人工核对"
-
-    if severity == "Error":
-        if min_tier != "relaxed":
-            return f"Error 的 minTier 必须为 relaxed，实际为 {min_tier}"
-        return None
-
-    # Warning：检查 I01/I02（最低 standard，即不得低于 standard）
-    if category in ("I01", "I02", "数据完整性", "图像重复"):
-        if _TIER_INDEX[min_tier] < _TIER_INDEX["standard"]:
-            return f"{category} 的 minTier 不得低于 standard，实际为 {min_tier}"
-        return None
-
-    # Warning：检查是否仅有国际补充依据（最低 standard）
-    refs = references or []
-    has_domestic = any(r.get("kind") == "domestic" for r in refs)
-    has_international = any(r.get("kind") == "international" for r in refs)
-    if has_international and not has_domestic:
-        if _TIER_INDEX[min_tier] < _TIER_INDEX["standard"]:
-            return f"仅有国际补充依据的 Warning 的 minTier 不得低于 standard，实际为 {min_tier}"
-        return None
-
-    # 其他 Warning：minTier 可为 relaxed/standard/strict
-    return None
+    """Only the wire type is validated here. Labels belong to the model."""
+    return None if isinstance(min_tier, str) and min_tier in _TIER_INDEX else "模型未给出有效显示档位"
 
 
 def _sort_key(finding: dict[str, Any]) -> tuple[int, int, int]:
@@ -126,7 +92,6 @@ def _sort_key(finding: dict[str, Any]) -> tuple[int, int, int]:
     if loc_id:
         # Python's salted string hash changes across processes. Keep the
         # fallback deterministic while preserving the order of numbered IDs.
-        import re
         parts = [int(n) for n in re.findall(r"\d{1,9}", loc_id)]
         return (1, parts[0] if parts else 0, parts[1] if len(parts)>1 else 0)
 
@@ -253,7 +218,7 @@ def finalize_results(
     2. 校验 findings 字段（severity、category、minTier、source、reason）
     3. 校验锚点（locator validate_anchors，problems 非空拒绝或回查标记）
     4. 按主位置排序后分配稳定编号（01、02…文本编号）
-    5. minTier 校验（Error 最低 relaxed；I01/I02/仅国际依据 Warning 最低 standard）
+    5. minTier 只核实可用的显示档位，保留模型的标签
     6. 原子保存全量结果（写临时文件再改名，重开可读）
 
     返回固化结果摘要。
@@ -405,12 +370,74 @@ def load_result(store: Store, project_id: str, result_id: str) -> dict[str, Any]
     return result
 
 
+def _window_time(value: Any) -> datetime | None:
+    # Accept only the timestamp format used by the journal, including a zone.
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:[0-5]\d)", value, re.ASCII
+    ):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _unique_receipts(rows, key):
+    """Withhold ambiguous entries, including a duplicate with a different status."""
+    by_key = {}
+    if isinstance(rows, list):
+        for row in rows:
+            name = row.get(key) if isinstance(row, dict) else None
+            if isinstance(name, str):
+                by_key[name] = row if name not in by_key else None
+    return [row for row in by_key.values() if row is not None]
+
+
+def _review_windows(task: dict, result: dict) -> dict:
+    """Project completed unit intervals after saved_list_ready verified the four IDs."""
+    from .ai.review_skills import HISTORY_STEPS
+    from .ai.review_skills import expand_receipts
+
+    created = _window_time(task.get("createdAt"))
+    saved = _window_time(result.get("savedAt"))
+    if not saved or task.get("status") != result["status"]:
+        return {}
+
+    def belongs(row):
+        return all(row[k] == result[k] for k in ("projectId", "taskId", "documentVersion", "resultId") if k in row)
+
+    windows = {}
+    for row in _unique_receipts(task.get("executions"), "unitId"):
+        unit, attempt, receipt = row["unitId"], row.get("attempt"), row.get("result")
+        if (unit not in (*HISTORY_STEPS, "semantic") or row.get("status") != "completed"
+                or not row.get("taskId") or not row.get("documentVersion") or not belongs(row)
+                or type(attempt) is not int or not 1 <= attempt <= 3
+                or not isinstance(receipt, dict) or receipt.get("direction") != unit
+                or receipt.get("failed") or receipt.get("status", "completed") != "completed"
+                or not belongs(receipt)):
+            continue
+        start, end = _window_time(row.get("startedAt")), _window_time(row.get("completedAt"))
+        if not start or not end or not start <= end <= saved or (created and start < created):
+            continue
+        window = {key: row[key] for key in ("unitId", "startedAt", "completedAt", "attempt")}
+        windows[unit] = window
+        # Use exactly the parent/child relationships accepted during aggregation.
+        children = _unique_receipts(receipt.get("additionalChecks"), "direction")
+        for check in expand_receipts([{"direction": unit, "additionalChecks": children}])[1:]:
+            if (isinstance(check.get("findings"), list) and not check.get("failed")
+                    and check.get("status", "completed") == "completed" and belongs(check)):
+                windows[check["direction"]] = window
+    return windows
+
+
 def query_results(
     store: Store,
     project_id: str,
     task_id: str,
     result_id: str,
     tier: str | None = None,
+    *,
+    include_context: bool = True,
 ) -> dict[str, Any]:
     """查询固化结果（BE13/FE04/FE05/FE06 使用）。
 
@@ -435,6 +462,11 @@ def query_results(
     if not saved_list_ready(result, task):
         raise ApiError(ErrorCode.IO_ERROR, "本轮状态或清单内容暂未核对通过，请检查保存情况后重新读取。", 409)
     visible = display_result(result, task, tier)
+    if include_context:
+        from .context_view import project_contexts
+        visible["contexts"] = project_contexts(store, task, visible["findings"])
+    if windows := _review_windows(task, result):
+        visible["reviewWindows"] = windows
     if task.get("archive"):
         from .project_outputs import public_archive
         visible["archive"] = visible["header"]["archive"] = public_archive(store,task)
@@ -477,7 +509,8 @@ def display_result(result, task, tier):
             "originalName": original_name,
             "documentVersion": result.get("documentVersion", ""),
             "tier": tier,
-            "checkedScope": result.get("coverage", {}),
+            "checkedScope": ((task or {}).get("coverage", {}) if (task or {}).get("fullReview")
+                             and task.get("resultId") == result.get("resultId") else result.get("coverage", {})),
             "restrictedNote": result.get("restrictedNote", ""),
             "errorCount": error_count,
             "warningCount": warning_count,
@@ -543,10 +576,13 @@ class ResultService:
         task_id: str,
         result_id: str,
         tier: str | None = None,
+        *,
+        include_context: bool = True,
     ) -> dict[str, Any]:
         """查询结果（线程安全）。"""
         with self._lock:
-            return query_results(self.store, project_id, task_id, result_id, tier)
+            return query_results(self.store, project_id, task_id, result_id, tier,
+                                 include_context=include_context)
 
     def reload(self, project_id: str, result_id: str) -> dict[str, Any]:
         """重开读取（线程安全）。"""

@@ -1,6 +1,7 @@
 // Offline UI regression. Every request, including the document and the images,
 // is fulfilled from source files or synthetic typesetting fixtures in memory.
 // node scripts/check_pdf_vision_ui.mjs [path-to-playwright] [path-to-chromium]
+import {scopeReply} from "../tests/coverage_fixture.mjs";
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -26,6 +27,7 @@ const errors = [], posts = [], pagesRead = [], previews = [];
 const profiles = ["a","b","c","d"].map((key,i) => ({
   modelConfigId:"session-" + key.repeat(32), configured:true, remote:true,
   model:i === 1 ? "example-text" : "deepseek-flash", host:i === 1 || i === 3 ? "example.test" : "api.deepseek.com",
+  thinkingMode:i===1 || i===3 ? "service":"enabled",thinkingSupported:i!==1 && i!==3,
   ...(i === 1 ? {} : {imageSupported:i !== 3})
 }));
 const [flash, textOnly, oldFlash, otherHost] = profiles;
@@ -33,9 +35,9 @@ const profileFor = id => profiles.find(p => p.modelConfigId === id);
 const history = [];
 const create = (name, status, model, modelCallLimit = 24, vision = false) => {
   const id = String(history.length + 1);
-  const task = {projectId, taskId:"task-" + id, originalName:name, format:name.split(".").pop().toLowerCase(),
+  const task = {projectId,reviewMode:"ai-only", taskId:"task-" + id, originalName:name, format:name.split(".").pop().toLowerCase(),
     modelIdentity:{host:model.host,model:model.model,remote:model.remote}, modelConfigId:model.modelConfigId,
-    modelCallLimit, ...(vision ? {pdfVision:true} : {}),
+    thinkingMode:model.thinkingMode,modelCallLimit, ...(vision ? {pdfVision:true} : {}),
     documentVersion:"version-" + id, sourceSha256:name, status, sequence:1, createdAt:"2026-12-27T04:30:00Z",
     coverage:{modelReview:{calls:0,status:"pending"}}};
   history.push(task);
@@ -83,7 +85,7 @@ await context.route("**/*", async route => {
   const json = data => route.fulfill({json:data});
   const png = () => route.fulfill({contentType:"image/svg+xml",body:sheet});
   if (host !== origin) { errors.push("Unexpected origin"); return route.abort(); }
-  if (["/","/app.js","/models.js","/api.js","/styles.css","/skills.js","/progress-view.js","/review-tracker.js","/activity.js","/onboarding.js","/onboarding.css"].includes(path))
+  if (["/","/app.js","/inspection.js","/inspection.css","/review-chat.js","/diagnostics.js","/models.js","/api.js","/styles.css","/skills.js","/progress-view.js","/review-tracker.js","/activity.js","/onboarding.js","/onboarding.css","/review-terms.js","/review-terms.css"].includes(path))
     return route.fulfill({path:join(frontend,path === "/" ? "index.html" : path)});
   if (path === "/api/reviews/activity") return json({active:[],unread:[],notifyOnFinish:true,detailsOpen:false});
   if (path === "/api/projects") return json({projects:[{projectId,name:"离线界面测试"}]});
@@ -122,7 +124,7 @@ await context.route("**/*", async route => {
     }
     if (path.endsWith("/upload")) {
       const name = decodeURIComponent(data["x-papercheck-name"]);
-      const task = create(name,"queued",profileFor(data["x-papercheck-model"]),Number(data["x-papercheck-call-limit"]),
+      const task = create(name,"queued",profileFor(data["x-papercheck-model"]),data["x-papercheck-call-limit"],
         data["x-papercheck-pdf-vision"] === "1");
       if (name === "长稿.PDF") lead = task;
       return json(name === "范围错配.pdf" ? {...task,pdfVision:true} : task);
@@ -130,6 +132,7 @@ await context.route("**/*", async route => {
     const task = byId(data.taskId);
     if (path.endsWith("/recheck") || path.endsWith("/retry"))
       return json(create(task.originalName,"queued",profileFor(data.modelConfigId),data.modelCallLimit,data.pdfVision));
+    if (path.endsWith("/scope") || path.endsWith("/authorize")) return json(scopeReply(history,data,path.split("/").at(-1)));
     if (path.endsWith("/resume") || path.endsWith("/start")) {
       if (task === lead) return json({...task,status:"reviewing",coverage:coverage("running",96,running)});
       return json(finish(task));
@@ -162,20 +165,26 @@ async function use(model,limit) {
   await page.locator("[data-saved='" + model.modelConfigId + "'] .entry-info").click();
   if (limit) {
     await el("review-budget").locator("summary").click();
-    await el("cfg-call-limit").selectOption(limit);
+    await waitText("review-budget","可能增加费用");
+    assert.equal(await el("cfg-call-limit").count(),0);
+    await page.evaluate(value=>sessionStorage.setItem("papercheck.modelCallLimit",value),limit);
   }
   await click("btn-save-settings");
   await el("settings-overlay").waitFor({state:"hidden"});
 }
 async function notice(id, vision, limit, model = flash) {
-  await waitText(id,limit + " 次");
+  const usage = limit === "all" ? "按实际内容安排请求" : limit + " 次";
+  await waitText(id,usage);
+  if (vision) await waitText(id,"各页图像");
   const text = await el(id).innerText();
-  assert(text.includes(model.host) && text.includes(limit + " 次") && text.includes("费用"),text);
-  assert.equal(text.includes("整页或局部图片"), vision, text);
-  assert.equal(text.includes("开启思考"), vision, text);
+  assert(text.includes(model.host) && text.includes(usage) && text.includes("费用"),text);
+  assert.equal(text.includes("各页图像"), vision, text);
+  assert(text.includes("思考") || text.includes("原设置未记录"), text);
 }
-async function result() {
+async function result(expected) {
   await el("recheck-overlay").waitFor({state:"hidden"});
+  await el("scope-dialog").waitFor({state:"hidden"});
+  if (expected) await page.waitForFunction(id => state.currentResultId === "result-" + id,expected.taskId);
   await visible("results-panel");
   await waitText("results-count","严格档");
 }
@@ -183,7 +192,8 @@ async function upload(name, vision, limit, model) {
   await file(name);
   await notice("pending-note",vision,limit,model);
   await click("btn-start-review");
-  await result();
+  await click("scope-confirm");
+  await result(history.at(-1));
   const req = calls("upload").at(-1);
   assert.equal(req["x-papercheck-pdf-vision"],vision ? "1" : undefined);
   assert.equal(req["x-papercheck-call-limit"],String(limit));
@@ -202,16 +212,17 @@ try {
   await click("btn-start-review");
   await page.locator("[data-saved='" + flash.modelConfigId + "'] .use-model").click();
   await el("settings-overlay").waitFor({state:"hidden"});
-  await notice("pending-note",true,96);
+  await notice("pending-note",true,"all");
   assert.equal(calls("upload").length,0);
   assert.equal(await page.evaluate(() => sessionStorage.getItem("papercheck.modelCallLimit")),null);
   assert(await page.evaluate(() => $("pending-note").getBoundingClientRect().bottom <= $("btn-start-review").getBoundingClientRect().top));
   await shots("01-staged");
   await click("btn-start-review");
+  await click("scope-confirm");
   await waitText("status-vision","8/41 批");
   await waitText("status-vision","转录 2/3 批");
   assert.equal(calls("upload")[0]["x-papercheck-pdf-vision"],"1");
-  assert.equal(calls("upload")[0]["x-papercheck-call-limit"],"96");
+  assert.equal(calls("upload")[0]["x-papercheck-call-limit"],"all");
   await el("status-vision").locator("summary").click();
   running = 15;
   await waitText("status-vision","15/41 批");
@@ -228,7 +239,8 @@ try {
   await page.setViewportSize({width:1376,height:850});
   await el("results-vision").locator("summary").click();
   const scope = await el("results-vision").innerText();
-  for (const s of ["预计 103 次","上限 96 次","57 页未查全","文字未查全 · 第 78–134 页","图页未查全 · 第 4、6、12 页",
+  assert(!scope.includes("上限 all 次"));
+  for (const s of ["预计 103 次","57 页未查全","文字未查全 · 第 78–134 页","图页未查全 · 第 4、6、12 页",
                    "图页复核失败 · 第 6 页","已返回转录记录 · 第 3–4 页","局部文字模糊","本轮已计 24 次","其中图文 2 次"]) assert(scope.includes(s),s);
   await shots("04-coverage");
   assert.equal(pagesRead.length,0);
@@ -281,16 +293,17 @@ try {
   assert.equal(pagesRead.length,3);
   await click("btn-recheck");
   await el("recheck-model").selectOption(oldFlash.modelConfigId);
-  await notice("recheck-note",false,24);
+  await notice("recheck-note",false,"all");
   await click("btn-recheck-confirm");
-  await notice("recheck-note",true,96);
+  await notice("recheck-note",true,"all");
   await waitText("recheck-error","尚未发送稿件");
   assert.equal(calls("recheck").length,0);
   await shots("09-recheck");
   await click("btn-recheck-confirm");
-  await result();
+  await click("scope-confirm");
+  await result(history.at(-1));
   assert.equal(calls("recheck")[0].pdfVision,true);
-  assert.equal(calls("recheck")[0].modelCallLimit,96);
+  assert.equal(calls("recheck")[0].modelCallLimit,"all");
   assert.equal(calls("session").filter(p => p.modelConfigId === oldFlash.modelConfigId).length,1);
   assert.equal(await el("findings-body").locator("tr").count(),0);
   await click("btn-vision-records");
@@ -298,35 +311,36 @@ try {
   await click("btn-evidence-close");
   await click("btn-recheck");
   await el("recheck-model").selectOption(textOnly.modelConfigId);
-  await notice("recheck-note",false,24,textOnly);
+  await notice("recheck-note",false,"all",textOnly);
   await click("btn-recheck-confirm");
-  await result();
+  await click("scope-confirm");
+  await result(history.at(-1));
   assert.equal("pdfVision" in calls("recheck")[1],false);
-  assert.equal(calls("recheck")[1].modelCallLimit,24);
+  assert.equal(calls("recheck")[1].modelCallLimit,"all");
   assert(await el("vision-report").isHidden());
   await click("btn-review-another");
-  await upload("旧接口.pdf",false,24,textOnly);
+  await upload("旧接口.pdf",false,"all",textOnly);
   await click("btn-review-another");
   await use(otherHost);
-  await upload("同名模型.pdf",false,24,otherHost);
+  await upload("同名模型.pdf",false,"all",otherHost);
   await click("btn-review-another");
   await use(flash);
-  await upload("排版稿.docx",false,24,flash);
+  await upload("排版稿.docx",false,"all",flash);
   await click("btn-review-another");
   await file("切换.pdf");
-  await notice("pending-note",true,96);
+  await notice("pending-note",true,"all");
   await file("切换.docx");
-  await notice("pending-note",false,24);
+  await notice("pending-note",false,"all");
   await use(flash,"24");
   await page.reload();
   await waitText("model-state-text","deepseek-flash");
-  await upload("用户上限.pdf",true,24,flash);
+  await upload("用户上限.pdf",true,"all",flash);
   await historyEntry(unavailable);
   await result();
   await waitText("results-vision","读图不可用");
   assert(await el("btn-vision-records").isHidden());
   await historyEntry(failed);
-  await notice("retry-target",true,24);
+  await notice("retry-target",true,"all");
   await click("btn-retry");
   await visible("btn-cancel-retry");
   assert.equal(calls("retry").length,0);
@@ -334,9 +348,10 @@ try {
   await click("btn-retry");
   await shots("10-retry");
   await click("btn-retry");
-  await result();
+  await click("scope-confirm");
+  await result(history.at(-1));
   assert.equal(calls("retry")[0].pdfVision,true);
-  assert.equal(calls("retry")[0].modelCallLimit,24);
+  assert.equal(calls("retry")[0].modelCallLimit,"all");
   await historyEntry(paused);
   await notice("resume-target",true,96);
   await waitText("status-vision","已暂停");
@@ -354,17 +369,18 @@ try {
   assert(calls("start").every(p => !("pdfVision" in p) && !("modelCallLimit" in p)));
   await click("btn-review-another");
   await use(flash,"240");
-  await upload("长稿二.pdf",true,240,flash);
+  await upload("长稿二.pdf",true,"all",flash);
   await click("btn-review-another");
   await use(textOnly,"auto");
   await historyEntry(failed);
-  await notice("retry-target",false,24,textOnly);
+  await notice("retry-target",false,"all",textOnly);
   await click("btn-retry");
-  await result();
+  await click("scope-confirm");
+  await result(history.at(-1));
   assert.equal("pdfVision" in calls("retry")[1],false);
   await click("btn-review-another");
   await file("范围错配.pdf");
-  await notice("pending-note",false,24,textOnly);
+  await notice("pending-note",false,"all",textOnly);
   const confirmed = calls("start").length;
   await click("btn-start-review");
   await waitText("message","发送范围");

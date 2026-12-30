@@ -62,6 +62,7 @@ from server.models import STATUS_INDEXING  # noqa: E402
 from server.pdfparse import PDFParseEngine  # noqa: E402
 from server.snapshot import SnapshotService  # noqa: E402
 from server.store import Store  # noqa: E402
+from chat_review_fixture import case_profile
 
 REAL_PDF = REPO_ROOT / "tests/fixtures/lighting" / "园区照明跟踪报告-A.pdf"
 
@@ -794,7 +795,7 @@ class LocatorIntegrationTestCase(unittest.TestCase):
     def test_pdf_full_flow(self):
         self.service.create_project("proj-int", "BE05 集成")
         task, _ = self.service.create_review(
-            "proj-int", "req-int-1", str(self.src_copy)
+            "proj-int", "req-int-1", str(self.src_copy), model_config_id=case_profile(self)
         )
         self.service.start_indexing("proj-int", task["taskId"])
         task = self.service.get_task("proj-int", task["taskId"])
@@ -822,7 +823,7 @@ class LocatorIntegrationTestCase(unittest.TestCase):
         self.service.create_project("proj-intd", "BE05 DOCX 集成")
         docx_path = make_locator_docx(self.tmp / "locator.docx")
         task, _ = self.service.create_review(
-            "proj-intd", "req-intd-1", str(docx_path)
+            "proj-intd", "req-intd-1", str(docx_path), model_config_id=case_profile(self)
         )
         self.service.start_indexing("proj-intd", task["taskId"])
         index = build_locator_index(self.store, "proj-intd", task["taskId"])

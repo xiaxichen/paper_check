@@ -21,7 +21,7 @@ const origin = "https://rounds.test";
 const root = fileURLToPath(new URL("../papercheck/frontend/",import.meta.url));
 const errors = [], posts = [], history = [];
 const report = "研究甲/统计报告.docx", table = "研究甲/入组统计.xlsx", other = "研究甲/总结报告.docx";
-const states = ["新增","仍存在","已解决","证据变化","本次未核实"];
+const states = ["新增","两轮均有","仅前轮列出","记录变化","本次未核实"];
 function task(taskId,main,comparisonId,status = "completed") {
   const files = [main,...(main === report && status === "completed" ? [table] : [])].map(path => ({path,size:10}));
   history.push({taskId,projectId:"p1",format:"docx",originalName:main.split("/").at(-1),
@@ -59,13 +59,13 @@ function diff({projectId,kind,beforeId,afterId}) {
       source:ref(a,118),related:[b ? ref(b,value) : ref(a,value,where)]};
   }
   const before = meta(beforeId), after = meta(afterId), limited = after.status !== "completed";
-  const items = (limited ? ["本次未核实"] : kind === "report" ? states : ["已解决"]).map((state,i) => {
+  const items = (limited ? ["本次未核实"] : kind === "report" ? states : ["记录变化"]).map((state,i) => {
     const old = state === "新增" ? null : issue(beforeId);
-    const current = state === "本次未核实" ? null : state === "已解决" ? issue(afterId,118) :
-      state === "证据变化" ? issue(afterId,109,"B3") : issue(afterId);
+    const current = state === "本次未核实" ? null : state === "仅前轮列出" ? null :
+      state === "记录变化" ? issue(afterId,109,"B3") : issue(afterId);
     if (state === "本次未核实") delete old.related[0].locationId;
-    return {id:"D0"+(i+1),state,reason:state === "证据变化" ? "原冲突仍在，数值或原始位置已变化。" :
-      state === "已解决" ? "补交后已核实。" : "核实状态 · "+state,before:old,after:current};
+    return {id:"D0"+(i+1),state,reason:state === "记录变化" ? "原冲突仍在，数值或原始位置已变化。" :
+      state === "仅前轮列出" ? "本轮没有相同记录。" : "核实状态 · "+state,before:old,after:current};
   });
   if (invalid === "bulk") {
     const entry = items.find(x => x.state === "新增");
@@ -117,7 +117,7 @@ async function respond(route) {
   }
   if (invalid === "project") return reply({...data,projectId:"p2",limitations:["跨项目回执"]});
   if (invalid === "version") data.items[0].after.source = ref(members("z1")[0],"异稿意见");
-  if (invalid === "unverified") data.items.find(x => x.state === "已解决").after = null;
+  if (invalid === "unverified") data.items.find(x => x.state === "两轮均有").after = null;
   return reply(data);
 }
 
@@ -161,19 +161,19 @@ try {
   await has("visible","5 / 5");
   assert.deepEqual(posts,[{projectId:"p1",kind:"report",beforeId:"a1",afterId:"a2"}]);
   for (const state of states) assert.equal(await byState(state).textContent(),state+" 1");
-  await byState("证据变化").click();
+  await byState("记录变化").click();
   await has("list","原冲突仍在");
   await has("list","B3");
   await has("list","109");
   await id("search").fill("zzz");
   await has("visible","没有符合");
   await id("search").fill("B2");
-  await byState("已解决").click();
+  await byState("仅前轮列出").click();
   assert.equal(await id("list").locator("article").count(),1);
   await has("list","108");
   await has("list","118");
   await has("list","意见 08");
-  await has("list","复核通过");
+  await has("list","缺少可比记录");
   assert.equal(posts.length,1);
   await shot("resolved");
   for (const width of [900,690,540,390]) {
@@ -183,25 +183,30 @@ try {
   await shot("compact");
   await page.setViewportSize({width:1060,height:760});
   await delay("roundDiffEvidence");
-  await source("已解决","before",0).click();
+  await source("仅前轮列出","before",0).click();
   await page.waitForFunction(() => !!window.releaseReply);
   await click("next");
   await has("fallback","已核对前轮");
   await page.evaluate(() => window.releaseReply());
   assert.doesNotMatch(await id("original").textContent(),/上一处原文/);
   await click("evidence-close");
-  await source("已解决","before",1).click();
+  await source("仅前轮列出","before",1).click();
   await has("fallback","已核对前轮");
   await has("version","v-a1");
   await has("original","108");
+  assert(await id("next").isDisabled());
+  await click("evidence-close");
+  await byState("两轮均有").click();
+  await source("两轮均有","before",1).click();
+  await has("fallback","已核对前轮");
   await click("next");
   await has("fallback","已核对后轮");
   await has("path",report);
   await click("next");
   await has("fallback","已核对后轮");
   await has("location","B2");
-  await has("original","118");
-  assert.deepEqual(posts.at(-1),{...posts[0],itemId:"D03",side:"after",index:1});
+  await has("original","108");
+  assert.deepEqual(posts.at(-1),{...posts[0],itemId:"D02",side:"after",index:1});
   await shot("source");
   invalid = "missing";
   await click("previous");
@@ -220,7 +225,7 @@ try {
   await has("limits",table);
   await has("visible","1 / 1");
   assert.equal((await id("limits").textContent()).split(table).length,2);
-  assert.equal(await byState("已解决").textContent(),"已解决 0");
+  assert.equal(await byState("仅前轮列出").textContent(),"仅前轮列出 0");
   await source("本次未核实","before",1).click();
   await has("fallback","旧记录");
   await has("original","108");
@@ -244,7 +249,7 @@ try {
   await has("fallback","已核对后轮");
   await has("location","B23");
   await click("evidence-close");
-  await byState("已解决").click();
+  await byState("仅前轮列出").click();
   await has("visible","1 / 1");
   invalid = "empty";
   await click("run");
@@ -276,7 +281,7 @@ try {
   await click("run");
   await has("visible","1 / 1");
   assert.deepEqual(posts.at(-1),{projectId:"p1",kind:"comparison",beforeId:"one",afterId:"two"});
-  await source("已解决","after",1).click();
+  await source("记录变化","after",1).click();
   await has("fallback","已核对后轮");
   await has("path",other);
   await has("version","v-b3");

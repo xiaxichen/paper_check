@@ -114,7 +114,7 @@ async function respond(route) {
   assert.equal(req.method(),"POST");
   const b = req.postDataJSON();
   if (path === "/api/round-diff") return reply({...b,before:{id:before.taskId,...before},after:{id:after.taskId,...after},
-    items:[{id:"D01",state:"已解决",before:issue(before),after:issue(after),reason:"补交材料后已复核"}],limitations:[]});
+    items:[{id:"D01",state:"记录变化",before:issue(before),after:issue(after),reason:"补交材料后已复核"}],limitations:[]});
   if (path === "/api/round-diff/evidence") {
     const r = ref(b.side === "before" ? before : after,!!b.index);
     return reply({...r,reportPath:r.materialPath || r.reportPath,found:true});

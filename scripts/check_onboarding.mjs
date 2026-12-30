@@ -21,8 +21,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const only = process.env.PAPERCHECK_QA_ONLY;
 const out = process.env.PAPERCHECK_QA_OUTPUT ? join(process.env.PAPERCHECK_QA_OUTPUT, "引导验收") : home;
 const origin = "https://onboarding.test";
-const files = ["index.html","app.js","styles.css","api.js","models.js","skills.js","activity.js",
-  "review-tracker.js","progress-view.js","onboarding.js","onboarding.css"];
+const files = ["index.html","app.js","inspection.js","inspection.css","review-chat.js","diagnostics.js","styles.css","api.js","models.js","skills.js","activity.js",
+  "review-tracker.js","progress-view.js","onboarding.js","onboarding.css","review-terms.js","review-terms.css"];
 const assets = new Map(files.map(name => [name, readFileSync(join(root, "papercheck/frontend", name))]));
 const source = Object.fromEntries([...assets].map(([name,data])=>[name, createHash("sha256").update(data).digest("hex")]));
 const browser = await chromium.launch({
@@ -201,8 +201,9 @@ function measureTour() {
     "notify-options":"#notify-options label",
     "progress-details":"#progress-details > summary"
   };
-  const anchor=selectors[target] ? document.querySelector(selectors[target]) : byId(target) || document.querySelector(target);
+  const anchor=Onboarding.target();
   if (!anchor) throw new Error("找不到当前实物控件　"+target);
+  if (selectors[target] && !anchor.matches(selectors[target])) throw new Error("引导目标错位 "+target);
   const round=n=>Math.round(n*10)/10;
   const rect=node=>{
     const {left,top,right,bottom}=node.getBoundingClientRect();
@@ -410,7 +411,7 @@ async function run(id,title,test,options={}) {
   };
   const walk=async(context,each)=>{
     const targets=[];
-    for (let n=0;n<15;n++) {
+    for (let n=0;n<26;n++) {
       const data=await step(context);
       targets.push(data.target);
       if (each) await each(data,n);
@@ -754,7 +755,7 @@ try {
           "教学中的导出和复审应保持只读");
       }
     });
-    for (const item of ["tier-select","filter-error","btn-export-excel","btn-recheck"]) assert(targets.includes(item),"缺少 "+item);
+    for (const item of ["tier-select","filter-error","inspect-open","btn-export-excel","btn-recheck"]) assert(targets.includes(item),"缺少 "+item);
     check(await el("tier-select").inputValue()==="standard" && await el("filter-warning").getAttribute("aria-pressed")==="true" &&
       f.count("results")===2 && !f.count("download") && !f.count("profiles") && !f.count("evidence"),
       "教学完成后保留标准档与 Warning 筛选，期间清单重读、下载、证据读取和复审均为零。");
@@ -788,8 +789,7 @@ try {
     await row(task).locator("button").click();
     await has("results-count","严格档 4 条");
     await manual();
-    await click("tour-next");
-    await click("tour-next");
+    for (let i=0;i<20 && (await step("results")).target!=="source-link";i++) await click("tour-next");
     await step("results","source-link");
     await snap("source-link");
     await page.locator(".loc-link").first().click();
@@ -912,6 +912,30 @@ try {
     await has("history-list","没有找到匹配");
     check(await el("history-search").inputValue()==="demo","点击高亮搜索框后可直接输入并获得筛选反馈。");
   },quiet);
+
+  await run("T-09p","个人项目表单和工作目录只说明操作，保留草稿",async({f,page,load,click,manual,walk,el,check,snap})=>{
+    await load();
+    await click("btn-new-project");
+    await el("new-project-name").fill("offline-project-X9");
+    await el("new-project-directory").fill("/synthetic/scope-X9");
+    const count=f.count("projects");
+    await manual("btn-tour-project");
+    const targets=await walk("project",async data=>{
+      assert.doesNotMatch(await el("tour-copy").innerText(),/X9|synthetic/);
+      if (data.target==="project-create") {
+        await snap("confirm");
+        assert.equal(data.direct,"false");
+        const [l,t,r,b] = data.focus;
+        await page.mouse.click((l+r)/2,(t+b)/2);
+        assert.equal(await el("tour-layer").getAttribute("data-target"),"project-create");
+      }
+    });
+    assert.deepEqual(targets,["new-project-name","new-project-directory","project-create"]);
+    check(f.count("projects")===count && await el("new-project-dialog").isVisible() &&
+      await el("new-project-name").inputValue()==="offline-project-X9" &&
+      await el("new-project-directory").inputValue()==="/synthetic/scope-X9",
+      "引导没有创建项目、选择文件夹或改变项目草稿。");
+  },{...quiet,viewport:small});
 
   await run("T-09b","偏好保存失败与再次同步",async({f,load,step,click,hidden,waitQuiet,refresh,check,manual,snap})=>{
     f.failSave=true;

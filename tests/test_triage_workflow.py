@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"papercheck"))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from test_archive_integration import Client
 from test_trash_contract import apply, chosen, move, reviews, RESTORE, PURGE
 import test_workspace_intake as wire
@@ -49,17 +50,23 @@ def start(api, name, model):
     return Orchestrator(api.store,ResultService(api.store)).start_review("alpha",task["taskId"])
 
 def make_model():
-    return adapters.register_session_model("http://127.0.0.1:1/v1","example","")
+    return fixed.profile()
 
 def gateway(self, model, payload):
-    units=json.loads(payload["messages"][1]["content"])["units"]
+    packet = fixed.read_packet(payload)
+    if packet["targets"][0]["kind"] != "main":
+        return fixed.reply(packet)
     def ref(text):
-        return {"id":next(u['id'] for u in units if text in u["text"]),"quote":text}
-    return {"content":json.dumps({"findings":[
-        {"category":"报告遗漏","source":ref(METHOD),"reason":QUESTION},
-        {"category":"错字","source":ref("度度"),"reason":"连续两个度字，请核对。"},
-        {"category":"错字","source":{"id":"U20","quote":"不存在"},"reason":HIDDEN},
-    ]},ensure_ascii=False)}
+        return {"id":next(u["id"] for u in packet["units"] if text in u["text"]),"quote":text}
+    def candidate(category, text, reason):
+        source = ref(text)
+        return {"targetId":source["id"],"category":category,"source":source,"reason":reason,
+                "severity":"Warning","minTier":"standard","related":[]}
+    rows = [candidate("报告遗漏",METHOD,QUESTION),
+            candidate("错字","度度","连续两个度字，请核对。"),
+            candidate("引文","生理模型的应用",HIDDEN+" https://synthetic.invalid")]
+    return fixed.reply(packet, findings=rows, issues=[r["targetId"] for r in rows[1:]],
+                       uncertain=[rows[0]["targetId"]])
 
 @pytest.fixture
 def review(tmp_path, monkeypatch):
@@ -90,13 +97,13 @@ def download(api, route, body):
 def test_outcome_and_private_evidence(review):
     api,t=review
     view=details(api,t)
-    assert t["coverage"]["modelReview"]["status"]=="completed"
-    assert "模型复核受限" not in t.get("restrictedNote","")
+    assert t["coverage"]["modelReview"]["status"]=="partial"
+    assert t["coverage"]["fullReview"]["groups"]["main"]["confirmed"] == 1
     counts=view["reviewSummary"]
-    assert [counts[k] for k in ("submittedBatches","returnedBatches","attempts","failedBatches","skippedBatches")]==[1,1,1,0,0]
+    assert [counts[k] for k in ("submittedBatches","returnedBatches","attempts","failedBatches","skippedBatches")]==[2,2,2,0,0]
     assert [counts[k] for k in ("returned","admitted","pending","rejected")]==[3,1,1,1]
     assert counts["formalAI"]+counts["formalJoint"]+counts["formalLocal"]==view["findingsCount"]
-    assert not counts["legacy"] and counts["unitLabel"]=="章节"
+    assert not counts["legacy"] and counts["unitLabel"]=="项"
     for output in [t,view,api.send("/api/projects/alpha/history"),
                    api.send(f"/api/reviews/{t['taskId']}/progress?projectId=alpha")]:
         assert QUESTION not in str(output) and HIDDEN not in str(output)
@@ -104,7 +111,7 @@ def test_outcome_and_private_evidence(review):
     assert original["revision"]==0
     ref,=original["items"]
     assert ref["decision"]=="pending" and ref["reason"]==QUESTION
-    assert ref["checkCode"] in ("omission","professional_rule")
+    assert ref["checkCode"] == "uncertain"
     assert ref["source"]["positionText"] and ref["source"]["excerpt"]==METHOD
     query={**identity(t),"findingId":ref["id"],"locationId":ref["source"]["locationId"]}
     evidence=api.send(f"/api/reviews/{t['taskId']}/evidence?"+urlencode(query))
@@ -221,6 +228,10 @@ def test_history_summary_preserves_unknowns_without_reinventing_rejected_rows():
     assert summary["legacy"] and not summary["coverageLimited"]
     assert summary["returnedBatches"]==summary["submittedBatches"]==1
     assert summary["rejected"]==7 and [e["count"] for e in summary["exclusions"]]==[1,1,4,1]
+    assert [e["reason"] for e in summary["exclusions"]]==[
+        "表格引文未唯一定位到单元格，请核对对应列", "引文间未找到共同的对象、指标或表格关系",
+        "缺少应当列出的文内依据", "原文另有测量来源或共用说明"]
+    assert summary["exclusions"][2]["code"]=="omission"
     assert summary["returned"] is None and summary["pending"] is None and summary["admitted"] is None
     assert summary["formalAI"]==16 and summary["formalLocal"]==7 and summary["formalJoint"]==0
     assert summary["totalUnits"]==19 and summary["reviewedUnits"] is None
@@ -279,7 +290,7 @@ def test_first_failure_diagnosis_remains_after_reopening(tmp_path,monkeypatch,da
         history=api.send("/api/projects/alpha/history")["history"][0]
         for event in (progress,history):
             assert event["coverage"]["modelReview"]["diagnostic"]["code"]==code
-            assert event["reviewSummary"]["failedBatches"]==1 and event["reviewSummary"]["returnedBatches"]==0
+            assert event["reviewSummary"]["failedBatches"]==3 and event["reviewSummary"]["returnedBatches"]==0
             assert event["reviewSummary"]["coverageLimited"]
     finally:
         api.close()

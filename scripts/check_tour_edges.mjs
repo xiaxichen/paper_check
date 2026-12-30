@@ -20,8 +20,8 @@ const { chromium } = createRequire(import.meta.url)(playwright || (existsSync(ca
 const root = fileURLToPath(new URL("../",import.meta.url));
 const out = process.env.PAPERCHECK_QA_OUTPUT ? join(process.env.PAPERCHECK_QA_OUTPUT, "防误触") : home;
 const origin = "https://tour-edges.test";
-const assets = new Map(["index.html","app.js","styles.css","api.js","activity.js","models.js","skills.js",
-  "progress-view.js","review-tracker.js","onboarding.js","onboarding.css"].map(file =>
+const assets = new Map(["index.html","app.js","inspection.js","inspection.css","review-chat.js","diagnostics.js","styles.css","api.js","activity.js","models.js","skills.js",
+  "progress-view.js","review-tracker.js","onboarding.js","onboarding.css","review-terms.js","review-terms.css"].map(file =>
   [file,readFileSync(join(root,"papercheck/frontend",file))]));
 const digest = data => createHash("sha256").update(data).digest("hex");
 const browser = await chromium.launch({
@@ -304,7 +304,9 @@ try {
     record.loaded=await step();
     await page.locator("#tour-next").click();
     record.after=await step();
-    assert.deepEqual(record.after,{target:"history-row",index:"2 / 4",rows:1});
+    assert.equal(record.after.target,"history-row");
+    assert.equal(record.after.rows,1);
+    assert.match(record.after.index,/^2 \/ (?:[6-9]|1[0-9])$/);
     await page.keyboard.press("Escape");
     assert(await page.locator("#history-panel").isVisible());
     assert.equal(await page.evaluate(()=>document.activeElement.id),"btn-tour");

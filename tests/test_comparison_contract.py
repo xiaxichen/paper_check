@@ -37,12 +37,12 @@ def report(n, marker, *, finished=None, repeat=False):
     return word("临床试验报告", [*rows, "研究结论", "本报告仅用于验证审稿工具。"])
 
 
-def request(view, mains, members, *, key="compare", model="rules-only", support=False):
+def request(view, mains, members, *, key="compare", model="server-env", support=False):
     body = review(view, mains[0], request=key, model=model)
     body["plans"] = [{"main": name, "references": [SUPPORT] if support and name == MAIN[1] else []}
                      for name in mains]
     if members is not None:
-        body["comparison"] = {"members": list(members), "mode": "local"}
+        body["comparison"] = {"members": list(members), "mode": "ai"}
     return body
 
 
@@ -75,7 +75,7 @@ def finish(api, batch, *, archive=None):
                     and result["archive"]["status"] != "pending"):
                 assert result["status"] == "completed", result["limitations"]
                 assert result["archive"]["status"] == archive
-                assert result["resultId"] and result["modelCalls"] == 0
+                assert result["resultId"] and result["modelCalls"] >= result["confirmedSegments"] > 0
                 return saved, result
         sleep(.025)
     pytest.fail(f"逐稿或互查逾时：{[t['status'] for t in saved]}，{result}")
@@ -154,6 +154,8 @@ def test_invalid_selection_is_atomic_and_all_eleven_can_still_run_separately(api
     for selected in ([first, first], [first, SUPPORT], [first, "../报告.docx"]):
         api.reject(wire.SUBMIT, request(view, names, selected))
     invalid = request(view, names, names[:2])
+    invalid["comparison"]["mode"] = "local"
+    api.reject(wire.SUBMIT, invalid)
     invalid["comparison"]["mode"] = "remote"
     api.reject(wire.SUBMIT, invalid)
     for members in (names[:2], None):
@@ -178,7 +180,7 @@ def test_same_content_under_different_paths_cannot_create_an_independent_group(a
 
 
 @pytest.mark.parametrize("count", [2, 10])
-def test_local_only_selected_reports_keep_their_own_models_and_evidence(api, monkeypatch, count):
+def test_only_consented_reports_share_evidence_and_attachments_stay_private(api, monkeypatch, count):
     """QA-10、15、17、32。开关互查前后逐稿请求、私有标记和意见逐项核对。"""
     model, calls = fake_profile(api, monkeypatch)
     marks = dict(zip(MAIN[:2], MARKS[:2]))
@@ -203,13 +205,21 @@ def test_local_only_selected_reports_keep_their_own_models_and_evidence(api, mon
             assert group(api, cid)["status"] == "waiting"
         tasks, result = finish(api, batch, archive="unbound")
         seen = Counter()
+        combined = 0
         for payload in calls[start:]:
             raw = str(payload)
             assert FOREIGN not in raw
+            part = json.loads(payload["messages"][1]["content"])
             matches = [name for name, mark in marks.items() if mark in raw]
-            assert len(matches) == 1
-            assert (PRIVATE in raw) == (matches[0] == MAIN[1])
+            if part.get("task")=="compare_reports":
+                assert members and PRIVATE not in raw and set(matches)==set(chosen)
+                combined+=1
+                continue
+            assert len(matches) <= 1
+            if PRIVATE in raw and matches:
+                assert matches==[MAIN[1]]
             seen.update(matches)
+        assert combined == int(bool(members))
         assert set(seen) == set(marks)
         # 保留逐稿的全部意见内容，忽略每次新建任务时生成的编号。
         findings = {t["materials"]["main"]: [
@@ -221,7 +231,7 @@ def test_local_only_selected_reports_keep_their_own_models_and_evidence(api, mon
     assert all(not t.get("comparisonId") for t in old)
     seen, findings, tasks, result = run("with-comparison", chosen)
     assert seen == baseline and findings == original
-    assert original[MAIN[1]]  # 专属附件与乙稿冲突，逐稿清单始终保留。
+    assert not any(original.values())  # Each single-report task received a clear model response.
     n_calls = len(calls)
     cid = result["comparisonId"]
     selected = {t["taskId"]: t["documentVersion"] for t in tasks if t["materials"]["main"] in chosen}
@@ -279,6 +289,17 @@ def test_local_only_selected_reports_keep_their_own_models_and_evidence(api, mon
     assert not fallback["found"] and fallback["reason"] and FOREIGN not in str(fallback)
     assert fallback["reviewExcerpt"] == proofs[1]["reviewExcerpt"]
     assert api.send(evidence(result, finding, 0)) == proofs[0]
+    # The sealed result stays identical. The newly derived context must
+    # disappear only for the member whose snapshot no longer checks out.
+    current = group(api, cid)
+    old_context = result["contexts"][finding["id"]]
+    new_context = current["contexts"][finding["id"]]
+    assert old_context[1]["found"] and not new_context[1]["found"]
+    assert new_context[1]["note"] and not any(new_context[1][k] for k in ("before","focus","after"))
+    assert old_context[:1] + old_context[2:] == new_context[:1] + new_context[2:]
+    assert FOREIGN not in str(current) and PRIVATE not in str(current)
+    assert current == {**result, "contexts":current["contexts"]} and len(calls) == n_calls
+    snapshot.write_bytes((api.root / "原快照.docx").read_bytes())
     assert group(api, cid) == result and len(calls) == n_calls
 
 

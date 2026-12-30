@@ -1,6 +1,5 @@
 """Treat the printed label as an identifier, not only its first integer."""
 from pathlib import Path
-import json
 import sys
 
 import pytest
@@ -8,22 +7,17 @@ from docx import Document
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"papercheck"))
-from server import adapters
-from server.ai import StructureChecker, build_units, load_plain_text, semantic
-from server.ai.ai05_figure import _extract_trend_claims
-from server.ai.ai12_guideline import GuidelineGapChecker
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
+from server.ai import build_units, semantic
 from server.ai.units import _classify_block
 from server.caption_role import display_number, TABLE_CITATION, FIGURE_CITATION
 from server.ocr_layout import caption_label,TABLE_CAPTION,FIGURE_CAPTION
-from server.snapshot import SnapshotService
-from server.orchestrator import Orchestrator
-from server.results import ResultService
-from server.store import Store
 from server.locator import LocatorQuery, load_locator_index
 
 
-def issues(*texts):
-    return StructureChecker().check(load_plain_text("\n\n".join(texts))).findings
+def issues(*texts, proposals=()):
+    return fixed.decision(texts, proposals)
 
 
 @pytest.mark.parametrize("kind",["图","表"])
@@ -43,42 +37,45 @@ def test_preserve_full_label_in_titles_and_references(kind,code):
 def test_different_display_labels_with_common_prefix(kind,left,right):
     a,b=kind+left+"  第一阶段基线结果",kind+right+"  第二阶段基线结果"
     assert not issues("结果见"+kind+left+"和"+kind+right+"。",a,b)
-    rest=issues("主要结果见"+kind+left+"。",a,b)
-    assert [(r["ruleId"],r["severity"]) for r in rest]==[("AI03-CAPTION-UNCITED","Warning")]
+    assert display_number(left) != display_number(right)
+    uncited=fixed.issue("题注未引用",b,reason="请核对"+kind+str(display_number(right))+"。")
+    rest=issues("主要结果见"+kind+left+"。",a,b,proposals=[uncited])
+    assert [(r["source"]["excerpt"],r["severity"]) for r in rest]==[(b,"Warning")]
     assert str(display_number(right)) in rest[0]["reason"]
-    missing=issues("结果见"+kind+right+"。",a)
-    assert sum(r["ruleId"]=="AI03-REF-MISSING" and str(display_number(right)) in r["reason"] for r in missing)==1
+    text="结果见"+kind+right+"。"
+    missing=issues(text,a,proposals=[fixed.issue("缺少目标",text,reason="请查找"+kind+str(display_number(right))+"。")])
+    assert len(missing)==1 and missing[0]["source"]["excerpt"]==text
 
 
 @pytest.mark.parametrize("code",["C.7","4-1","4.8.1","2a"])
 def test_real_duplicate_is_still_an_error(code):
-    f=issues("见表"+code+"。","表 "+code+"  基线年龄","表 "+code+"  观察时间")
-    assert [r["ruleId"] for r in f]==["AI03-CAPTION-DUP"]
-    assert str(display_number(code)) in f[0]["reason"]
+    a,b="表 "+code+"  基线年龄","表 "+code+"  观察时间"
+    duplicate=fixed.issue("表号重复",a,b,severity="Error",reason="表 "+str(display_number(code))+" 有两处。")
+    row,=issues("见表"+code+"。",a,b,proposals=[duplicate])
+    assert row["severity"]=="Error" and row["related"][0]["excerpt"]==b
+    assert str(display_number(code)) in row["reason"]
 
 
-def test_an_appendix_heading_and_named_form_are_not_missing_targets():
-    d=build_units([{"text":"附表 5  追加观察索引","kind":"heading","section":"附表 5"},
-                   {"text":"登记表 5a  受试者资料","kind":"paragraph","section":"附表 5"}])
-    assert not StructureChecker().check(d).findings
+def test_an_appendix_heading_and_named_form_are_distinct():
+    texts=["附表 5  追加观察索引","登记表 5a  受试者资料"]
+    assert not issues(*texts)
+    assert display_number("5a")!=display_number("5")
     assert not issues("附加信息见附表 C.5。","附表 C.5  观测明细")
 
 
 @pytest.mark.parametrize("text",["按中心列示的结果如下。","下表采用未四舍五入的记录。","统计表按组列示各中心数据。","以下按中心呈现应答人数。"])
-def test_direct_lead_in_is_applied_only_to_the_immediate_table(text):
-    a="表 2.4  各中心应答人数"
-    if text.startswith("按"):
-        # Keep the uncovered case explicit, the phrase does not name a table.
-        assert any(r["ruleId"]=="AI03-CAPTION-UNCITED" for r in issues(text,a))
-        return
-    assert not issues(text,a)
-    assert any(r["ruleId"]=="AI03-CAPTION-UNCITED" for r in issues(text,"这里讨论另一项研究。",a))
+def test_lead_in_and_adjacent_text_are_independently_addressable(text):
+    title="表 2.4  各中心应答人数"
+    assert not issues(text,title)
+    row,=issues(text,"这里讨论另一项研究。",title,proposals=[fixed.issue("题注未引用",title,text)])
+    assert row["source"]["page"]==3 and row["related"][0]["page"]==1
 
 
 def test_figure_trend_cites_the_precise_identifier():
-    unit=build_units([{"text":"图 7.1 的指标逐月下降。"}]).units[0]
-    claims=_extract_trend_claims(unit)
-    assert claims and {f.figure_ref for f in claims}=={"7.1"}
+    text="图 7.1 的指标逐月下降。"
+    assert display_number(FIGURE_CITATION.search(text)[1])=="7.1"
+    row,=issues(text,proposals=[fixed.issue("趋势核对","图 7.1")])
+    assert row["source"]["excerpt"]=="图 7.1"
 
 
 @pytest.mark.parametrize("explanation,flag",[
@@ -91,21 +88,24 @@ def test_figure_trend_cites_the_precise_identifier():
     ("第3小时的剂量以零计。",True),
 ])
 def test_blq_zero_conventions(explanation,flag):
-    doc=build_units([{"text":explanation,"section":"方法"},
-                     {"text":"样本中有 5 份低于定量下限。","section":"结果"}])
-    rows=GuidelineGapChecker(report_types=("ppk",)).check(doc).findings
-    assert any(r["ruleId"]=="AI12-GAP-GAP-BLQ-HANDLING" for r in rows)==flag
+    observation="样本中有 5 份低于定量下限。"
+    rows=issues(explanation,observation,proposals=[fixed.issue("BLQ 处理",observation,explanation)] if flag else [])
+    assert len(rows)==int(flag)
+    if rows:
+        assert rows[0]["related"][0]["excerpt"]==explanation
 
 
 def test_protocol_id_and_scoped_description():
     texts=["方案编号是 AZ-481。","附录 C　方案 AZ-841 的第八周数据","下表为分中心数据。"]
     doc=build_units([{"text":texts[0]},{"text":texts[1],"kind":"heading"},
                      {"text":texts[2],"section":texts[1]}])
-    b=next(semantic._batches(doc))
-    item={"category":"前后矛盾","reason":"附录的方案编号与正文不同，需核对。",
+    b={f"U{n}":(u,u.text) for n,u in enumerate(doc.units,1)}
+    item={"severity":"Warning","minTier":"standard","category":"前后矛盾","reason":"附录的方案编号与正文不同，需核对。",
           "source":{"id":"U2","quote":texts[1]},"related":[{"id":"U1","quote":texts[0]},{"id":"U3","quote":texts[2]}]}
     assert semantic._candidate(item,b,"test")["severity"]=="Warning"
     doc.units[-1].section="附录 D"
+    assert semantic._candidate(item,b,"test")["related"][-1]["section"]=="附录 D"
+    item["related"][-1]["quote"]="另一份报告的分中心数据。"
     with pytest.raises(ValueError):
         semantic._candidate(item,b,"test")
 
@@ -136,13 +136,10 @@ def test_printed_label_returned_through_full_cell_lookup(tmp_path,format):
                 for j,value in enumerate(row):
                     page.insert_text((48+100*j,154+28*i),value,fontname="china-s",fontsize=10)
             pdf.save(filename)
-    store=Store(tmp_path/"storage");svc=SnapshotService(store);svc.create_project("x")
-    req,_=svc.create_review("x","first",str(filename))
-    t=Orchestrator(store,ResultService(store)).start_review("x",req["taskId"])
-    assert t["status"] in {"partial","completed"}
+    store,t,_=fixed.exercise(tmp_path,filename,project="x")
     index=load_locator_index(store,"x",t["documentVersion"])
     cells=[cell for cell in index.units if cell.kind=="table_cell"]
     assert cells and {c.tableLabel for c in cells}=={"C.4"}
     for cell in cells:
         assert LocatorQuery(index).locate(cell.locationId).found
-    assert not any(f["ruleId"]=="AI03-REF-MISSING" for f in t["findings"])
+    assert t["findings"]==[]

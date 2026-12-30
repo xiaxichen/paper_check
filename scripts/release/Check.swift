@@ -96,9 +96,10 @@ private final class Check: NSObject, NSApplicationDelegate {
         window.contentView = view
         guard !window.isVisible, !view.configuration.websiteDataStore.isPersistent else { finish("WebKit session") }
         page.load(session: service.session)
+        let initialModelState = phase == "reopen" ? "已保存，待选用" : "未配置"
         await expect("home", """
           $('service-state').textContent.includes('已连接') && $('settings-overlay').hidden &&
-          $('model-state-text').textContent.includes('未配置') && !state.modelConfigId &&
+          $('model-state-text').textContent.includes('\(initialModelState)') && !state.modelConfigId &&
           !document.getElementById('cfg-mode')
           """)
         // An offscreen WKWebView stays hidden forever. The first visit must
@@ -245,7 +246,7 @@ private final class Check: NSObject, NSApplicationDelegate {
         if phase == "reopen" {
             await expect("no session restored", """
               !document.querySelector('#model-list [data-session]') &&
-              $('model-state-text').textContent.includes('未配置') && !state.modelConfigId
+              $('model-state-text').textContent.includes('已保存，待选用') && !state.modelConfigId
               """)
             print("PASS  two saved profiles visible offline after reinstall, temporary entries gone and no implicit activation")
         }
@@ -364,7 +365,7 @@ private final class Check: NSObject, NSApplicationDelegate {
             tier: state.currentTier, rows: [...document.querySelectorAll('#findings-body tr')].map(tr =>
               [...tr.cells].map(td => {
                 let copy = td.cloneNode(true);
-                copy.querySelectorAll('.source-kind').forEach(n => n.remove());
+                copy.querySelectorAll('.source-kind,.inspect-open').forEach(n => n.remove());
                 return copy.textContent.trim();
               }))})
           """

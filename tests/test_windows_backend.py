@@ -27,6 +27,7 @@ from server.models import ApiError, ErrorCode
 from server.orchestrator import Orchestrator
 from server.snapshot import SnapshotService
 from server.store import Store, atomic_write_json
+from chat_review_fixture import case_profile
 
 
 def document(kind):
@@ -122,7 +123,7 @@ class FileTests(Isolated):
                            "X-Papercheck-Project": "Test", "X-Papercheck-Request": "upload-" + kind}
                 for expected in (True, False):
                     record, created = browser.accept_upload(
-                        SimpleNamespace(headers=headers, rfile=BytesIO(raw)), self.service, "rules-only", Lock())
+                        SimpleNamespace(headers=headers, rfile=BytesIO(raw)), self.service, case_profile(self), Lock())
                     self.assertEqual(created, expected)
                     self.assertEqual(record["originalName"], name)
                     self.assertEqual(Path(record["snapshotPath"]).read_bytes(), raw)
@@ -131,7 +132,7 @@ class FileTests(Isolated):
             for name in ("CON.pdf", "stream:secret.pdf", "bad%FF.docx", "../a.pdf"):
                 with self.assertRaises(ApiError):
                     browser.accept_upload(SimpleNamespace(headers={**headers, "X-Papercheck-Name": name},
-                                                           rfile=BytesIO(raw)), self.service, "rules-only", Lock())
+                                                           rfile=BytesIO(raw)), self.service, case_profile(self), Lock())
         self.assertEqual(len(self.service.get_doc_history("Test")), 2)
 
     def test_readonly_punctuation_long_path_and_rollback(self):
@@ -146,10 +147,10 @@ class FileTests(Isolated):
         self.assertGreater(len(str(source)), 260)
         with patch.object(self.data, "save_tasks", side_effect=OSError(errno.ENOSPC, "full")):
             with self.assertRaisesRegex(ApiError, "空间不足"):
-                self.service.create_review("Test", "retry", str(source))
+                self.service.create_review("Test", "retry", str(source), case_profile(self))
         self.assertEqual(list(self.data.snapshots_dir("Test").iterdir()), [])
         self.assertEqual(self.data.load_tasks("Test"), [])
-        record, _ = self.service.create_review("Test", "retry", str(source))
+        record, _ = self.service.create_review("Test", "retry", str(source), case_profile(self))
         copy = Path(record["snapshotPath"])
         self.assertEqual(copy.read_bytes(), source.read_bytes())
         self.assertFalse(copy.stat().st_mode & stat.S_IWRITE)
@@ -163,7 +164,7 @@ class FileTests(Isolated):
         for problem, word in [(busy, "占用"), (PermissionError("sensitive path"), "权限")]:
             with patch.object(snapshot, "reading", side_effect=problem), \
                     self.assertRaisesRegex(ApiError, word) as ctx:
-                self.service.create_review("Test", "read", str(self.original))
+                self.service.create_review("Test", "read", str(self.original), case_profile(self))
             self.assertNotIn("sensitive", str(ctx.exception))
         self.assertEqual(self.data.load_tasks("Test"), [])
 
@@ -174,7 +175,7 @@ class FileTests(Isolated):
             with self.assertRaises(ApiError):
                 self.data.load_tasks("TEST")
             self.assertEqual(list(self.data.load_registry()), ["Test"])
-        record, _ = self.service.create_review("Test", "first", str(self.original))
+        record, _ = self.service.create_review("Test", "first", str(self.original), case_profile(self))
         target = self.data.results_dir("Test") / "fixed.json"
         original = b"previous result"
         target.write_bytes(original)
@@ -206,7 +207,7 @@ class FileTests(Isolated):
             self.assertTrue(path.exists())
 
     def test_interrupted_checkpoint_restores_ownership(self):
-        task, _ = self.service.create_review("Test", "resume", str(self.original))
+        task, _ = self.service.create_review("Test", "resume", str(self.original), case_profile(self))
         self.service.record_doc_history(task)
         task.update(status="indexing", sequence=3)
         self.data.replace_task("Test", task)
@@ -222,8 +223,8 @@ class FileTests(Isolated):
         self.assertFalse(marker.exists())
 
     def test_reopen_repairs_only_missing_history_after_task_commit(self):
-        first, _ = self.service.create_review("Test", "index-crash", str(self.original))
-        later, _ = self.service.create_review("Test", "later", str(self.original))
+        first, _ = self.service.create_review("Test", "index-crash", str(self.original), case_profile(self))
+        later, _ = self.service.create_review("Test", "later", str(self.original), case_profile(self))
         self.service.record_doc_history(later)
         original = self.data.tasks_path("Test").read_bytes()
         snapshots = set(self.data.snapshots_dir("Test").iterdir())

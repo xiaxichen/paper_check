@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from . import __version__
-from . import workspace
+from . import diagnostic_log as diag, workspace
 from .material_batches import MaterialBatches, ReportQueue
 
 from .adapters import LocalModelGateway
@@ -49,7 +49,7 @@ _REQUEST_LOCK = threading.Lock()
 # 编排器锁（防止同一任务并发执行）
 _ORCHESTRATE_LOCK = threading.Lock()
 _ROUND_OPTIONS = {"projectId", "requestId", "modelConfigId", "modelCallLimit", "pdfVision"}
-_MODEL_OPTIONS = {"modelConfigId", "sourceModelConfigId", "model", "endpoint", "apiKey", "remember", "verify"}
+_MODEL_OPTIONS = {"modelConfigId", "sourceModelConfigId", "model", "endpoint", "apiKey", "remember", "verify", "thinking"}
 
 
 class WindowsHTTPServer(ThreadingHTTPServer):
@@ -66,12 +66,12 @@ class WindowsHTTPServer(ThreadingHTTPServer):
         print("[papercheck] HTTP request failed", file=sys.stderr)
 
 
-def _read_body(handler: BaseHTTPRequestHandler, allowed: set[str] | None = None) -> dict:
+def _read_body(handler: BaseHTTPRequestHandler, allowed: set[str] | None = None, *, max_bytes=1024 * 1024) -> dict:
     try:
         length = int(handler.headers.get("Content-Length") or 0)
     except ValueError:
         raise ApiError(ErrorCode.INVALID_JSON, "请求长度无效。")
-    if length < 0 or length > 1024 * 1024:
+    if length < 0 or length > max_bytes:
         raise ApiError(ErrorCode.INVALID_REQUEST, "请求长度超出限制。")
     if length == 0:
         return {}
@@ -96,8 +96,10 @@ def make_handler(
     result_service: ResultService | None = None,
     *,
     desktop_session: str | None = None,
+    diagnostics: diag.DiagnosticLog | None = None,
 ):
     models = SavedModels(service.store)
+    journal = diagnostics or diag.DiagnosticLog(service.store.root, mode="desktop" if desktop_session else "standalone")
     session_lock = threading.Lock()
     pending = 0
     closing = False
@@ -115,13 +117,23 @@ def make_handler(
     report_queue = ReportQueue(service, activity, orchestrator, _ORCHESTRATE_LOCK)
     from .trash import TrashService
     trash = TrashService(service, batches, activity, report_queue)
+    from .review_chat import ChatService, FIELDS as CHAT_FIELDS
+    chat = ChatService(service.store, activity.lock)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "papercheck/" + __version__
+        _operation = None
 
         def log_request(self, code="-", size="-"):
             # 查询参数含任务标识，日志仅留方法和响应状态。
+            if self._operation is not None and isinstance(code, int):
+                self._operation["localStatus"] = int(code)
             sys.stderr.write(f"[papercheck] {self.command} {code}\n")
+
+        def end_headers(self):
+            if self._operation is not None:
+                self.send_header("X-Papercheck-Trace", self._operation["traceId"])
+            super().end_headers()
 
         def log_error(self, *args):
             sys.stderr.write("[papercheck] HTTP 请求异常\n")
@@ -168,6 +180,13 @@ def make_handler(
                 self.end_headers()
 
         def _send(self, status: int, payload: dict) -> None:
+            if self._operation is not None and isinstance(payload,dict):
+                if status >= 400:
+                    self._operation["code"] = (payload.get("error") or {}).get("code")
+                if payload.get("taskId"):
+                    self._operation["taskRef"] = diag.ref(payload["taskId"])
+                if payload.get("modelConfigId"):
+                    self._operation["profileRef"] = diag.ref(payload["modelConfigId"])
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -238,11 +257,13 @@ def make_handler(
         def _check_config(model_id):
             if not isinstance(model_id, str):
                 raise ApiError(ErrorCode.INVALID_REQUEST, "模型配置标识无效。")
-            if model_id not in ("", "rules-only", "server-env") and not model_id.startswith("session-"):
-                raise ApiError(ErrorCode.INVALID_REQUEST, "请选择有效的模型配置或仅本地规则检查。")
+            if model_id != "server-env" and not model_id.startswith("session-"):
+                raise ApiError(ErrorCode.INVALID_REQUEST, "请先在模型设置中验证并选用一个 AI 模型。未发送审查资料。")
             if model_id == "server-env" or model_id.startswith("session-"):
-                if not LocalModelGateway().describe_capability(model_id).get("configured"):
-                    raise ApiError(ErrorCode.INVALID_REQUEST, "模型配置不可用或已过期，请重新配置。")
+                with diag.step("profile.check",profileRef=diag.ref(model_id)) as info:
+                    if not LocalModelGateway().describe_capability(model_id).get("configured"):
+                        info["code"] = "profile_expired"
+                        raise ApiError(ErrorCode.INVALID_REQUEST, "模型配置不可用或已过期，请重新选用。")
 
         def _download(self, task_id: str):
             body = _read_body(self)
@@ -269,7 +290,26 @@ def make_handler(
             self.end_headers()
             self.wfile.write(payload)
 
-        def _route(self, method: str, parsed: urlparse) -> None:
+        def _route(self, method: str, parsed: urlparse, *, busy=False) -> None:
+            action = diag.request_action(method, parsed.path)
+            quiet = (method == "GET" and action in {"health", "review.activity", "review.progress"} or
+                     method == "POST" and action in {"chat.events", "chat.list"})
+            # Office previews are strictly read-only, even on rejected input.
+            # Reading the journal itself should not mask the last failure.
+            if not busy and (action == "office.preview" or
+                             (method == "GET" and parsed.path.rstrip("/") == "/api/diagnostics")):
+                return self._dispatch(method, parsed)
+            with journal.operation(action,method=method,quiet=quiet) as op:
+                self._operation = op
+                try:
+                    if busy:
+                        self._send(409, {"error": {"code": "desktop_busy", "message": "工作台仍在处理请求，请稍后重试。"}})
+                    else:
+                        self._dispatch(method, parsed)
+                finally:
+                    self._operation = None
+
+        def _dispatch(self, method: str, parsed: urlparse) -> None:
             path = parsed.path.rstrip("/")
             query = parse_qs(parsed.query)
             try:
@@ -282,9 +322,45 @@ def make_handler(
                 if method == "GET" and path == "/api/health":
                     self._send(200, {"status": "ok", "version": __version__})
 
+                elif method == "GET" and path == "/api/diagnostics":
+                    filters = parse_qs(parsed.query, keep_blank_values=True)
+                    ids = filters.get("traceId", [])
+                    if filters and (set(filters) != {"traceId"} or len(ids) != 1 or
+                                    not re.fullmatch(r"[0-9a-f]{16}", ids[0])):
+                        raise ApiError(ErrorCode.INVALID_REQUEST,"诊断编号格式无效。")
+                    self._send(200, journal.recent(ids[0],limit=2000) if ids else journal.recent())
+
                 elif method == "GET" and path == "/api/review-skills":
                     from .ai.review_skills import catalog
                     self._send(200, catalog())
+
+                elif method == "POST" and path in {"/api/chat/" + name for name in CHAT_FIELDS}:
+                    action = path.rsplit("/", 1)[1]
+                    self._send(200, chat.handle(action, _read_body(self, CHAT_FIELDS[action])))
+
+                elif method == "POST" and path == "/api/review-terms/preview":
+                    from .review_terms import preview_import
+                    self._send(200, preview_import(service.store, _read_body(self, max_bytes=7 * 1024 * 1024)))
+
+                elif method == "POST" and path == "/api/review-terms/template":
+                    from .review_terms import term_template
+                    self._send(200, term_template(_read_body(self, {"format"}).get("format")))
+
+                elif path == "/api/review-terms" and method in ("GET", "POST"):
+                    from .review_terms import load_terms, save_terms
+                    if method == "GET":
+                        fields = parse_qs(parsed.query, keep_blank_values=True)
+                        if (not fields.keys() <= {"scope", "projectId"} or "scope" not in fields
+                                or any(len(values) != 1 for values in fields.values())):
+                            raise ApiError(ErrorCode.INVALID_REQUEST, "词表查询参数无效。")
+                        with _REQUEST_LOCK:
+                            value = load_terms(service.store, fields.get("projectId", [""])[0], fields["scope"][0])
+                    else:
+                        body = _read_body(self, {"scope","projectId","terms","revision"})
+                        with _REQUEST_LOCK:
+                            value = save_terms(service.store, body.get("projectId",""), body.get("scope"),
+                                               body.get("terms"), body.get("revision"))
+                    self._send(200, value)
 
                 elif method == "POST" and path in ("/api/triage/list", "/api/triage/decide", "/api/triage/download"):
                     from .triage import FIELDS, handle
@@ -321,6 +397,11 @@ def make_handler(
 
                 elif method == "POST" and path == "/api/materials/preview":
                     self._send(200, batches.preview(self))
+
+                elif method == "POST" and path == "/api/materials/suggest":
+                    body = _read_body(self, {"projectId","previewId","fingerprint","included","roles",
+                                             "modelConfigId","confirmed"})
+                    self._send(200, batches.suggest(body))
 
                 elif method == "POST" and path == "/api/materials/release":
                     self._send(200, batches.release(_read_body(self,{"previewId"}).get("previewId")))
@@ -380,6 +461,8 @@ def make_handler(
                 elif method == "POST" and re.fullmatch(r"/api/comparisons/[^/]+/(?:archive|pause|resume|download)",path):
                     cid,action = path.split("/")[3:]
                     fields = {"projectId"}
+                    if action=="resume":
+                        fields.add("modelConfigId")
                     if action in ("archive","download"):
                         fields.add("resultId")
                     if action=="download":
@@ -394,7 +477,8 @@ def make_handler(
                             response = report_queue.comparisons.command(body.get("projectId"),cid,action,body.get("resultId"))
                         self._send(200,response)
                     else:
-                        self._send(200,report_queue.comparisons.command(body.get("projectId"),cid,action,body.get("resultId")))
+                        self._send(200,report_queue.comparisons.command(body.get("projectId"),cid,action,
+                                                                      body.get("resultId"),model_id=body.get("modelConfigId")))
 
                 elif method == "POST" and path == "/api/reviews/materials":
                     body = _read_body(self, {"previewId","fingerprint","projectId","requestId","modelConfigId","plans","comparison"})
@@ -427,7 +511,7 @@ def make_handler(
                     projects = service.store.list_projects()
                     count=sum("_trash" in entry for entry in service.store.load_registry().values())
                     self._send(200, {"projects": [workspace.describe(service.store,p) for p in projects],
-                                     "trashedProjectCount":count})
+                                     "trashedProjectCount":count,"hasSavedModels":models.has_saved()})
 
                 elif method == "GET" and path.startswith("/api/projects/"):
                     parts = path.split("/")
@@ -554,8 +638,22 @@ def make_handler(
                             body.get("modelCallLimit", 24), pdf_vision=body.get("pdfVision", False),
                         )
                     self._send(201 if created else 200, record)
+                elif method == "POST" and path in ("/api/reviews/scope", "/api/reviews/authorize"):
+                    from .review_scope import scope
+                    body = _read_body(self, {"projectId", "taskId", "includeHidden", "fingerprint","modelConfigId"})
+                    with _REQUEST_LOCK:
+                        response = scope(service, body, authorize=path.endswith("/authorize"))
+                    self._send(200, response)
+                elif method == "POST" and path == "/api/reviews/coverage":
+                    from .review_scope import disposition
+                    body = _read_body(self, {"projectId", "taskId", "documentVersion", "resultId",
+                                             "ids", "action", "modelConfigId",
+                                             "manualRevision", "decision", "mainId"})
+                    with _REQUEST_LOCK:
+                        response = disposition(service, body)
+                    self._send(200, response)
                 elif method == "POST" and path == "/api/reviews/start":
-                    body = _read_body(self, {"projectId", "taskId"})
+                    body = _read_body(self, {"projectId", "taskId","modelConfigId"})
                     project_id = body.get("projectId", "")
                     task_id = body.get("taskId", "")
                     if not project_id or not task_id:
@@ -563,7 +661,7 @@ def make_handler(
                             ErrorCode.INVALID_REQUEST,
                             "缺少 projectId 或 taskId",
                         )
-                    result = report_queue.invoke(project_id,task_id)
+                    result = report_queue.invoke(project_id,task_id,model_id=body.get("modelConfigId"))
                     self._send(200, result)
 
                 elif method == "POST" and path == "/api/reviews/interrupt":
@@ -649,11 +747,17 @@ def make_handler(
                     raise ApiError(ErrorCode.NOT_FOUND, f"未知路径：{path}", 404)
 
             except ApiError as exc:
+                if self._operation is not None:
+                    self._operation.update(diag.failure(exc))
                 self._send(exc.http_status, {"error": exc.to_dict()})
             except OSError as exc:
+                if self._operation is not None:
+                    self._operation.update(diag.failure(exc))
                 error = storage_error(exc)
                 self._send(error.http_status, {"error": error.to_dict()})
-            except Exception:
+            except Exception as exc:
+                if self._operation is not None:
+                    self._operation.update(diag.failure(exc))
                 self._send(500, {"error": {"code": ErrorCode.INTERNAL_ERROR,
                                           "message": "服务内部错误"}})
 
@@ -675,14 +779,14 @@ def make_handler(
             # Count commands before reading uploads. No new submission may
             # slip between the idle check and shutdown acknowledgement.
             with session_lock:
-                busy = closing or (shutdown and (pending or activity.list(native=True)["active"] or report_queue.comparisons.busy()))
+                busy = closing or (shutdown and (pending or activity.list(native=True)["active"] or report_queue.comparisons.busy() or chat.busy()))
                 if not busy:
                     if shutdown:
                         closing = True
                     else:
                         pending += 1
             if busy:
-                self._send(409, {"error": {"code": "desktop_busy", "message": "工作台仍在处理请求，请稍后重试。"}})
+                self._route("POST",parsed,busy=True)
             elif shutdown:
                 try:
                     self._send(202, {"accepted": True})
@@ -764,6 +868,10 @@ def main(argv: list[str] | None = None) -> int:
 
 def _serve(args, session):
     store = Store(args.root)
+    mode = "standalone"
+    if session:
+        mode = "workspace" if store.root == Path(__file__).resolve().parents[1] / "data-user" else "desktop"
+    log = diag.DiagnosticLog(store.root,mode=mode)
     service = SnapshotService(store)
     result_service = ResultService(store)
     orchestrator = Orchestrator(store, result_service=result_service)
@@ -773,10 +881,12 @@ def _serve(args, session):
         frontend_dir = None
     try:
         server_type = WindowsHTTPServer if WINDOWS else ThreadingHTTPServer
-        server = server_type(
-            (args.host, args.port),
-            make_handler(service, orchestrator, frontend_dir, result_service, desktop_session=session),
-        )
+        with log.operation("service.start"):
+            server = server_type(
+                (args.host, args.port),
+                make_handler(service, orchestrator, frontend_dir, result_service, desktop_session=session,
+                             diagnostics=log),
+            )
     except OSError as exc:
         print("[papercheck] loopback bind failed" if WINDOWS else
               f"无法启动本机服务（端口 {args.port}）。请检查已有工作台或改用其他端口。{exc}", file=sys.stderr)
@@ -792,8 +902,9 @@ def _serve(args, session):
     except KeyboardInterrupt:
         pass
     finally:
-        server.server_close()
-        server.RequestHandlerClass.material_batches.close()
+        with log.operation("service.stop"):
+            server.server_close()
+            server.RequestHandlerClass.material_batches.close()
     return 0
 
 

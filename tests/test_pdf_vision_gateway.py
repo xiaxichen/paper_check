@@ -172,7 +172,8 @@ def test_connection_check_never_sends_a_page_or_activates_test_only(settings, mo
     for probe in actions[1::2]:
         body = json.loads(probe.kwargs["body"])
         assert body["messages"] == [{"role": "user", "content": "Reply OK."}]
-        assert body["thinking"] == {"type": "disabled"} and not body.get("tools")
+        assert body["thinking"] == {"type": "enabled"} and not body.get("tools")
+        assert "reasoning_effort" not in body
 
 
 def test_stale_saved_hint_does_not_authorize_custom_routes(settings, provider):
@@ -190,11 +191,12 @@ def test_stale_saved_hint_does_not_authorize_custom_routes(settings, provider):
 
 
 @pytest.mark.parametrize("thinking", [True, False])
-def test_inline_png_order_enabled_and_disabled_thinking(flash, png, provider, thinking):
-    gateway = LocalModelGateway()
+def test_inline_png_order_enabled_and_disabled_thinking(settings, png, provider, thinking):
+    flash = settings.configure({**FLASH, "thinking": thinking})["modelConfigId"]
+    gateway = LocalModelGateway(adapters.model_task_fields(flash, pdf_vision=True))
     payload = envelope()
     pictures = [png, raster_png(), png] if thinking else [png]
-    response = gateway.complete_pdf(flash, payload, pictures, thinking=thinking)
+    response = gateway.complete_pdf(flash, payload, pictures)
     assert response == {"content": '{"findings":[]}'}
     assert payload == envelope()
     provider.assert_called_once_with("api.deepseek.com", None, timeout=adapters._PDF_TIMEOUT_SECONDS)
@@ -206,8 +208,9 @@ def test_inline_png_order_enabled_and_disabled_thinking(flash, png, provider, th
     assert request["response_format"] == {"type": "json_object"}
     assert request["thinking"] == {"type": "enabled" if thinking else "disabled"}
     assert request["max_tokens"] >= 8192
+    assert "reasoning_effort" not in request
     if thinking:
-        assert request["reasoning_effort"] == "high" and "temperature" not in request
+        assert "temperature" not in request
     else:
         assert "reasoning_effort" not in request and request["temperature"] == 0
     assert "tools" not in request and SECRET not in repr(request)
@@ -226,8 +229,9 @@ def test_inline_png_order_enabled_and_disabled_thinking(flash, png, provider, th
 
     gateway.complete(flash, payload)
     plain = json.loads(provider.return_value.request.call_args.kwargs["body"])
-    assert plain["messages"] == payload["messages"] and plain["thinking"] == {"type": "disabled"}
-    assert plain["max_tokens"] == 4096 and "image_url" not in repr(plain)
+    assert plain["messages"] == payload["messages"] and plain["thinking"] == request["thinking"]
+    assert "reasoning_effort" not in plain
+    assert plain["max_tokens"] == 8192 and "image_url" not in repr(plain)
     broker = LocalToolPermissionBroker()
     assert broker.permission_snapshot("one")["inferenceFields"] == ["units", "context"]
     permission = broker.permission_snapshot("two", pdf_vision=True)
@@ -548,7 +552,7 @@ def test_resume_preserves_original_grant_and_rechecks_live_binding(
 def test_http_persisted_review_page_json_and_png_with_verified_identities(
     request_local, tmp_path, provider, monkeypatch
 ):
-    """Exercise the full two-pass path. Only the model's HTTPS transport is replaced."""
+    """Exercise page transcription, per-target review and synthesis. Mock only HTTPS."""
     send = request_local
     columns = ["Group", "Count"]
     rows = [["Control", "12"], ["Test", "16"]]
@@ -568,6 +572,24 @@ def test_http_persisted_review_page_json_and_png_with_verified_identities(
     model = send("/api/model/session", FLASH, expect=201)["modelConfigId"]
     assert provider.call_count == 2
     provider.reset_mock()
+    block = {"kind": "table", "label": "Table 1. Population", "columns": columns, "rows": rows}
+
+    def reply(_):
+        sent = json.loads(provider.return_value.request.call_args.kwargs["body"])
+        prompt = sent["messages"][1]["content"]
+        data = json.loads(prompt if isinstance(prompt, str) else prompt[0]["text"])
+        if "targets" in data:
+            units = {u["id"]: u["text"] for u in data["units"]}
+            content = {"batch": data["batch"], "findings": [], "receipts": [
+                {"id": t["id"], "verdict": "clear", "quotes": {k: units[k] for k in t["refs"]}}
+                for t in data["targets"]]}
+            if "imagePages" in data:
+                content.update(checkedPages=data["imagePages"], unreadablePages=[])
+        else:
+            content = {"pages": [{"id": "U1", "blocks": [block], "status": "ok", "pageRole": "table"}]}
+        return json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(content)}}]}).encode()
+
+    provider.return_value.getresponse.return_value.read.side_effect = reply
     headers = {
         "X-Papercheck-Name": "table.pdf",
         "X-Papercheck-Model": model,
@@ -578,33 +600,32 @@ def test_http_persisted_review_page_json_and_png_with_verified_identities(
     plain = send("/api/reviews/start", {"projectId": PROJECT, "taskId": legacy["taskId"]})
     assert plain["status"] in ("completed", "partial") and "pdfVision" not in plain
     assert plain["coverage"]["permissions"]["inferenceFields"] == ["units", "context"]
-    provider.return_value.request.assert_called_once()
-    text_only = json.loads(provider.return_value.request.call_args.kwargs["body"])
-    assert isinstance(text_only["messages"][1]["content"], str) and "image_url" not in repr(text_only)
+    assert provider.call_count >= 2
+    for call in provider.return_value.request.call_args_list:
+        text_only = json.loads(call.kwargs["body"])
+        assert isinstance(text_only["messages"][1]["content"], str) and "image_url" not in repr(text_only)
+        assert text_only["thinking"]["type"] == "enabled"
     provider.reset_mock()
     approved = {**headers, "X-Papercheck-Request": "table", "X-Papercheck-Pdf-Vision": "1"}
     queued = send("/api/reviews/upload", file, approved, expect=201)
-    block = {"kind": "table", "label": "Table 1. Population", "columns": columns, "rows": rows}
-    read = {"pages": [{"id": "U1", "blocks": [block], "status": "ok"}]}
-    audit = {"findings": [], "checkedPages": [1]}
-    provider.return_value.getresponse.return_value.read.side_effect = [
-        json.dumps(
-            {"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(content)}}]}
-        ).encode()
-        for content in (read, audit)
-    ]
     result = send("/api/reviews/start", {"projectId": PROJECT, "taskId": queued["taskId"]})
     assert result["status"] in ("completed", "partial")
     assert result["coverage"]["pdfVision"]["reviewedPages"] == [1]
-    assert result["coverage"]["modelReview"]["calls"] == 2
-    for call, mode in zip(
-        provider.return_value.request.call_args_list, ("disabled", "enabled"), strict=True
-    ):
+    calls = provider.call_count
+    assert calls >= 3 and result["coverage"]["modelReview"]["calls"] == calls
+    images, text_reviews = 0, 0
+    for call in provider.return_value.request.call_args_list:
         payload = json.loads(call.kwargs["body"])
-        assert payload["thinking"] == {"type": mode}
+        assert payload["thinking"] == {"type": "enabled"}
+        assert "reasoning_effort" not in payload
         blocks = payload["messages"][1]["content"]
+        if isinstance(blocks, str):
+            text_reviews += 1
+            continue
+        images += 1
         assert 2 <= len(blocks) <= 4 and blocks[0]["type"] == "text"
         assert all(b["image_url"]["url"].startswith("data:image/png;base64,") for b in blocks[1:])
+    assert images >= 2 and text_reviews >= 1
     adapters._forget_profile(model)
     tid, rid, dv = (result[key] for key in ("taskId", "resultId", "documentVersion"))
     info = send(f"/api/reviews/{tid}/results/{rid}?projectId={PROJECT}")
@@ -612,7 +633,7 @@ def test_http_persisted_review_page_json_and_png_with_verified_identities(
     older, history = send(f"/api/projects/{PROJECT}/history")["history"]
     assert "pdfVision" not in older and older["sourceSha256"] == history["sourceSha256"]
     assert history["coverage"]["pdfVision"]["reviewedPages"] == [1]
-    assert history["coverage"]["modelReview"]["calls"] == 2
+    assert history["coverage"]["modelReview"]["calls"] == calls
     route = f"/api/projects/{PROJECT}/pdf-vision?taskId={tid}&resultId={rid}&documentVersion={dv}&page=1"
     assert send(route)["blocks"] == [block]
     response, data = send(route + "&preview=page", download=True)
@@ -631,5 +652,5 @@ def test_http_persisted_review_page_json_and_png_with_verified_identities(
     record.write_text(record.read_text().replace("Control", "Changed"))
     send(route, expect=404)
     send(route + "&preview=page", expect=404)
-    assert provider.call_count == 2
+    assert provider.call_count == calls
     assert all(b"data:image/png;base64," not in p.read_bytes() for p in tmp_path.rglob("*.json"))

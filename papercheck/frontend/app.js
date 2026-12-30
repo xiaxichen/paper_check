@@ -3,7 +3,7 @@
 const ERROR_HINTS = {
   directory_input:       { level: "error", text: "文件夹读取失败，请检查访问权限，或点「选择文件夹」重新导入。" },
   not_found:             { level: "error", text: "文件不存在或已被移动。请确认稿件仍在原位置后重新选择。", action: "重新选稿" },
-  unsupported_format:    { level: "error", text: "请选 PDF 或 DOCX 报告，可同时选择 XLSX 佐证，或导入 ZIP、文件夹。" },
+  unsupported_format:    { level: "error", text: "请选 PDF、DOC 或 DOCX 报告，可同时选择 XLSX 佐证，或导入 ZIP、文件夹。" },
   corrupt_file:          { level: "error", text: "文件疑似损坏、加密或伪装格式，无法作为稿件。请检查文件后重试。", action: "重新选稿" },
   too_large:             { level: "error", text: "文件超过资源上限（200 MiB）。请精简稿件或拆分后重试。", action: "重新选稿" },
   project_not_found:     { level: "error", text: "项目不存在。请重新选定本机项目目录。", action: "选定项目" },
@@ -32,7 +32,6 @@ const state = {
   submitting: false,
   currentTask: null,
   modelConfigId: null,
-  modelCallLimit: null,  // null keeps the per-document default until the user sets a limit.
   // FE04 结果
   currentTier: DEFAULT_TIER,
   currentResultId: null,
@@ -323,6 +322,7 @@ async function refreshProjectOptions(created) {
   if (version !== projectListVersion) return;
   if (!res.ok && !created) return showMessage("error", res.error.message);
   if (res.ok) {
+    setSavedModelHint(res.data.hasSavedModels);
     projects = res.data.projects || [];
     trashedProjectCount = res.data.trashedProjectCount || 0;
   }
@@ -551,6 +551,7 @@ const MaterialReview = (() => {
   const MiB = 1024 * 1024;
   const roles = {report:"报告", support:"佐证", uncertain:"待确认", ignore:"忽略"};
   const reportType = path => ["pdf","docx"].includes(extOf(path));
+  const incomingReport = path => reportType(path) || extOf(path) === "doc";
   const reports = m => m.files.filter(f => f.role === "report");
   const supports = m => m.files.filter(f => f.role === "support");
   const current = () => pendingFile?.materials;
@@ -560,6 +561,10 @@ const MaterialReview = (() => {
   const tooMany = "最多读取 3000 个目录条目，请选择更小的文件夹。";
   const invalid = "材料清单与导入内容不匹配，请重新选择。";
   let importing = null;
+  let recognition = null;
+  const suggest = key => $("suggest-" + key);
+  const recognizer = () => $("material-suggest-dialog");
+  const fixedRole = f => f.roleLocked === true || f.manualRole === true;
 
   function pathOf(value) {
     const path = String(value || "").replaceAll("\\","/").normalize("NFC");
@@ -584,11 +589,12 @@ const MaterialReview = (() => {
     if (isHidden(path)) return "隐藏、临时或系统文件";
     if (folder && isOutput(path)) return "工作目录中的审查结果";
     if (extOf(path) === "zip") return "请单独导入 ZIP";
-    if (!reportType(path) && extOf(path) !== "xlsx") return "仅支持 PDF、DOCX、XLSX";
+    if (!incomingReport(path) && extOf(path) !== "xlsx") return "仅支持 PDF、DOC、DOCX、XLSX";
     return "";
   }
 
   function cancelImport() {
+    if (recognition) closeRecognition(false);
     if (!importing) return;
     importing = null;
     $("material-loading").hidden = true;
@@ -638,29 +644,43 @@ const MaterialReview = (() => {
       throw new Error(invalid);
     }
     const sent = new Map(entries.map(({path,file}) => [path,file.size]));
-    const seen = new Set();
+    const seen = new Set(), originals = new Set();
     let size = 0;
     for (const f of data.files) {
-      if (pathOf(f.path) !== f.path || seen.has(f.path) || skipReason(f.path) ||
+      const from = f.convertedFrom;
+      if (from && (pathOf(from.path) !== from.path || extOf(from.path) !== "doc" || skipReason(from.path) ||
+          f.path !== from.path + "（转换）.docx" || !Number.isSafeInteger(from.size) ||
+          from.size <= 0 || from.size > 200 * MiB)) throw new Error(invalid);
+      const sourcePath = from ? from.path : f.path, sourceSize = from ? from.size : f.size;
+      if (pathOf(f.path) !== f.path || seen.has(f.path) || skipReason(f.path) || extOf(f.path) === "doc" ||
           !Number.isSafeInteger(f.size) || f.size <= 0 || f.size > 200 * MiB ||
-          (kind !== "zip" && sent.size && sent.get(f.path) !== f.size)) throw new Error(invalid);
+          originals.has(sourcePath) || (kind !== "zip" && sent.size && sent.get(sourcePath) !== sourceSize)) throw new Error(invalid);
       seen.add(f.path);
+      originals.add(sourcePath);
       size += f.size;
       if (!["report","support","uncertain"].includes(f.role)) f.role = "uncertain";
-      if (!reportType(f.path)) f.role = "support";
+      if (!reportType(f.path) && !(f.roleLocked === true && f.role === "uncertain")) f.role = "support";
       f.initialRole = f.role;
     }
     if (size > 500 * MiB) throw new Error(invalid);
     if (kind !== "zip" && sent.size) {
-      for (const item of data.skipped) seen.add(item.path);
-      for (const path of sent.keys()) if (!seen.has(path)) throw new Error(invalid);
+      for (const item of data.skipped) originals.add(item.path);
+      for (const path of sent.keys()) if (!originals.has(path)) throw new Error(invalid);
     }
-    if (!data.files.length && !(data.catalog && data.skipped.length)) throw new Error("没有找到可用文件。请导入 PDF、DOCX 报告及其佐证。");
+    if (!data.files.length && !(data.catalog && data.skipped.length)) {
+      const first = data.skipped.find(f => f.path && f.reason && extOf(f.path) === "doc");
+      throw new Error(first ? first.path + " · " + first.reason :
+        "没有找到可用文件。请导入 PDF、DOC 或 DOCX 报告及其佐证。");
+    }
     const suggestions = new Map(), choices = new Map();
+    const candidates = data.files.filter(f => f.role === "report");
     for (const item of data.reports) {
       const refs = new Map();
-      for (const ref of item.references || []) {
-        if (seen.has(ref.path) && ref.path !== item.path) refs.set(ref.path,ref.reason || "根据报告内容建议");
+      // Only a single candidate can have a format-based Excel preselection.
+      // Association across reports requires manual selection or explicit AI consent.
+      if (candidates.length === 1 && item.path === candidates[0].path) for (const ref of item.references || []) {
+        if (seen.has(ref.path) && extOf(ref.path) === "xlsx")
+          refs.set(ref.path,ref.reason || "单份报告的 Excel 预选，请确认用途。");
       }
       suggestions.set(item.path,refs);
       choices.set(item.path,new Set(refs.keys()));
@@ -679,6 +699,7 @@ const MaterialReview = (() => {
     }
     const materials = {kind, previewId:data.previewId, fingerprint:data.fingerprint,
       files:data.files, size, skipped:[...skipped,...data.skipped], suggestions, choices,
+      manualLinks:new Map(), identified:new Map(), recognitionCalls:0, recognitionTokens:0,
       matching:single, single, active:"", catalog, archive:data.archive, comparison:null,
       directory:ProjectDirectory.directory(), enabled:ProjectDirectory.enabled()};
     return {name,size,materials};
@@ -698,10 +719,12 @@ const MaterialReview = (() => {
     clearMessage();
     Onboarding.leave();
     if (ProjectDirectory.unavailable()) return showMessage("warn","工作目录暂不可用，请重新选择或解除关联。");
-    const single = kind === "files" && files.length === 1 && reportType(files[0].name);
-    if (kind === "files" && files.length === 1 && extOf(files[0].name) !== "zip" && !ProjectDirectory.enabled()) {
+    const single = kind === "files" && files.length === 1 && incomingReport(files[0].name);
+    // Legacy Word needs a preflight even for an unbound single report, so the
+    // user sees conversion failures and can confirm the resulting DOCX first.
+    if (kind === "files" && files.length === 1 && !["zip","doc"].includes(extOf(files[0].name)) && !ProjectDirectory.enabled()) {
       if (extOf(files[0].name) === "xlsx")
-        return showMessage("warn","XLSX 用作佐证，请与 PDF 或 DOCX 报告一同选择。");
+        return showMessage("warn","XLSX 用作佐证，请与 PDF、DOC 或 DOCX 报告一同选择。");
       return handleFile(files[0]);
     }
     if (kind === "zip" || (kind === "files" && files.some(f => extOf(f.name) === "zip"))) {
@@ -711,7 +734,8 @@ const MaterialReview = (() => {
     }
     const ticket = importing = {directory:ProjectDirectory.directory(),projectId:state.projectId};
     $("material-loading").hidden = false;
-    $("material-loading").querySelector("span").textContent = catalog ? "正在读取已提交材料…" : "正在本机读取材料、识别报告与佐证…";
+    $("material-loading").querySelector("span").textContent = catalog ? "正在读取已提交材料…" :
+      files.some(f => extOf(f.name) === "doc") ? "正在本机将 DOC 转为 DOCX 副本…" : "正在本机读取文件，按格式整理材料清单…";
     $("file-drop").setAttribute("aria-busy","true");
     $("materials-panel").inert = true;
     $("archive-submission").inert = true;
@@ -803,13 +827,14 @@ const MaterialReview = (() => {
       return key === "ignore" && !n ? "" : label + " " + n;
     }).filter(Boolean).join(" · ");
     submission(m);
+    recognitionBar(m);
     $("btn-material-match").disabled = !count || !canReview(m);
     $("material-warning").hidden = count > 0;
     $("material-warning").textContent = !m.files.length ? "已提交的文件暂不可用，请展开查看跳过原因。" :
       m.enabled && !m.files.some(f => reportType(f.path)) ?
-      (m.catalog ? "请继续补交 PDF 或 DOCX 报告。" : "佐证可单独提交，稍后再补交报告。") :
+      (m.catalog ? "请继续补交 PDF、DOC 或 DOCX 报告。" : "佐证可单独提交，稍后再补交报告。") :
       !count && m.files.some(f => reportType(f.path)) ?
-      "请选择至少一份 PDF 或 DOCX，将分类改为「报告」。" : "请重新导入包含 PDF 或 DOCX 报告的材料。";
+      "请选择至少一份 PDF、DOC 或 DOCX，将分类改为「报告」。" : "请重新导入包含 PDF、DOC 或 DOCX 报告的材料。";
   }
 
   function submission(m) {
@@ -825,7 +850,7 @@ const MaterialReview = (() => {
     if ($("archive-submission").hidden) return;
     const included = m.files.filter(f => f.role !== "ignore").length;
     $("archive-batch-note").textContent = (append ?
-      "已提交 " + ProjectDirectory.count() + " 份，补交后合并匹配佐证。移除本次选择不会删除已归档文件。" :
+      "已提交 " + ProjectDirectory.count() + " 份，补交后请核对各稿的佐证。移除本次选择不会删除已归档文件。" :
       "当前仅预览。可先提交" + (m.single ? "报告" : "除「忽略」外的材料") + "，稍后补交。");
     $("btn-commit-materials").disabled = !included || state.submitting;
     $("btn-commit-materials").textContent = (append ? "提交本批" : "提交材料") + " · " + included + " 份";
@@ -841,17 +866,32 @@ const MaterialReview = (() => {
     select.value = f.role;
     select.setAttribute("aria-label",f.path + " 的分类");
     row.dataset.role = f.role;
-    const description = () => fileLabel(f,[f.role !== f.initialRole ? "原建议为" + roles[f.initialRole] : "",
-      f.reason].filter(Boolean).join("，"));
+    const description = () => fileLabel(f, fixedRole(f) ? "已手动指定用途，AI 识别时保留。" :
+      m.identified.has(f.path) ? "AI 建议 · " + m.identified.get(f.path) : f.reason);
     row.append(description(),select);
     select.onchange = () => {
       if (current() !== m || state.submitting || importing) return;
       f.role = row.dataset.role = select.value;
+      f.manualRole = true;
       // 重新指定用途会撤销先前授权，再改回原分类也需要重新勾选。
       m.comparison?.delete(f.path);
       if (reports(m).length < 2) m.comparison = null;
       m.choices.delete(f.path);
       for (const refs of m.choices.values()) refs.delete(f.path);
+      m.manualLinks.delete(f.path);
+      for (const links of m.manualLinks.values()) links.delete(f.path);
+      m.suggestions.delete(f.path);
+      for (const links of m.suggestions.values()) links.delete(f.path);
+      if (reports(m).length > 1) {
+        // Promoting a second report invalidates a previous single-report
+        // Excel default. Keep only user selections and actual AI proposals.
+        for (const [main,links] of m.suggestions) if (!m.identified.has(main)) {
+          for (const path of links.keys()) {
+            if (!m.manualLinks.get(main)?.get(path)) m.choices.get(main)?.delete(path);
+          }
+          links.clear();
+        }
+      }
       row.firstElementChild.replaceWith(description());
       pendingRequest = null;
       classify(m);
@@ -868,6 +908,280 @@ const MaterialReview = (() => {
     return supports(m).filter(f => selected?.has(f.path)).map(f => f.path);
   }
 
+  // An optional, separately authorized request. Its response is only a proposed
+  // edit to the current preview. No project, review task or comparison is created.
+  function recognitionBar(m) {
+    const button = $("btn-material-suggest"), note = $("material-suggestion-note");
+    const available = m.files.filter(f => f.role !== "ignore");
+    const waiting = m.enabled && !m.catalog;
+    button.hidden = !!m.expired || !available.length || waiting;
+    note.hidden = !!m.expired || !available.length;
+    const meter = m.recognitionCalls ? "材料识别收到 " + m.recognitionCalls + " 次有效建议" +
+      (m.recognitionTokens ? "，服务已报告 " + m.recognitionTokens.toLocaleString() + " Token" : "") + "。" : "";
+    note.textContent = waiting ? "提交材料后可用 AI 识别用途和关联。也可直接手动分配。" :
+      meter + (m.recognitionNote || (m.matching ? "可手动勾选，也可让 AI 建议关联。识别与正式审查分别确认。" :
+        "当前按格式列出候选用途。可手动调整，或选择文件交给 AI 识别。"));
+  }
+
+  function closeRecognition(focus = true) {
+    const view = recognition;
+    if (!view) return;
+    recognition = null;
+    Onboarding.leave();
+    if (view.controller) {
+      view.controller.abort();
+      view.m.recognitionNote = "已停止等候，已发出的识别请求可能计费。原分配保持不变。";
+    }
+    if (recognizer().open) recognizer().close();
+    suggest("files").replaceChildren();
+    for (const id of ["target","status","count","usage"]) suggest(id).textContent = "";
+    if (view.m === current()) {
+      recognitionBar(view.m);
+      if (focus) $("btn-material-suggest").focus({preventScroll:true});
+    }
+  }
+
+  function recognitionMessage(text, error = false) {
+    suggest("status").textContent = text;
+    suggest("status").classList.toggle("error",error);
+  }
+
+  function updateScope(view) {
+    if (view !== recognition || view.controller || view.result) return;
+    const selected = view.selected.size;
+    const ready = hasModel();
+    view.model = ready ? profile : null;
+    suggest("target").textContent = ready ? [profile.remote ? "外部服务" : "本机服务",
+      modelLabel(profile), thinkingLabel({thinkingMode:profile.thinkingMode || "service"})].join(" · ") :
+      "请先选用识别模型";
+    suggest("settings").textContent = ready ? "切换模型" : "选用模型";
+    suggest("all").checked = selected > 0 && selected === view.eligible.length;
+    suggest("all").indeterminate = selected > 0 && selected < view.eligible.length;
+    suggest("count").textContent = "已选 " + selected + " / " + view.eligible.length +
+      (view.eligible.length < view.m.files.length ? " · 已排除忽略项" : "");
+    suggest("confirm").disabled = !ready || !selected;
+    recognitionMessage(!ready ? "验证模型后再确认。本次选择会保留。" :
+      selected ? "仅为勾选的 " + selected + " 份文件生成建议。正式审查需另行确认。" :
+        "请勾选要识别的文件。也可取消后手动分配。");
+  }
+
+  function openRecognition() {
+    const m = current();
+    if (!m || recognition || importing || state.submitting || m.single || !canReview(m) ||
+        (m.enabled && !m.catalog) || ProjectDirectory.busy() || document.body.dataset.page !== "home" ||
+        document.querySelector("dialog[open]")) return;
+    const eligible = m.files.filter(f => f.role !== "ignore");
+    if (!eligible.length) return;
+    Onboarding.leave();
+    const view = recognition = {m,eligible,selected:new Set(), projectId:state.projectId || "",
+      previewId:m.previewId, fingerprint:m.fingerprint};
+    suggest("title").textContent = "用 AI 识别材料";
+    suggest("notice").textContent = "确认后请求模型 1 次，可能计费。发送勾选文件的文件名、已指定用途和每份最多 600 字的可见文字摘录。目录路径、隐藏行列、批注及页图留在本机。";
+    suggest("files").setAttribute("aria-label","选择需要识别的材料");
+    suggest("files").replaceChildren(...eligible.map(f => {
+      const row = reviewNode("label","","material-row");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = f.path;
+      check.setAttribute("aria-label","识别 " + f.path);
+      check.onchange = () => {
+        if (recognition !== view || view.controller || view.result) return;
+        if (check.checked) view.selected.add(f.path);
+        else view.selected.delete(f.path);
+        updateScope(view);
+      };
+      const label = fileLabel(f,"");
+      label.querySelector("small").remove();
+      const info = [bytes(f.size),fixedRole(f) ? "已指定 · " + roles[f.role] : ""].filter(Boolean).join(" · ");
+      row.append(check,label,reviewNode("span",info,"suggest-size"));
+      return row;
+    }));
+    suggest("usage").hidden = suggest("apply").hidden = true;
+    suggest("all-label").hidden = suggest("settings").hidden = suggest("confirm").hidden = false;
+    suggest("cancel").textContent = "取消";
+    setRecognizing(false);
+    updateScope(view);
+    recognizer().showModal();
+    suggest("files").scrollTop = 0;
+  }
+
+  function setRecognizing(busy) {
+    suggest("files").inert = busy;
+    suggest("files").setAttribute("aria-busy",String(busy));
+    suggest("settings").disabled = suggest("all").disabled = $("btn-tour-suggest").disabled = busy;
+    suggest("confirm").textContent = busy ? "正在识别…" : "确认发送并识别";
+    suggest("confirm").disabled = busy;
+    suggest("cancel").textContent = busy ? "停止等待" : "取消";
+  }
+
+  function unchanged(view) {
+    return recognition === view && recognizer().open && current() === view.m &&
+      (state.projectId || "") === view.projectId && view.m.previewId === view.previewId &&
+      view.m.fingerprint === view.fingerprint && view.m.directory === ProjectDirectory.directory() &&
+      !view.m.expired && !importing && !state.submitting && hasModel() && profile === view.model;
+  }
+
+  function proposedDraft(view, data) {
+    const {m,selected} = view;
+    const error = "识别结果与本次文件或模型设置不符，已保留原分配。请核对材料后重试。";
+    if (data?.previewId !== view.previewId || data.fingerprint !== view.fingerprint ||
+        !Array.isArray(data.files) || data.files.length !== selected.size || !Array.isArray(data.reports) ||
+        data.calls !== 1 || data.thinkingMode !== (view.model.thinkingMode || "service") ||
+        !Array.isArray(data.limitations) || data.limitations.some(reason => typeof reason !== "string"))
+      throw new Error(error);
+    const byPath = new Map(m.files.map(f => [f.path,f]));
+    const fixed = new Set(m.files.filter(fixedRole).map(f => f.path));
+    for (const path of m.comparison || []) fixed.add(path);
+    // Keep the roles required by explicit links and by files outside this request.
+    for (const [main,refs] of m.choices) for (const path of refs) {
+      if (!selected.has(main) || !selected.has(path) || m.manualLinks.get(main)?.get(path)) {
+        fixed.add(main);
+        fixed.add(path);
+      }
+    }
+    const changes = new Map(), reportsSeen = new Set();
+    for (const item of data.files) {
+      const f = byPath.get(item?.path);
+      if (!f || !selected.has(f.path) || changes.has(f.path) ||
+          !["report","support","uncertain"].includes(item.role) ||
+          (item.role === "report" && !reportType(f.path)) || typeof item.reason !== "string")
+        throw new Error(error);
+      changes.set(f.path,{role:fixed.has(f.path) ? f.role : item.role,
+        suggested:item.role, fixed:fixed.has(f.path), reason:item.reason, links:new Map()});
+    }
+    for (const row of data.reports) {
+      const main = changes.get(row?.path);
+      if (!main || reportsSeen.has(row.path) || main.suggested !== "report" || !Array.isArray(row.references))
+        throw new Error(error);
+      reportsSeen.add(row.path);
+      for (const ref of row.references) {
+        const item = changes.get(ref?.path);
+        if (!item || item.suggested !== "support" || main.links.has(ref.path) || typeof ref.reason !== "string")
+          throw new Error(error);
+        main.links.set(ref.path,ref.reason);
+      }
+    }
+    return changes;
+  }
+
+  function showProposal(view, data) {
+    const {m,result} = view;
+    const items = [];
+    const count = [...result.values()].filter(item => item.role === "report").length;
+    suggest("title").textContent = "核对 AI 识别建议";
+    suggest("notice").textContent = "已指定的用途和手动勾选、取消的关联会保留。加入草稿后仍可调整，再逐份确认佐证。此步不会开始审查。";
+    suggest("count").textContent = "已识别 " + result.size + " 份 · 报告 " + count + " 份";
+    suggest("usage").hidden = false;
+    suggest("usage").textContent = "识别请求 1 次" + (Number.isSafeInteger(data.usage?.total_tokens) ?
+      " · " + data.usage.total_tokens.toLocaleString() + " Token" : "");
+    for (const text of data.limitations) items.push(reviewNode("p",text,"suggest-limitation"));
+    for (const f of view.eligible) {
+      const item = result.get(f.path);
+      if (!item) continue;
+      const block = reviewNode("article");
+      const head = reviewNode("div","","suggest-row");
+      const tag = reviewNode("span",(item.fixed ? "保留 · " : "") + roles[item.role],"suggest-role");
+      tag.dataset.role = item.role;
+      const why = (item.role !== item.suggested ? "AI 建议改为" + roles[item.suggested] + "。":"") + item.reason;
+      head.append(fileLabel(f,why),tag);
+      block.append(head);
+      if (item.role === "report") {
+        const manual = m.manualLinks.get(f.path);
+        for (const [path,reason] of item.links) {
+          const label = result.get(path).role !== "support" ? "保留原用途，跳过" :
+            manual?.get(path) === false ? "已手动取消，跳过" : manual?.get(path) ? "已手动勾选" : "建议关联";
+          block.append(reviewNode("p",label + " · " + path + (reason ? "　" + reason : ""),"suggest-link"));
+        }
+        for (const [path,on] of manual || []) if (on && !item.links.has(path)) {
+          const note = result.has(path) ? "保留手动勾选" : "保留手动勾选（本次未发送）";
+          block.append(reviewNode("p",note + " · " + path,"suggest-link"));
+        }
+      }
+      items.push(block);
+    }
+    suggest("files").setAttribute("aria-label","核对文件用途和佐证关联建议");
+    suggest("files").replaceChildren(...items);
+    suggest("files").scrollTop = 0;
+    suggest("all-label").hidden = suggest("settings").hidden = suggest("confirm").hidden = true;
+    suggest("apply").hidden = false;
+    suggest("cancel").textContent = "保留原分配";
+    recognitionMessage("仅更新本次草稿。请核对文件相对路径和归属。");
+    suggest("cancel").focus({preventScroll:true});
+  }
+
+  async function requestRecognition() {
+    const view = recognition;
+    if (!view || view.controller || view.result || !view.selected.size || suggest("confirm").disabled) return;
+    if (!unchanged(view)) return closeRecognition();
+    Onboarding.leave();
+    const files = view.eligible.filter(f => view.selected.has(f.path));
+    const controller = view.controller = new AbortController();
+    setRecognizing(true);
+    recognitionMessage("已请求识别。退出会保留原分配，已发送的请求仍可能计费。");
+    try {
+      const response = await Api.suggestMaterials({previewId:view.previewId,fingerprint:view.fingerprint,
+        projectId:view.projectId,modelConfigId:view.model.modelConfigId,included:files.map(f => f.path),
+        roles:Object.fromEntries(files.filter(fixedRole).map(f => [f.path,f.role])),confirmed:true},controller.signal);
+      if (recognition !== view) return;
+      if (!unchanged(view)) return closeRecognition();
+      if (!response?.ok) throw new Error(response?.error?.message || "材料识别失败，请检查服务后再试。");
+      const data = response.data;
+      view.result = proposedDraft(view,data);
+      view.m.recognitionCalls += data.calls;
+      if (Number.isSafeInteger(data.usage?.total_tokens) && data.usage.total_tokens >= 0)
+        view.m.recognitionTokens += data.usage.total_tokens;
+      setRecognizing(false);
+      showProposal(view,data);
+    } catch (error) {
+      if (recognition !== view) return;
+      setRecognizing(false);
+      recognitionMessage((error.message || "识别未完成。") + "原分配已保留。再次发送会另计用量。",true);
+    } finally {
+      view.controller = null;
+    }
+  }
+
+  function applyRecognition() {
+    const view = recognition;
+    if (!view?.result || view.controller || !unchanged(view)) return;
+    const {m,result} = view;
+    for (const [path,item] of result) {
+      m.files.find(f => f.path === path).role = item.role;
+      m.identified.set(path,item.reason);
+    }
+    // Replace only the machine's proposed links inside this exact selection.
+    // A user can explicitly restore one report's suggestions at a later time.
+    for (const [main,item] of result) {
+      if (item.role !== "report") {
+        m.choices.delete(main);
+        m.suggestions.delete(main);
+        continue;
+      }
+      const links = new Map(m.suggestions.get(main));
+      const choices = new Set(m.choices.get(main));
+      for (const [path,other] of result) {
+        links.delete(path);
+        const reason = other.role === "support" ? item.links.get(path) : undefined;
+        if (reason !== undefined) links.set(path,reason);
+        const manual = m.manualLinks.get(main)?.get(path);
+        if (manual === true || (manual !== false && reason !== undefined)) choices.add(path);
+        else choices.delete(path);
+      }
+      m.suggestions.set(main,links);
+      m.choices.set(main,choices);
+    }
+    m.matching = false;
+    const cancelled = m.comparison && reports(m).length < 2;
+    if (cancelled) m.comparison = null;
+    m.recognitionNote = "已将 " + result.size + " 份材料的建议加入草稿。请核对用途，再逐份确认佐证。" +
+      (cancelled ? "当前主稿少于两份，已关闭互查。" : "");
+    pendingRequest = null;
+    closeRecognition(false);
+    show(m);
+    renderModelState();
+    $("material-step").focus();
+  }
+
   function comparisonReady(m) {
     return !m?.comparison || (m.comparison.size >= 2 && m.comparison.size <= 10);
   }
@@ -878,7 +1192,7 @@ const MaterialReview = (() => {
     $("comparison-setup").hidden = !chosen;
     const label = $("comparison-count");
     if (!chosen) {
-      label.textContent = "可选 · 选 2–10 份主稿在本机核对";
+      label.textContent = "可选 · 选 2–10 份主稿交给 AI 互查";
       return;
     }
     const n = chosen.size, valid = comparisonReady(m);
@@ -907,8 +1221,6 @@ const MaterialReview = (() => {
     if (box.hidden) return;
     comparisonCounts(m, list);
     if (!m.comparison) return;
-    const ids = new Map();
-    for (const f of list) for (const id of f.studyIds || []) ids.set(id, (ids.get(id) || 0) + 1);
     for (const f of list) {
       const row = document.createElement("label");
       row.className = "material-row";
@@ -925,9 +1237,8 @@ const MaterialReview = (() => {
         comparisonCounts(m,list);
         renderModelState();
       };
-      const shared = f.studyIds?.filter(id => ids.get(id) > 1) || [];
-      const reason = shared.length ? "候选 · 研究编号相同 " + shared.join("、") :
-        f.studyIds?.length ? "研究编号 " + f.studyIds.join("、") : "研究编号待确认";
+      const reason = fixedRole(f) ? "已指定为报告" : m.identified.has(f.path) ?
+        "AI 建议 · " + m.identified.get(f.path) : "请按相对路径核对互查范围";
       row.append(check, fileLabel(f, reason));
       options.append(row);
     }
@@ -955,8 +1266,10 @@ const MaterialReview = (() => {
     const overview = $("material-overview");
     overview.hidden = list.length < 2;
     const lines = [], shared = new Set();
+    let unpaired = 0;
     list.forEach((f,i) => {
       const refs = references(m,f.path);
+      if (!refs.length) unpaired++;
       $("material-main").options[i].textContent = (i + 1) + ". " + f.path +
         "（" + refs.length + " 份佐证）";
       for (const path of refs) shared.add(path);
@@ -966,11 +1279,16 @@ const MaterialReview = (() => {
     overview.querySelector("summary").textContent = "查看全部关联 · " + list.length + " 份报告，" + shared.size + " 份佐证";
     overview.querySelector("div").textContent = lines.join("\n\n");
     const unused = m.files.filter(f => f.role === "uncertain").length;
-    const noReferences = m.comparison && !count;
-    $("material-warning").hidden = choices.length > 0 && !unused && !noReferences;
+    const noReferences = count === 0;
+    const unassigned = choices.length - shared.size;
+    $("material-warning").hidden = !unused && !unpaired && !unassigned;
     $("material-warning").textContent = [
-      noReferences ? "本稿没有关联佐证，仍可参与主报告互查。" :
-        !choices.length ? "当前没有佐证，将逐份审查报告。" : "",
+      noReferences && m.comparison ? "本稿没有关联佐证，仍可参与主报告互查。" :
+        !choices.length ? "当前没有佐证，将逐份审查报告。" :
+        noReferences ? "本稿尚未勾选佐证，单稿审查只会发送主稿。" : "",
+      choices.length && unpaired > Number(noReferences) ?
+        "另有 " + (unpaired - Number(noReferences)) + " 份报告未选佐证。" : "",
+      unassigned ? unassigned + " 份佐证未关联任何报告，将跳过。" : "",
       unused ? unused + " 份待确认材料未纳入。可点「修改分类」重新指定。" : ""].join("");
   }
 
@@ -989,9 +1307,12 @@ const MaterialReview = (() => {
     $("btn-material-next").disabled = index === list.length - 1;
     $("btn-material-prev").parentElement.hidden = list.length < 2;
     $("material-path").textContent = m.active;
-    $("material-path").hidden = m.active.length <= 20 && $("material-main").clientWidth >= 285;
+    const basename = m.active.split("/").pop();
+    const repeated = list.some(file => file.path !== m.active && file.path.split("/").pop() === basename);
+    $("material-path").hidden = !repeated && m.active.length <= 20 && $("material-main").clientWidth >= 285;
     const refs = supports(m).sort((a,b) => Number(suggested?.has(b.path) || 0) - Number(suggested?.has(a.path) || 0));
     $("material-tools").hidden = $("material-list").hidden = !refs.length;
+    $("btn-material-reset").hidden = !refs.some(f => suggested?.has(f.path));
     $("material-list").replaceChildren(...refs.map(f => {
       const row = document.createElement("label");
       row.className = "material-row";
@@ -1004,11 +1325,15 @@ const MaterialReview = (() => {
         if (current() !== m || m.active !== active.path || importing || state.submitting) return;
         if (check.checked) selected.add(f.path);
         else selected.delete(f.path);
+        if (!m.manualLinks.has(m.active)) m.manualLinks.set(m.active,new Map());
+        m.manualLinks.get(m.active).set(f.path,check.checked);
         pendingRequest = null;
         selectionCounts(m);
+        renderModelState();
       };
       const reason = suggested?.get(f.path);
-      row.append(check,fileLabel(f, reason ? "建议关联 · " + reason : "可手动关联"));
+      row.append(check,fileLabel(f, reason ? (m.identified.has(m.active) ? "AI 建议关联 · " : "格式预选 · ") +
+        reason : "可手动关联"));
       return row;
     }));
     $("material-list").scrollTop = 0;
@@ -1023,6 +1348,9 @@ const MaterialReview = (() => {
     $("material-list").replaceChildren();
     $("material-main").replaceChildren();
     $("material-path").textContent = "";
+    $("btn-material-reset").hidden = true;
+    $("btn-material-suggest").hidden = $("material-suggestion-note").hidden = true;
+    $("material-suggestion-note").textContent = "";
     $("material-expired").hidden = !m?.expired;
     $("material-expired").textContent = m?.expired || "";
     submission(m);
@@ -1036,6 +1364,7 @@ const MaterialReview = (() => {
     if (!m || m.single) return;
     const list = reports(m);
     const match = m.matching && list.length > 0;
+    recognitionBar(m);
     $("pending-size").textContent = m.catalog ?
       "已提交 " + ProjectDirectory.count() + " 份 · 可用 " + m.files.length + " 份 · " + bytes(m.size) :
       m.files.length + " 份材料 · " + bytes(m.size) + " · 本机预览";
@@ -1045,8 +1374,9 @@ const MaterialReview = (() => {
     $("material-roles").hidden = match;
     $("material-classify").hidden = match || !canReview(m) || attachmentsOnly;
     $("material-classify-hint").textContent = m.enabled && !m.catalog ?
-      "直接审查时，仅提交报告和选中的佐证。" : "可调整分类。本轮将跳过待确认和忽略的文件。";
+      "直接审查时，仅提交报告和选中的佐证。" : "可手动调整用途。待确认和忽略的文件会跳过。";
     $("btn-material-match").className = m.enabled && !m.catalog ? "tinted" : "primary";
+    $("btn-material-match").firstChild.textContent = m.identified.size ? "确认分配并核对佐证" : "逐份确认佐证";
     $("material-matching").hidden = $("btn-material-back").hidden = !match;
     skipped.hidden = !m.skipped.length;
     skipped.querySelector("summary").textContent = "已跳过 " + m.skipped.length + " 项，查看原因";
@@ -1078,8 +1408,11 @@ const MaterialReview = (() => {
       $("material-all").checked ? supports(m).map(f => f.path) : [];
     const available = new Set(supports(m).map(f => f.path));
     m.choices.set(m.active,new Set(Array.from(paths || []).filter(path => available.has(path))));
+    if (reset) m.manualLinks.delete(m.active);
+    else m.manualLinks.set(m.active,new Map([...available].map(path => [path,$("material-all").checked])));
     pendingRequest = null;
     renderMatches(m,$("material-main").selectedIndex);
+    renderModelState();
   }
 
   function plans(m, model) {
@@ -1092,6 +1425,7 @@ const MaterialReview = (() => {
 
   function directoryChanged() {
     const directory = ProjectDirectory.directory();
+    if (recognition && recognition.m.directory !== directory) closeRecognition(false);
     if (importing && importing.directory !== directory) cancelImport();
     const m = current();
     if (m && (m.directory !== directory || m.enabled !== ProjectDirectory.enabled())) {
@@ -1126,7 +1460,7 @@ const MaterialReview = (() => {
     if (!include.length) return;
     const projectId = state.projectId;
     const batch = {previewId:m.previewId, fingerprint:m.fingerprint, included:include.map(f => f.path),
-      roles:Object.fromEntries(include.filter(f => f.role !== f.initialRole).map(f => [f.path,f.role]))};
+      roles:Object.fromEntries(include.filter(f => fixedRole(f)).map(f => [f.path,f.role]))};
     clearMessage();
     Onboarding.leave();
     setSubmitting(true,true);
@@ -1177,7 +1511,7 @@ const MaterialReview = (() => {
     if (!comparisonReady(m) || (m.comparison && members.length !== m.comparison.size)) {
       return showMessage("warn","请选 2–10 份主报告，或关闭互查后再开始审查。");
     }
-    const comparison = members.length ? {members,mode:"local"} : undefined;
+    const comparison = members.length ? {members,mode:"ai"} : undefined;
     if (m.directory !== ProjectDirectory.directory()) return directoryChanged();
     const id = state.modelConfigId;
     clearMessage();
@@ -1265,6 +1599,25 @@ const MaterialReview = (() => {
       $("btn-choose-file").focus();
     };
     $("btn-material-match").onclick = () => changeStep(true);
+    $("btn-material-suggest").onclick = openRecognition;
+    suggest("cancel").onclick = suggest("close").onclick = () => closeRecognition();
+    recognizer().oncancel = event => { event.preventDefault(); closeRecognition(); };
+    suggest("all").onchange = () => {
+      if (!recognition || recognition.controller || recognition.result) return;
+      const selected = suggest("all").checked;
+      for (const input of suggest("files").querySelectorAll("input")) input.checked = selected;
+      recognition.selected = new Set(selected ? recognition.eligible.map(f => f.path) : []);
+      updateScope(recognition);
+    };
+    suggest("settings").onclick = () => { Onboarding.leave(); openSettings(); };
+    $("settings-overlay").addEventListener("close", () => {
+      if (recognition && recognizer().open) {
+        updateScope(recognition);
+        suggest("settings").focus({preventScroll:true});
+      }
+    });
+    suggest("confirm").onclick = requestRecognition;
+    suggest("apply").onclick = applyRecognition;
     $("btn-commit-materials").onclick = commit;
     $("btn-material-back").onclick = () => changeStep(false);
     $("material-main").onchange = e => renderMatches(current(),e.target.selectedIndex);
@@ -1305,6 +1658,11 @@ function stageFile(file, keepPreview = false) {
   $("single-plate").hidden = multiple;
   $("pending-name").textContent = file?.name || "";
   $("pending-name").title = file?.name || "";
+  const converted = file?.materials?.files.filter(f => f.convertedFrom ||
+    (file.materials.catalog && f.legacyName)).length || 0;
+  $("doc-conversion-note").hidden = !converted;
+  $("doc-conversion-note").textContent = converted ?
+    converted + " 份 DOC 已在本机转成 DOCX 副本，原件保留。请核对表格、图片、批注、修订和排版。" : "";
   $("pending-format").textContent = extOf(file?.name).toUpperCase();
   $("pending-size").textContent = !file || multiple ? "" : (file.size < 1024 * 1024 ?
     Math.ceil(file.size / 1024) + " KB" : (file.size / 1024 / 1024).toFixed(1) + " MB") +
@@ -1382,6 +1740,14 @@ async function startStagedReview(event) {
 }
 
 async function enterTask(record, options = {}) {
+  if (options.start && record.status === "queued" && savedPlan(record).modelCallLimit === "all" &&
+      record.fullReview !== true) {
+    if (!await ReviewScope.authorize(record)) {
+      showMessage("warn","本轮尚未启动。可从「审查历史」重新核对范围并开始。");
+      refreshHistory();
+      return;
+    }
+  }
   closeReviewDialogs();
   if (state.export.open) closeExportPanel();
   if (state.evidence.open) closeEvidence();
@@ -1405,6 +1771,7 @@ function renderTaskState(task) {
   renderResumeTarget();
   renderVisionCoverage($("status-vision"),task);
   renderMaterialCoverage($("status-materials"),task);
+  ReviewCoverage.render("status",task);
   Archive.render($("status-archive"),task);
   $("id-taskId").textContent = task.taskId || "";
   $("id-documentVersion").textContent = task.documentVersion || "";
@@ -1465,14 +1832,17 @@ function renderFailure(task) {
   const [title,advice] = failureGuide(task);
   const cov = task.coverage || {}, model = cov.modelReview || {}, summary = task.reviewSummary;
   const p = task.progress || {};
+  const structural = task.format === "docx" || cov.locationMethod === "structural" || !!cov.structuralIndex;
   const facts = [
-    knownCount(cov.okPageCount) ? "已读取 " + cov.okPageCount + " 页" : "",
-    knownCount(cov.completedUnits) ? "完成 " + cov.completedUnits + " 个检查单元" : "",
+    knownCount(cov.okPageCount) ? "已读取 " + cov.okPageCount + (structural ? " 个章节" : " 页") : "",
+    structural && knownCount(cov.fixedPreviewPageCount) ? "固定预览 " + cov.fixedPreviewPageCount + " 页" : "",
+    task.reviewMode !== "ai-only" && knownCount(cov.completedUnits) ? "完成 " + cov.completedUnits + " 个检查单元" : "",
     knownCount(summary?.returnedBatches) ? "正文有效返回 " + summary.returnedBatches +
       (knownCount(summary.planned) ? " / " + summary.planned : "") + " 批" : "",
     knownCount(model.calls) ? "本轮已计 " + model.calls + " 次请求" : "",
+    knownCount(model.usage?.total_tokens) ? "服务已报告用量 " + model.usage.total_tokens.toLocaleString() + " Token" : "",
   ].filter(Boolean);
-  const stage = {reading:"读取文档",local:"本机检查",ai:"AI 复核",saving:"生成清单"}[p.phase] ||
+  const stage = {reading:"读取文档",local:"定位原文",ai:"AI 审稿",saving:"生成清单"}[p.phase] ||
     {indexing:"读取文档",reviewing:"审查",aggregating:"生成清单"}[cov.failedAt];
   const details = [
     stage ? "停止阶段 · " + stage : "",
@@ -1491,12 +1861,15 @@ function renderFailure(task) {
 function materialSummary(task) {
   const m = task?.materials;
   if (!m?.main) return "";
+  if (m.count === 1 && m.files?.length === 1 && m.kind === "files") {
+    return /\.doc（转换）\.docx$/iu.test(m.main) ? "单份报告 · DOC 转换副本" : "单份报告";
+  }
   const cov = task.coverage?.materials;
   if (m.count === 1 && m.files?.length === 1 && task.archive?.materials) return "单份报告";
   const source = {folder:"文件夹",files:"多选文件",zip:"ZIP"}[m.kind] || "材料";
   const refs = m.files?.filter(f => f.path !== m.main).length || 0;
   const scope = Number.isInteger(cov?.checked) && Number.isInteger(cov.total) && cov.total > 0 ?
-    "已核对 " + cov.checked + " / " + cov.total + " 份佐证" : "佐证 " + refs + " 份";
+    (task.coverage?.fullReview ? "已读取 " : "已核对 ") + cov.checked + " / " + cov.total + " 份佐证" : "佐证 " + refs + " 份";
   return [source, m.count > 1 ? "本组第 " + m.index + " / " + m.count + " 份报告" : "",
     scope, cov?.limited?.length ? "受限 " + cov.limited.length + " 项" : ""].filter(Boolean).join(" · ");
 }
@@ -1517,9 +1890,17 @@ function renderMaterialCoverage(panel,task) {
   const details = ["主报告 · " + m.main];
   if (m.count > 1 && !task.comparisonId) details.push(comparisonNote(task));
   const totals = [Number.isInteger(cov?.rows) ? "读取佐证 " + cov.rows + " 行" : "",
-    Number.isInteger(cov?.pairs) ? "本机核对发现 " + cov.pairs + " 项差异" : "",
-    Number.isInteger(cov?.modelExcerpts) ? "AI 复核选用 " + cov.modelExcerpts + " 条摘录" : ""];
+    task.reviewMode !== "ai-only" && Number.isInteger(cov?.pairs) ? "旧版本机检查 " + cov.pairs + " 项差异" : "",
+    !task.coverage?.fullReview && knownCount(cov?.modelExcerpts) ? "计划选用 " + cov.modelExcerpts + " 条佐证摘录，逐行送审情况未知" : ""];
   if (totals.some(Boolean)) details.push(totals.filter(Boolean).join(" · "));
+  if (task.reviewMode === "ai-only") {
+    const descriptions = new Set();
+    for (const row of task.coverage?.materialRoles || []) {
+      const file = cov?.files?.[Number(row.file?.slice(1))-1];
+      if (file && row.role) descriptions.add(["AI 识别",file.path,row.role,row.reason].filter(Boolean).join(" · "));
+    }
+    if (descriptions.size) details.push(...descriptions);
+  }
   if (cov?.gapChecks) {
     const labels = {attachmentExplained:"佐证已说明", notFound:"所选范围未见", conflict:"材料冲突", limited:"受限待核"};
     const items = Object.entries(labels).filter(([key]) => cov.gapChecks[key] > 0)
@@ -1565,15 +1946,16 @@ function sameMaterials(a,b) {
 function renderPartialNote(task) {
   const cov = task.coverage || {};
   const notes = [];
-  if (cov.locationMethod === "structural" || cov.structuralIndex) notes.push("按章节和段落定位");
+  const structural = task.format === "docx" || cov.locationMethod === "structural" || !!cov.structuralIndex;
+  if (structural) notes.push("按章节和段落定位");
   else if (cov.totalPageCount) notes.push("共 " + cov.totalPageCount + " 页");
-  if (cov.okPageCount != null && !cov.structuralIndex) notes.push("完整读取 " + cov.okPageCount + " 页");
+  if (cov.okPageCount != null && !structural) notes.push("完整读取 " + cov.okPageCount + " 页");
   const warning = reviewWarning(task);
   if (warning) notes.push(warning);
   else {
     for (const page of cov.restrictedPages || []) {
       const reasons = (page.reasons || []).map(r => r.reason || r).join("、");
-      notes.push("第 " + page.pageNo + " 页受限" + (reasons ? "（" + reasons + "）" : ""));
+      notes.push("第 " + page.pageNo + (structural ? " 章受限" : " 页受限") + (reasons ? "（" + reasons + "）" : ""));
     }
     for (const unit of cov.restrictedUnits || []) notes.push(unit.reason || unit.unitId + " 未完成");
   }
@@ -1621,14 +2003,15 @@ function visionSummary(task) {
   const imageProgress = planned ? (active ? "计划读图 " + planned :
     "图页复核 " + (vision.reviewedPages?.length || 0) + "/" + planned) + " 页" :
     vision.status === "completed" ? "无待读图页" : "";
+  const budget = savedPlan(task).modelCallLimit;
   return ["图文复核", phase,
     active && vision.plannedReadBatches ? "转录 " + (vision.readBatches || 0) + "/" + vision.plannedReadBatches + " 批" : "",
     vision.textBatches ? "文字 " + (vision.coveredTextBatches || 0) + "/" + vision.textBatches + " 批" +
       (textGaps ? "（" + textGaps + " 页未查全）" : "") : "",
     imageProgress,
-    (active || vision.estimatedCalls > savedPlan(task).modelCallLimit) && vision.estimatedCalls ?
+    (active || budget === "all" || vision.estimatedCalls > budget) && vision.estimatedCalls ?
       "预计 " + vision.estimatedCalls + " 次" : "",
-    "上限 " + savedPlan(task).modelCallLimit + " 次"].filter(Boolean).join(" · ");
+    knownCount(budget) ? "上限 " + budget + " 次" : ""].filter(Boolean).join(" · ");
 }
 
 function recordedPages(task) {
@@ -1738,7 +2121,7 @@ function pauseReview() {
 async function resumeReview(event) {
   const task = state.currentTask;
   if (!task || task.status !== "interrupted" || $("btn-resume").disabled) return;
-  if (task.modelConfigId === "rules-only") {
+  if (task.reviewMode !== "ai-only") {
     $("interrupted-reason").textContent = "该任务创建于旧版本。请重新选择文件，并配置 AI 开始新审查。";
     return;
   }
@@ -1819,14 +2202,18 @@ function applyFilters() {
 function reviewGaps(task) {
   const cov = task.coverage || {}, summary = task.reviewSummary;
   const receipts = cov.chapterReview?.semantic?.receipts;
-  if (!Array.isArray(receipts) || summary?.legacy && !summary.coverageLimited) return [];
+  if (cov.fullReview || !Array.isArray(receipts) || summary?.legacy && !summary.coverageLimited) return [];
   const label = summary?.unitLabel === "章节" || cov.structuralIndex || task.format === "docx" ? "章" : "页";
   const status = {failed:"未获得有效返回",skipped:"已跳过",partial:"部分内容待核实"};
   return receipts.flatMap((row,i) => {
     if (!row || !Object.hasOwn(status,row.status) || (summary?.legacy && row.status === "partial")) return [];
+    // Older summaries have no ownership fields. Never project another round's range.
+    if (["projectId","taskId","documentVersion","resultId"].some(k => row[k] != null && row[k] !== task[k])) return [];
+    const number = /^semantic-(\d+)$/.exec(row.agentId || "");
+    if (row.agentId && (!number || !Number.isSafeInteger(+number[1]) || +number[1] < 1)) return [];
     const position = knownCount(row.start) && row.start > 0 && knownCount(row.end) && row.end >= row.start ?
       "（第 " + row.start + (row.end === row.start ? "" : "–" + row.end) + " " + label + "）" : "";
-    return ["正文第 " + (i+1) + " 批" + position + " · " + status[row.status]];
+    return ["正文第 " + (number ? +number[1] : i+1) + " 批" + position + " · " + status[row.status]];
   });
 }
 
@@ -1834,17 +2221,18 @@ function reviewBatchDetails(summary) {
   if (!summary) return [];
   const batch = (label,value) => knownCount(value) ? label + " " + value + " 批" : "";
   const units = reviewUnits(summary);
+  const all = summary.unitLabel === "项";
   return [
-    [batch("正文计划",summary.planned),batch("已发起",summary.submittedBatches),
+    [batch(all ? "核查请求" : "正文计划",summary.planned),batch("已发起",summary.submittedBatches),
       batch("有效返回",summary.returnedBatches),batch("失败",summary.failedBatches),
       batch("跳过",summary.skippedBatches)].filter(Boolean).join(" · "),
-    [units("发起复核",summary.submittedUnits),units("返回覆盖",summary.reviewedUnits),
-      knownCount(summary.attempts) ? "正文请求 " + summary.attempts + " 次（含重试）" : ""].filter(Boolean).join(" · "),
+    [units("发起复核",summary.submittedUnits),units(all ? "主稿确认" : "返回覆盖",summary.reviewedUnits),
+      knownCount(summary.attempts) ? (all ? "本轮请求 " : "正文请求 ") + summary.attempts + " 次（含重试）" : ""].filter(Boolean).join(" · "),
   ].filter(Boolean);
 }
 
 function reviewUnits(summary) {
-  const label = summary.unitLabel === "章节" ? "个章节" : summary.unitLabel === "页" ? "页" : "";
+  const label = summary.unitLabel === "章节" ? "个章节" : summary.unitLabel === "页" ? "页" : summary.unitLabel === "项" ? "项" : "";
   return (prefix,count,ratio = true) => label && knownCount(count) ? prefix + " " + count +
     (ratio && knownCount(summary.totalUnits) ? " / " + summary.totalUnits : "") + " " + label : "";
 }
@@ -1852,11 +2240,13 @@ function reviewUnits(summary) {
 function reviewWarning(task) {
   const summary = task.reviewSummary;
   if (summary?.legacy && summary.coverageLimited === false && !ProgressView.limited(task)) return "";
+  if (task.coverage?.fullReview && !ProgressView.limited(task)) return "";
   const diagnosis = task.coverage?.modelReview?.diagnostic;
   let notes = (task.restrictedNote || "").split("；").filter(Boolean);
   if (diagnosis?.title && diagnosis.advice) {
     notes = notes.filter(note => !/^模型复核受限[：:]/.test(note));
-    notes.push(diagnosis.title + diagnosis.advice);
+    notes.push(task.coverage?.fullReview && diagnosis.code === "receipt" ?
+      "部分位置缺少有效判断。请在「覆盖明细」中核对位置、补查缺项或转人工。" : diagnosis.title + diagnosis.advice);
   }
   const gaps = reviewGaps(task);
   if (gaps.length && diagnosis) {
@@ -1890,7 +2280,7 @@ function renderReviewSummary(task,tier) {
   const submitted = units("已发起",submittedUnits) || batches("已发起",submittedBatches);
   const range = [!knownCount(submittedUnits) && !knownCount(reviewedUnits) ? units("共",summary.totalUnits,false) : "",
     submitted, batches("有效返回",returnedBatches),
-    !submitted || submittedUnits !== reviewedUnits ? units("已覆盖",reviewedUnits) : "",
+    !submitted || submittedUnits !== reviewedUnits ? units("已确认",reviewedUnits) : "",
     summary.failedBatches > 0 ? "失败 " + summary.failedBatches + " 批" : "",
     summary.skippedBatches > 0 ? "跳过 " + summary.skippedBatches + " 批" : ""].filter(Boolean);
   const count = (label,value) => knownCount(value) ? label + " " + value + " 条" : "";
@@ -1901,21 +2291,47 @@ function renderReviewSummary(task,tier) {
     $(id).hidden = !contents;
     $(id).replaceChildren(reviewNode("strong",label),contents);
   };
-  line("review-range","正文复核",range);
+  const full = task.coverage?.fullReview;
+  const validText = knownCount(returnedBatches) ? "格式有效 " + returnedBatches +
+    (knownCount(submittedBatches) ? " / " + submittedBatches : "") + " 批" : "";
+  const priorText = full?.reusedConfirmed ? "沿用已核回执 " + full.reusedConfirmed + " 个" :
+    full?.reused ? "继承历史尝试 " + full.reused + " 批" : "";
+  line("review-range",full ? "请求记录" : "正文复核",full ?
+    [batches("已发起",submittedBatches),validText,priorText] : range);
   line("review-candidates","AI 候选",tally);
   button.hidden = summary.legacy || !(pending > 0);
   if (!button.hidden) button.title = "本轮转入 " + pending + " 条，含已处理的候选，可按状态单独导出";
   formal.hidden = ![formalAI,formalLocal,formalJoint].every(knownCount);
-  formal.textContent = formal.hidden ? "" : ["清单来源", count("AI",formalAI),
+  const aiOnly = task.reviewMode === "ai-only";
+  formal.textContent = formal.hidden ? "" : aiOnly ?
+    "清单来源 · " + count("AI",formalAI) : ["清单来源", count("AI",formalAI),
     count("本地规则",formalLocal),count("共同命中",formalJoint)].join(" · ");
   const facts = [...reviewBatchDetails(summary),...reviewGaps(task)];
+  const usage = task.coverage?.modelReview?.usage;
+  if (usage?.total_tokens) facts.push("本轮模型报告用量 " + usage.total_tokens.toLocaleString() + " Token。");
+  if (aiOnly && task.coverage?.reviewSkills?.skills?.length)
+    facts.push("AI 采用的审查方法 · "+task.coverage.reviewSkills.skills.map(s=>s.name).join("、"));
+  if (full) {
+    facts.unshift("格式有效按本轮已发请求统计。逐项确认另需编号、原文证据和判断通过。请在「覆盖明细」核对待补查、读取缺口与人工项。");
+    if (full.reused) facts.push("继承 " + full.reused + " 批历史尝试，含曾经失败的请求。历史尝试与本轮新请求分开计数。");
+    if (!aiOnly && returned>0 && admitted===0) facts.push("本轮 AI 候选均未直接进入正式清单。请按「清单来源」区分本机规则、AI 和共同命中。");
+  }
+  const language = task.coverage?.languageReview;
+  if (language) {
+    if (language.program || language.output) facts.push("主稿中识别到程序语句 " +
+      language.program + " 处、输出记录 " + language.output + " 处。按技术语法处理，仍核对数值和前后口径。");
+    if (language.configuredTerms) facts.push("本轮词表 " + language.configuredTerms +
+      " 条，主稿匹配 " + language.matchedTerms + " 条。词条外的疑点仍会列出。");
+  }
   if (summary.legacy && !knownCount(returnedBatches)) facts.push("旧版未记录正文批次的有效返回数。");
   if (summary.legacy && knownCount(summary.totalUnits) && !knownCount(reviewedUnits))
     facts.push("旧版未记录逐" + (summary.unitLabel === "章节" ? "章" : "页") + "复核范围，以上总数来自稿件。");
-  if (knownCount(admitted)) facts.push("初核通过的候选会与本地规则意见合并。清单来源按" + tier + "档逐条统计，共同命中单独计数。");
+  if (aiOnly) facts.push("AI 结合原文决定意见、级别和合并方式。依据待补充的疑点请单独核实。");
+  else if (knownCount(admitted)) facts.push("初核通过的候选在旧版中会与本地规则意见合并。清单来源按" + tier + "档逐条统计，共同命中单独计数。");
   if (pending > 0) facts.push("转人工共 " + pending + " 条，含已处理的候选。人工核实记录随本轮保存，单独导出。");
   if (rejected > 0) {
-    facts.push("过滤 " + rejected + " 条，仅保留" + (summary.exclusions?.length ? "原因统计。" : "数量统计。"));
+    facts.push("过滤 " + rejected + " 条，" + (task.coverage?.fullReview?.candidates?.length ?
+      "在「覆盖明细」的候选核验中查看原因与位置。" : "仅保留" + (summary.exclusions?.length ? "原因统计。" : "数量统计。")));
     for (const item of summary.exclusions || []) {
       if (item?.reason && knownCount(item.count)) facts.push(item.reason + " · " + item.count + " 条");
     }
@@ -1967,10 +2383,14 @@ function renderResultsMeta() {
     partial: cov.pdfVision?.enabled ? "AI 图文审稿部分受限" : "AI 语义审稿部分受限", failed: "AI 审稿失败，保留规则结果"};
   const reviewed = task.reviewSummary && (model?.status === "completed" ||
     (task.reviewSummary.legacy && model?.status === "partial" && !ProgressView.limited(task)));
-  const mode = reviewed ? "AI 已复核" : modes[model?.status] || "历史记录";
+  const mode = task.reviewMode === "ai-only" ?
+    (ProgressView.limited(task) ? "AI 审查部分完成" : "AI 审查完成") :
+    (reviewed ? "旧版 AI 已复核" : modes[model?.status] || "历史记录");
   $("review-mode").textContent = [mode,
     model?.status === "disabled" ? "" : taskModelLabel(task),
-    model?.calls ? "已计 " + model.calls + " 次" : ""].filter(Boolean).join(" · ");
+    model?.calls ? "已计 " + model.calls + " 次" : "",
+    !cov.fullReview && model && model.status !== "disabled" ? "逐项核验情况未知" : ""].filter(Boolean).join(" · ");
+  ReviewCoverage.render("results",task);
   renderReviewSummary(task,tierName);
   renderVisionCoverage($("results-vision"), task);
   renderMaterialCoverage($("results-materials"),task);
@@ -2045,6 +2465,90 @@ function putExcerpt(container, ref, text) {
   container.append(text.slice(0,match.index), highlighted, text.slice(match.index+match[0].length));
 }
 
+// Context is a local read projection. An expanded block belongs only to the
+// loaded result object, never to another document with the same issue number.
+const expandedContexts = new WeakSet();
+let contextSerial = 0;
+
+function quoteWithContext(data,item,index,quote,link = null) {
+  quote.classList.add("finding-quote");
+  const refs = data?.contexts;
+  if (!refs) {
+    if (link) link.append(quote);
+    return link || quote;
+  }
+  // Do not let an omitted middle reference shift the remaining comparisons.
+  const group = Object.hasOwn(refs,item.id) ? refs[item.id] : null;
+  const row = Array.isArray(group) && group.length === (item.related?.length || 0)+1 ? group[index] : null;
+  const entry = row && typeof row === "object" ? row : {};
+  const found = entry.found === true;
+  const table = entry.kind === "table";
+  const text = value => typeof value === "string" ? value.trim() : "";
+  const box = reviewNode("div","","quote-block");
+  const passage = reviewNode("span","","quote-passage");
+  const parts = [];
+  function surrounding(value, label, tail) {
+    const full = found && text(value);
+    if (!full) return;
+    const node = reviewNode("span","","quote-context");
+    if (!table) node.append(reviewNode("span",label,"context-label"));
+    // Keep the words nearest the excerpt. For tables, keep the leading row
+    // and column labels supplied by the service, including workbook addresses.
+    const singleLine = full.replace(/\s*[\n\r]\s*/g," ");
+    const chars = Array.from(singleLine);
+    const limit = table ? 32 : 24;
+    const preview = chars.length <= limit ? singleLine :
+      tail && !table ? "…" + chars.slice(-limit).join("").replace(/^[，。；、\s]+/u,"") :
+      chars.slice(0,limit).join("").trimEnd() + "…";
+    const body = document.createTextNode(preview);
+    if (preview !== full) parts.push({body,preview,full});
+    node.append(body);
+    passage.append(node);
+  }
+  surrounding(entry.before,"上文",true);
+  if (!quote.textContent.trim()) quote.textContent = (found && text(entry.focus)) || "未保存摘录";
+  passage.append(quote);
+  surrounding(entry.after,"下文",false);
+  const note = text(entry.note) || (!found ? "该位置暂未核实，保留已存摘录。" :
+    passage.childElementCount === 1 ? "该位置没有可显示的相邻内容。" : "");
+  if (note) passage.append(reviewNode("span",note,"context-note"));
+  if (!found) box.classList.add("context-unavailable");
+  if (link) link.append(passage);
+  box.append(link || passage);
+  if (parts.length || quote.textContent.length > 52 || quote.textContent.split("\n",5).length > 3) {
+    const location = index ? "对照 " + index : "主位置";
+    const prefix = item.number || (/^\d+$/.test(item.id) ? item.id : "");
+    const toggle = actionButton("","plain context-toggle",() => {
+      if (expandedContexts.has(entry)) expandedContexts.delete(entry);
+      else expandedContexts.add(entry);
+      update();
+      // Keep the context in view even when the scroller was at its lower
+      // edge. For very long extracts bring the start of the quotation back.
+      const pane = box.closest(".table-wrap,#triage-scroll,#comparison-scroll");
+      if (!pane) return;
+      const inset = pane.querySelector("thead,#comparison-filters")?.offsetHeight || 0;
+      const bounds = pane.getBoundingClientRect(), rect = box.getBoundingClientRect();
+      if (rect.top >= Math.max(bounds.top + inset,0) && rect.bottom <= Math.min(bounds.bottom,innerHeight)) return;
+      const room = Math.min(pane.clientHeight-inset,innerHeight);
+      const focus = rect.height > room ? quote : box;
+      focus.scrollIntoView({block:focus.offsetHeight > room ? "start" : "center",inline:"nearest"});
+    });
+    passage.id = "quote-passage-" + (++contextSerial);
+    toggle.setAttribute("aria-controls",passage.id);
+    const update = () => {
+      const expanded = expandedContexts.has(entry);
+      for (const p of parts) p.body.data = expanded ? p.full : p.preview;
+      box.classList.toggle("context-folded",!expanded);
+      toggle.textContent = (expanded ? "收起" : "展开") + (parts.length ? "上下文" : "摘录");
+      toggle.setAttribute("aria-label",[toggle.textContent,prefix && "意见 "+prefix,location].filter(Boolean).join(" · "));
+      toggle.setAttribute("aria-expanded",String(expanded));
+    };
+    update();
+    box.append(toggle);
+  }
+  return box;
+}
+
 /* 渲染清单表格 */
 function renderFindings(findings) {
   const tbody = $("findings-body");
@@ -2053,6 +2557,8 @@ function renderFindings(findings) {
 
   // 服务端返回顺序即编号顺序（BE07 按主位置排序后编号），前端不再重排。
   const sorted = findings;
+  const data = state.allTierFindings[state.currentTier];
+  $("context-heading").hidden = !data?.contexts || !sorted.length;
 
   if (sorted.length === 0) {
     emptyDiv.hidden = false;
@@ -2095,6 +2601,11 @@ function renderFindings(findings) {
         readImage ? "AI 读图" : f.directions.length === 1 ? "AI 语义审稿" : "AI 与规则";
       tdCat.appendChild(badge);
     }
+    const inspect = actionButton("查证详情", "plain inspect-open", () => inspectFinding(f,inspect));
+    inspect.setAttribute("aria-label","意见 " + f.id + " 查证详情");
+    inspect.setAttribute("aria-haspopup","dialog");
+    inspect.setAttribute("aria-controls","inspect-dialog");
+    tdCat.appendChild(inspect);
     tr.appendChild(tdCat);
 
     // 原文位置（FE05：点击打开主位置证据回看）
@@ -2117,7 +2628,9 @@ function renderFindings(findings) {
     // 原文摘录
     const tdExc = document.createElement("td");
     tdExc.className = "col-excerpt";
-    putExcerpt(tdExc, f.source, f.source?.excerpt || "");
+    const primary = reviewNode("span");
+    putExcerpt(primary, f.source, f.source?.excerpt || "");
+    tdExc.appendChild(quoteWithContext(data,f,0,primary));
     tr.appendChild(tdExc);
 
     // 对照位置与内容（FE10：保留所有 related 证据 + checkedScope 已查范围；
@@ -2132,15 +2645,11 @@ function renderFindings(findings) {
       position.textContent = formatSource(r);
       span.appendChild(position);
       const quote = r?.excerpt || r?.content;
-      if (quote) {
-        const excerpt = document.createElement("span");
-        excerpt.className = "comparison-quote";
-        putExcerpt(excerpt, r, " " + quote);
-        span.appendChild(excerpt);
-      }
+      const excerpt = reviewNode("span","","comparison-quote");
+      if (quote) putExcerpt(excerpt, r, " " + quote);
       span.title = "点击查看对照证据";
       span.onclick = () => openEvidence(f.id, "related", i, span);
-      tdRel.appendChild(span);
+      tdRel.appendChild(quoteWithContext(data,f,i+1,excerpt,span));
     });
     const scopeText = formatCheckedScope(f.checkedScope);
     if (scopeText) {
@@ -2221,6 +2730,8 @@ async function switchTier(tier, opening = false) {
   const seq = ++tierSwitchSeq;
   const task = state.currentTask;
   if (!task?.resultId) return;
+  ReviewInspection.close();
+  ReviewCoverage.close();
   TriageReview.close();
   setResultsLoading(true);
   if (state.evidence.open) closeEvidence();
@@ -2257,8 +2768,11 @@ async function switchTier(tier, opening = false) {
   }
   if (opening && !state.history.open) setPage("results");
   state.currentResultId = task.resultId;
-  task.coverage = data.header.checkedScope;
+  task.coverage = data.header.checkedScope || data.coverage || task.coverage;
+  task.modelCallLimit = data.modelCallLimit ?? task.coverage?.modelCallLimit ?? task.modelCallLimit;
   task.reviewSummary = data.reviewSummary;
+  task.thinkingMode = data.thinkingMode || data.header.thinkingMode || task.thinkingMode;
+  task.reviewMode = data.reviewMode || data.header.reviewMode || task.reviewMode;
   task.progress = data.progress || task.progress;
   task.modelIdentity = data.modelIdentity || data.header.modelIdentity || task.modelIdentity;
   task.modelConfigId = data.modelConfigId || task.modelConfigId;
@@ -2283,14 +2797,18 @@ function changeTier() {
 /* 新任务/重开任务时清空三档缓存与筛选（避免跨任务串档） */
 function setResultsLoading(busy) {
   $("results-panel").setAttribute("aria-busy", String(busy));
-  for (const id of ["btn-export-excel","btn-export-word","btn-recheck","btn-vision-records","btn-result-skills","filter-skill","filter-error","filter-warning","filter-clear","category-select","results-office","results-office-file","triage-open","review-breakdown"]) {
+  for (const id of ["btn-export-excel","btn-export-word","btn-recheck","btn-vision-records","btn-result-skills","filter-skill","filter-error","filter-warning","filter-clear","category-select","results-office","results-office-file","triage-open","review-breakdown","coverage-results-open"]) {
     $(id).disabled = busy || !state.resultHeader;
   }
 }
 
 function resetTierCache() {
   ++tierSwitchSeq;
+  ReviewInspection.close();
+  ReviewCoverage.close();
   TriageReview.close();
+  ReviewCoverage.render("results",null);
+  ReviewCoverage.render("status",null);
   renderReviewSummary(null);
   ProgressView.notice(null);
   state.currentTier = DEFAULT_TIER;
@@ -2309,6 +2827,7 @@ function resetTierCache() {
     $(id).textContent = "";
   }
   $("findings-empty").hidden = true;
+  $("context-heading").hidden = true;
   $("findings-body").replaceChildren();
   $("coverage-note").hidden = true;
   $("vision-report").hidden = true;
@@ -2405,7 +2924,10 @@ function openExportPanel(fmt) {
     `导出${TIER_NAMES[state.currentTier] || state.currentTier}档全部 ${state.allFindings.length} 条`
     + `（Error ${state.allFindings.filter((f) => f.severity === "Error").length}`
     + ` / Warning ${state.allFindings.filter((f) => f.severity === "Warning").length}）。`
-    + "临时筛选只影响屏幕，不影响导出内容。";
+    + "临时筛选只影响屏幕，不影响导出内容。" + (state.currentTask.coverage?.fullReview ?
+      "另附本轮覆盖、未完成项和范围说明。" : "")
+    + (state.allTierFindings[state.currentTier]?.contexts && state.allFindings.length ?
+      "按意见序号查看「原文上下文」" + (fmt==="xlsx" ? "工作表。" : "附录。") : "");
   $("export-ids-note").textContent =
     taskModelLabel(state.currentTask) + " · " + `任务 ${ex.ids.taskId} · 版本 ${ex.ids.documentVersion} · 结果 ${ex.ids.resultId}`;
 
@@ -2490,6 +3012,8 @@ function saveDownload(blob,name) {
 }
 
 function closeReviewDialogs() {
+  ReviewInspection.close();
+  ReviewCoverage.close();
   OfficePreview.close();
   TriageReview.close();
   RoundDiff.close();
@@ -2502,6 +3026,662 @@ function reviewNode(tag,text = "",style = "") {
   element.className = style;
   return element;
 }
+
+// 任务在本机排队后清点，用户最后确认时由后端重新核对快照与指纹。
+// 点击取消、窗口关闭、旧回执迟到均保留未启动的任务。
+const ReviewScope = (() => {
+  const el = name => $("scope-" + name);
+  const node = reviewNode;
+  let current;
+
+  function expandable(text, rows, describe) {
+    const box = node("details");
+    box.append(node("summary",text));
+    box.ontoggle = () => {
+      if (!box.open || box.childElementCount > 1) return;
+      const body = node("div");
+      box.append(body);
+      let start = 0;
+      const more = node("button","继续显示","plain");
+      more.type = "button";
+      more.onclick = () => {
+        more.remove();
+        for (const row of rows.slice(start,start + 100)) body.append(node("p",describe(row)));
+        start += 100;
+        if (start < rows.length) body.append(more);
+      };
+      more.onclick();
+    };
+    return box;
+  }
+
+  function display(view) {
+    const {files,gaps,excluded,known} = view.scope;
+    const hasSheets = files.some(file => /\.xlsx$/i.test(file.path));
+    el("hidden-option").hidden = !hasSheets;
+    const body = el("body");
+    body.replaceChildren();
+    if (!known) body.append(node("p","有文件未能完整清点，实际范围未知。请查看原因，必要时补充可读版本。","coverage-alert"));
+    const problem = item => [item.report !== item.path && item.report,item.path,item.location,item.reason].filter(Boolean).join(" · ");
+    if (gaps.length) {
+      const gap = expandable("读取缺口 " + gaps.length + " 处，完成后仍需人工核实",gaps,problem);
+      gap.id = "scope-gaps";
+      gap.className = "coverage-alert";
+      gap.open = true;
+      body.append(gap);
+    }
+    if (view.scope.warnings?.length) {
+      const warnings = expandable("发送范围提醒 " + view.scope.warnings.length + " 处",view.scope.warnings,problem);
+      warnings.id = "scope-warnings";
+      warnings.open = true;
+      body.append(warnings);
+    }
+    if (excluded.length) {
+      const skip = expandable("本轮排除 " + excluded.length + " 处，查看位置和原因",excluded,problem);
+      skip.id = "scope-excluded";
+      body.append(skip);
+    }
+    const mains = files.filter(file => file.role === "main");
+    const linked = new Set(files.filter(file => file.role !== "main").map(file => file.report));
+    const vision = view.scope.sendPdfImages ?? view.task.pdfVision;
+    const comparison = view.scope.comparisonMembers || [];
+    const cross = comparison.length > 1 ? "你已选择 AI 互查。还会将以下主报告的可读原文分组对照，额外请求模型：" +
+      comparison.join("、") + "。佐证只用于各自单稿。" : "";
+    el("notice").textContent = (files.length > mains.length ?
+      "发送下列主稿和已选佐证的可读文字、数值和相关上下文。" :
+      "本次仅发送主稿的可读文字、数值和相关上下文，未选择佐证。") +
+      (vision ? "图文审查会发送选定 PDF 主稿的各页图像，可能包含页眉、页脚等内容。" : "") +
+      cross + fullReviewCost;
+    body.append(node("h3",mains.length + " 份主稿 · " + (files.length - mains.length) + " 次佐证关联"));
+    for (const file of files) {
+      const section = node("section");
+      const counts = [knownCount(file.rows) ? file.rows + (file.role === "main" ? " 处" : " 行") : "",
+        knownCount(file.cells) && file.cells > 0 ? file.cells + " 个单元格" : ""].filter(Boolean).join(" · ");
+      section.append(node("strong",(file.role === "main" ? "主稿" : "佐证") + " · " + file.path));
+      if (mains.length > 1 && file.role === "main" && !linked.has(file.path))
+        section.append(node("p","本稿未选择佐证。","coverage-alert"));
+      const detail = [mains.length > 1 && file.report && file.role !== "main" ? "对应 " + file.report : "",counts,
+        ...(file.tables || []),...(file.sheets || [])].filter(Boolean);
+      if (detail.length) section.append(node("p",detail.join(" · "),"sub"));
+      if (file.sha256) section.append(node("small","文件版本 " + file.sha256,"hint"));
+      if (file.items?.length) section.append(expandable("查看 " + file.items.length + " 个位置",file.items,
+        item => [item.location,...(item.cells || [])].filter(Boolean).join(" · ")));
+      body.append(section);
+    }
+    el("message").textContent = view.includeHidden ? "本次将包含隐藏内容，请再次确认授权。" : "请确认已获准发送这些内容。";
+    el("confirm").disabled = false;
+  }
+
+  function fail(message) {
+    el("confirm").disabled = true;
+    el("reload").hidden = false;
+    el("message").textContent = message || "清点未成功。请重新清点，或在审查历史中重新打开这轮任务。";
+  }
+
+  async function load(view) {
+    const version = ++view.version;
+    view.scope = null;
+    view.includeHidden = el("hidden").checked;
+    el("message").textContent = "正在本机清点，尚未发送稿件。";
+    el("body").replaceChildren();
+    el("reload").hidden = el("confirm").disabled = true;
+    const result = await Api.reviewScope({...view.ids,includeHidden:view.includeHidden});
+    if (current !== view || version !== view.version) return;
+    const scope = result.data;
+    if (!result.ok || !scope?.fingerprint || scope.includeHidden !== view.includeHidden ||
+        !Array.isArray(scope.files) || !scope.files.length || !Array.isArray(scope.gaps) ||
+        !Array.isArray(scope.excluded) || typeof scope.known !== "boolean") return fail(result.error?.message);
+    view.scope = scope;
+    display(view);
+  }
+
+  function finish(approved) {
+    if (!current) return;
+    const view = current;
+    current = null;
+    hideModal("scope-dialog");
+    el("body").replaceChildren();
+    view.resolve(approved);
+  }
+
+  async function confirm() {
+    const view = current;
+    if (!view?.scope || view.saving || view.includeHidden !== el("hidden").checked) return;
+    if (state.projectId !== view.ids.projectId || state.modelConfigId !== view.task.modelConfigId) return finish(false);
+    $("btn-tour-scope").disabled = true;
+    view.saving = el("cancel").disabled = el("hidden").disabled = el("confirm").disabled = true;
+    el("message").textContent = "正在核对文件版本和发送范围…";
+    const result = await Api.authorizeScope({...view.ids,includeHidden:view.includeHidden,fingerprint:view.scope.fingerprint});
+    if (current !== view) return;
+    $("btn-tour-scope").disabled = false;
+    view.saving = el("cancel").disabled = el("hidden").disabled = false;
+    if (!result.ok || result.data?.fullReview !== true) return fail(result.error?.message);
+    view.task.fullReview = true;
+    view.task.includeHidden = view.includeHidden;
+    finish(true);
+  }
+
+  function authorize(task) {
+    if (current || !hasModel() || task.projectId !== state.projectId ||
+        task.modelConfigId !== state.modelConfigId) return false;
+    return new Promise(resolve => {
+      current = {task,ids:{projectId:task.projectId,taskId:task.taskId,modelConfigId:task.reselectedModelId},resolve,version:0};
+      $("btn-tour-scope").disabled = false;
+      el("hidden").checked = false;
+      el("hidden-option").hidden = true;
+      el("target").textContent = (profile.remote ? "外部服务" : "本机服务") + " · " + modelLabel(profile) + " · " + thinkingLabel(task);
+      el("notice").textContent = "";
+      el("dialog").oncancel = event => {
+        event.preventDefault();
+        if (!current?.saving) finish(false);
+      };
+      el("cancel").onclick = () => finish(false);
+      el("confirm").onclick = confirm;
+      el("hidden").onchange = el("reload").onclick = () => load(current);
+      showModal("scope-dialog");
+      load(current);
+    });
+  }
+  return {authorize};
+})();
+
+// 主稿、佐证、配对和综合复核各自计数。列表分页仅影响当前视图。
+const ReviewCoverage = (() => {
+  const el = name => $("coverage-" + name);
+  const node = reviewNode;
+  const groups = {main:"主稿",material:"佐证",relation:"对照关系",synthesis:"综合复核",recheck:"候选复核"};
+  const statuses = {confirmed:"已核对",pending:"待补查",manual:"待人工核实",recheck:"已安排复核",gap:"读取缺口",
+    excluded:"已排除",admitted:"初核通过",accepted:"初核通过",rejected:"已过滤",filtered:"已过滤"};
+  const size = 25;
+  let view;
+
+  const decisions = {matched:"两处一致",different:"存在差异",reviewed:"已核对"};
+  function checked(row) {
+    const record = row.manualReview;
+    return row.status === "manual" && typeof record?.revision==="string" && !!record.revision &&
+      Object.hasOwn(decisions,record.decision) && !!record.at &&
+      (row.group==="relation" && row.attempts===0 ?
+        record.decision!=="reviewed" && typeof record.mainId==="string" && !!record.mainId :
+        record.decision==="reviewed" && record.mainId==="");
+  }
+
+  function decisionButton(key,label,handler) {
+    const control = node("button",label,"tinted");
+    control.type = "button";
+    control.dataset.coverageAction = key;
+    control.onclick = handler;
+    return control;
+  }
+
+  function chooseSource(row,article) {
+    const owner = view;
+    const source = row.sources?.[0];
+    const mains = owner.mainChoices ??= owner.lists.main.filter(m => m.id && m.sources?.[0]?.text);
+    if (!source?.text || !mains.length) {
+      article.append(node("p","本轮缺少可供对照的原文。请核对原始文件，先保留待人工状态。","hint"));
+      return;
+    }
+    const panel = node("div","","coverage-editor");
+    const find = node("input");
+    find.type = "search";
+    find.placeholder = "按主稿位置或原文查找";
+    find.setAttribute("aria-label","查找主稿位置");
+    find.autocomplete = "off";
+    find.spellcheck = false;
+    const picker = node("select");
+    picker.setAttribute("aria-label","选择本轮主稿位置");
+    const suggested = new Set(row.possible || []);
+    const count = node("p","","hint");
+    count.role = "status";
+    const pair = node("div","","coverage-pair");
+    const left = node("div"), right = node("div");
+    const original = node("p",source.text,"coverage-source");
+    original.tabIndex = 0;
+    left.append(node("strong","佐证 · " + (source.location || row.location)),original);
+    pair.append(left,right);
+    const options = node("div","","row");
+    const actions = ["matched","different"].map(key => decisionButton(key,decisions[key],() => {
+      if (picker.value && live(owner)) prepare("confirm",row,key,picker.value);
+    }));
+    const dismiss = decisionButton("dismiss","暂不核对",() => {
+      panel.remove();
+      button.hidden = false;
+      button.focus();
+    });
+    dismiss.className = "plain";
+    options.append(...actions,dismiss);
+    function display() {
+      const main = mains.find(m=>m.id===picker.value);
+      for (const button of actions) button.disabled = !main;
+      if (!main) {
+        right.replaceChildren(node("p","选择主稿位置后在这里对照原文。","hint"));
+        return;
+      }
+      const excerpt = node("p",main.sources[0].text,"coverage-source");
+      excerpt.tabIndex = 0;
+      right.replaceChildren(node("strong",locationLabel(main)),excerpt);
+    }
+    const more = decisionButton("more","继续显示",()=>extend());
+    let found = [], shown = 0;
+    function extend() {
+      // Keep the initial picker bounded for large reports. Further groups and direct ID search remain available.
+      const end = Math.min(found.length,shown+100);
+      const entries = document.createDocumentFragment();
+      while (shown<end) {
+        const main = found[shown++];
+        const title = [suggested.has(main.id) ? "可能对应" : "",locationLabel(main),main.sources[0].text.slice(0,36)];
+        entries.append(new Option(title.filter(Boolean).join(" · "),main.id));
+      }
+      picker.append(entries);
+      count.textContent = found.length ? "已列出 "+shown+" / "+found.length+" 处主稿位置" : "没有匹配的主稿位置，请调整关键词。";
+      more.hidden = shown>=found.length;
+    }
+    function filter() {
+      const q = find.value.trim().toLowerCase();
+      const ordinary = [], possible = [], exact = [];
+      for (const main of mains) {
+        if (q && ![main.id,main.location,main.sources[0].text].some(s=>s?.toLowerCase().includes(q))) continue;
+        (main.id.toLowerCase()===q ? exact : suggested.has(main.id) ? possible : ordinary).push(main);
+      }
+      found = [...exact,...possible,...ordinary];
+      shown = 0;
+      picker.replaceChildren(new Option("请选择本轮主稿位置",""));
+      extend();
+      display();
+    }
+    find.oninput = filter;
+    picker.onchange = display;
+    const meta = node("div","","row");
+    meta.append(count,more);
+    panel.append(node("strong","人工对照"),find,picker,meta,pair,
+      node("p","请核对对象、时点与单位。依据不足时选「暂不核对」。决定只保存在本机，不增加 AI 确认数。","hint"),options);
+    const button = decisionButton("choose","选择主稿核对",()=>{
+      if (!live(owner) || owner.busy || owner.action) return;
+      button.hidden = true;
+      article.append(panel);
+      find.value = "";
+      filter();
+      find.focus();
+    });
+    article.append(button);
+  }
+
+  function humanAction(row,body) {
+    if (row.status!=="manual" || !row.group || !row.id) return;
+    const mark = row.manualReview;
+    if (checked(row)) {
+      const main = mark.mainId && view.lists.main.find(r=>r.id===mark.mainId);
+      body.append(node("p",["本机记录",decisions[mark.decision],
+        main ? locationLabel(main) : (mark.mainId ? "所选主稿位置" : ""),localDate(mark.at)].filter(Boolean).join(" · "),"coverage-reviewed"));
+      if (view.editable) body.append(decisionButton("undo","撤销人工核对",
+        ()=>prepare("undo",row,mark.decision,mark.mainId || "")));
+      return;
+    }
+    if (!view.editable || mark) return;
+    if (row.group==="relation" && row.attempts===0) chooseSource(row,body);
+    else body.append(decisionButton("reviewed","标记人工已核对",()=>prepare("confirm",row,"reviewed","")));
+  }
+
+
+  function render(area,task) {
+    const panel = el(area), data = task?.coverage?.fullReview;
+    panel.hidden = !data;
+    const content = panel.firstElementChild;
+    content.replaceChildren();
+    if (!data) return;
+    const items = data.items || [], gaps = data.gaps || [];
+    const pending = items.filter(r => r.status === "pending");
+    const manual = items.filter(r => r.status === "manual" && !checked(r));
+    const reviewed = items.filter(checked);
+    const prior = data.priorReview;
+    const complete = data.status === "complete" && !pending.length && !gaps.length && !prior?.pending &&
+      !manual.length && !reviewed.length && !ProgressView.limited(task);
+    const stateLabel = ReviewTracker.isReady(task) ? (complete ? "自动核查完成" : "部分完成") :
+      STATUS_LABELS[task.status] || "核查中";
+    const title = [stateLabel,pending.length ? "待补查 " + pending.length + " 项" : "",
+      gaps.length ? "读取缺口 " + gaps.length + " 处" : "",manual.length ? "待人工 " + manual.length + " 项" : "",
+      reviewed.length ? "人工已核对 " + reviewed.length + " 项" : ""];
+    const counts = Object.entries(groups).flatMap(([key,label]) => {
+      const row = data.groups?.[key];
+      return row?.total ? [label + " " + row.confirmed + "/" + row.total] : [];
+    });
+    if (prior?.total) counts.push("已有意见复核 " + prior.confirmed + "/" + prior.total + " 条");
+    panel.classList.toggle("limited",!complete || !!manual.length);
+    content.append(node("strong",title.filter(Boolean).join(" · ")));
+    if (counts.length) content.append(node("span","逐项回执　" + counts.join(" · ")));
+    const first = pending[0] || gaps[0] || manual[0];
+    if (first) {
+      const detail = node("p",[locationLabel(first),reasonFor(first),trace(first)].filter(Boolean).join(" · "));
+      detail.title = detail.textContent;
+      content.append(detail);
+    }
+    el(area + "-open").onclick = () => open(area);
+  }
+
+  function reasonFor(item) {
+    if (item.status==="pending" && item.attempts===0 && !item.pendingOpinions) return "本项尚未发送，请补查后查看模型判断。";
+    return item.reason || "";
+  }
+  function trace(item) {
+    const oldRound = !knownCount(item.currentAttempts) && state.currentTask?.coverage?.fullReview?.reused;
+    const received = item.status==="confirmed" && item.currentAttempts===0 && item.priorAttempts;
+    const count = oldRound ? "累计尝试 " + item.attempts + " 次" :
+      (knownCount(item.currentAttempts) ? "本轮重试 " : "重试 ") +
+        (item.retries ?? Math.max(0,item.attempts-1)) + " 次";
+    return [item.batch ? "批次 " + item.batch : "",
+      item.parts > 1 ? "片段回执 " + item.confirmedParts + "/" + item.parts : "",
+      received ? "沿用已确认回执" : knownCount(item.currentSent) ? "本轮发出 " + item.currentSent + " 次" : "",
+      knownCount(item.attempts) && item.attempts>0 && !received ? count : "",
+      item.priorAttempts ? "历史尝试 " + item.priorAttempts + " 次" : "",
+      item.diagnostic ? "诊断 " + item.diagnostic : ""].filter(Boolean).join(" · ");
+  }
+
+  function close() {
+    if (!view) return;
+    view = null;
+    hideModal("coverage-dialog");
+    for (const key of ["file","counts","items","kind","action-note"]) el(key).replaceChildren();
+    el("query").value = "";
+  }
+
+  function live(owner) {
+    return view === owner && state.currentTask === owner.task && owner.task.projectId === state.projectId &&
+      owner.resultId === owner.task.resultId && owner.version === owner.task.documentVersion;
+  }
+
+  function cancel() {
+    if (!view) return;
+    const prior = view.trigger;
+    view.action = view.trigger = null;
+    delete el("actions").dataset.decision;
+    el("actions").hidden = true;
+    el("pager").hidden = false;
+    el("items").inert = el("tools").inert = false;
+    el("action-note").textContent = "";
+    if (prior?.isConnected) prior.focus({preventScroll:true});
+  }
+
+  function prepare(action,item,decision,mainId) {
+    clearMessage();
+    if (!view?.editable || view.action || view.busy || !live(view)) return;
+    const local = action==="confirm" || action==="undo";
+    if (local && (!item || item.status!=="manual" || !Object.hasOwn(decisions,decision) ||
+        !view.lists[item.group]?.includes(item) || (action==="undo")!==checked(item))) return;
+    if (action === "repair" && view.task.reviewMode !== "ai-only") {
+      el("action-note").textContent = "这是旧版记录。可从原稿另开一轮 AI 审查，旧清单会保留。";
+      showMessage("warn",el("action-note").textContent);
+      return;
+    }
+    if (action === "repair" && (!hasModel() || (state.modelConfigId !== view.task.modelConfigId &&
+        (!view.task.modelIdentity?.host || profile.host !== view.task.modelIdentity.host ||
+          profile.model !== view.task.modelIdentity.model)))) {
+      el("action-note").textContent = "请先在模型设置中选用原服务和模型，再补查缺项。";
+      return;
+    }
+    view.action = {action,ids:item ? [item.id] : []};
+    view.trigger = document.activeElement;
+    if (local) {
+      el("actions").dataset.decision = action;
+      Object.assign(view.action,{decision,mainId,manualRevision:item.manualReview?.revision || ""});
+    }
+    if (action === "repair") view.action.modelConfigId = state.modelConfigId;
+    const label = item ? locationLabel(item) : "全部 " + view.pending + " 个待补查项";
+    const target = mainId && view.lists.main.find(m=>m.id===mainId);
+    const pair = target ? " ↔ "+locationLabel(target) : "";
+    el("action-note").textContent = local ?
+      (action==="undo" ? "撤销「"+decisions[decision]+"」，该项回到待人工。":"记录「"+decisions[decision]+"」。") +
+      label+pair+"。仅更新本机人工记录，AI 逐项确认数和正式清单保持原样。" :
+      action === "manual" ? "将 " + label + " 标记为待人工核实，保留原始核查状态和原因。" :
+      "仅补查 " + label + "。对应原文和必要背景将按原授权发送至 " + modelLabel(profile) + "，" + thinkingLabel(view.task) + "，可能产生费用。补查结果另存。";
+    el("items").inert = el("tools").inert = el("pager").hidden = true;
+    el("actions").hidden = false;
+    el("do-action").textContent = local ? (action==="undo" ? "确认撤销" : "确认保存") :
+      action === "manual" ? "确认转人工" : "确认补查";
+    el("cancel-action").focus();
+  }
+
+  async function submit(event) {
+    const owner = view;
+    if (!owner?.action || owner.busy || !live(owner)) return;
+    const {projectId,taskId,documentVersion,resultId} = owner.task;
+    const request = {...owner.action,projectId,taskId,documentVersion,resultId};
+    owner.busy = state.submitting = $("btn-tour-coverage").disabled = el("close").disabled = el("do-action").disabled = el("cancel-action").disabled = true;
+    let reply;
+    try { reply = await Api.reviewCoverage(request); }
+    catch { reply = {ok:false}; }
+    finally {
+      owner.busy = state.submitting = $("btn-tour-coverage").disabled = el("close").disabled = el("do-action").disabled = el("cancel-action").disabled = false;
+    }
+    if (!live(owner)) return;
+    cancel();
+    const data = reply.data;
+    if (!reply.ok) {
+      el("action-note").textContent = reply.error?.message || "未收到处理回执，请从历史中核对。";
+      return;
+    }
+    if (request.action === "repair") {
+      if (!data?.taskId || data.taskId === taskId || data.projectId !== projectId || data.repairOf !== taskId ||
+          data.status !== "queued" || data.modelConfigId !== request.modelConfigId ||
+          data.fullReview !== true || !sameMaterials(owner.task,data)) {
+        el("action-note").textContent = "补查回执与本轮信息有差异，请从历史中核对。";
+        return;
+      }
+      close();
+      return enterTask(data,{start:true,event});
+    }
+    const manual = Array.isArray(data?.items) && data.items.filter(i=>i.id===request.ids[0] && i.status==="manual");
+    const item = manual?.length===1 && manual[0];
+    const saved = item?.manualReview;
+    if (!item || (request.action==="confirm" ?
+          (!checked(item) || saved.decision!==request.decision || saved.mainId!==request.mainId || !saved.at) :
+          !!saved)) {
+      el("action-note").textContent = "本机返回的人工记录与这次操作不符，请从历史中重新打开核对。";
+      return;
+    }
+    owner.task.coverage.fullReview = data;
+    for (const result of Object.values(state.allTierFindings)) {
+      if (result?.header?.checkedScope) result.header.checkedScope.fullReview = data;
+    }
+    render("results",owner.task);
+    close();
+    const destination = request.action==="confirm" ? "reviewed" : "manual";
+    open("results",destination);
+    if (view) {
+      const position = view.lists[destination].findIndex(r=>r.id===request.ids[0]);
+      if (position>=size) page(Math.floor(position/size));
+      const card = Array.from(el("items").children).find(n=>n.dataset.receiptId===request.ids[0]);
+      card?.scrollIntoView({block:"nearest"});
+      el("kind").focus({preventScroll:true});
+      const status = request.action==="confirm" ? "已保存人工核对" : request.action==="undo" ?
+        "已撤销，返回待人工" : "已转人工核实";
+      el("action-note").textContent = status+" · "+locationLabel(item)+"。人工记录单列，AI 逐项确认数保持原样。";
+    }
+    refreshHistory();
+  }
+
+  function locationLabel(row) {
+    const label = row.group === "synthesis" ? (row.priorIds ? "" : "全文前后对照") :
+      row.group === "relation" ? "主稿与佐证" :
+      row.group === "recheck" ? "疑点复核" : groups[row.group];
+    let place = row.location || row.sources?.[0]?.location || "";
+    if (row.group === "synthesis" && !row.priorIds && row.sources?.length > 3) {
+      place = [row.sources[0].location,row.sources.at(-1).location].filter(Boolean).join(" 至 ") +
+        " 等 " + row.sources.length + " 个位置";
+    }
+    const text = [label,row.path,place].filter(Boolean).join(" · ");
+    return text || "原文位置待核实";
+  }
+
+  function card(row) {
+    const body = node("article");
+    body.dataset.receiptStatus = row.status || "";
+    body.dataset.receiptId = row.id || "";
+    body.append(node("strong",[checked(row) ? "人工已核对" : statuses[row.status] || row.status,locationLabel(row)]
+      .filter(Boolean).join(" · ")));
+    if (knownCount(row.index)) {
+      body.append(node("p",[row.stage === "pdfVision" ? "图文复核" : "", "候选 " + row.index, row.category]
+        .filter(Boolean).join(" · ")));
+    }
+    if (row.locations?.length) body.append(node("p",row.locations.join(" ↔ ")));
+    else if (row.group === "main" && row.status !== "confirmed" && row.sources?.[0]?.text) {
+      body.append(node("p",row.sources[0].text.slice(0,94),"coverage-snippet"));
+    }
+    if (row.possible?.length) {
+      const refs = new Set(row.possible);
+      const locations = view.lists.main.filter(i => refs.has(i.id)).map(i => i.location);
+      body.append(node("p","可能对应 " + (locations.length ? locations : row.possible).join("、")));
+    }
+    if (reasonFor(row) || row.verdict) body.append(node("p",[checked(row)?"原记录":"",reasonFor(row),row.verdict].filter(Boolean).join(" · ")));
+    const meta = [trace(row),row.manualAt ? "转人工 " + localDate(row.manualAt) : ""].filter(Boolean).join(" · ");
+    if (meta) body.append(node("p",meta,"sub"));
+    if (row.status === "gap") body.append(node("p","请补齐材料后重新审查。","hint"));
+    const selected = checked(row) && row.manualReview.mainId &&
+      view.lists.main.find(r=>r.id===row.manualReview.mainId);
+    const sources = selected?.sources?.length ? [...(row.sources || []), ...selected.sources] : row.sources;
+    if (sources?.length) {
+      const details = node("details");
+      details.dataset.content = "source";
+      details.append(node("summary",sources.length > 1 ? "查看对照原文" : "查看原文"));
+      details.ontoggle = () => {
+        if (!details.open || details.childElementCount > 1) return;
+        const pair = node("div","",sources.length === 2 ? "coverage-pair" : "");
+        for (const source of sources) {
+          const block = node("div"), text = node("p",source.text,"coverage-source");
+          text.tabIndex = 0;
+          block.append(node("strong",source.location),text);
+          pair.append(block);
+        }
+        details.append(pair);
+      };
+      body.append(details);
+    }
+    if (row.receipts?.length) {
+      const details = node("details");
+      details.dataset.content = "receipt";
+      details.append(node("summary",row.parts > 1 ? "查看分段回执" : "查看回执编号"));
+      details.ontoggle = () => {
+        if (!details.open || details.childElementCount > 1) return;
+        for (const ref of row.receipts) {
+          const receiptState = row.attempts===0 ? "尚未发出" :
+            ref.status==="manual" || (row.status==="manual" && row.parts===1) ? "转人工，未计入 AI 逐项确认" :
+            ref.status==="confirmed" ? "已收回执" : "缺少回执或未通过核验";
+          details.append(node("p",[ref.id,receiptState,ref.reason,
+            ref.batch ? "批次 " + ref.batch : "",ref.evidence?.length ? "对应证据 " + ref.evidence.join(" ↔ ") : ""]
+            .filter(Boolean).join(" · "),"sub"));
+        }
+      };
+      body.append(details);
+    }
+    const questions = row.originalQuestions?.length ? row.originalQuestions : row.originalQuestion ? [row.originalQuestion] : [];
+    if (questions.length || row.calculations?.length || row.modelReasons?.length) {
+      const info = node("details");
+      info.dataset.content = "reasoning";
+      info.append(node("summary", [questions.length ? "原疑点与复核原因" : "", row.calculations?.length ? "复算记录" : "",
+        row.modelReasons?.length ? "模型说明" : ""].filter(Boolean).join(" · ")));
+      info.ontoggle = () => {
+        if (!info.open || info.childElementCount > 1) return;
+        if (row.verificationReason) info.append(node("p",row.verificationReason));
+        for (const [index,q] of questions.entries()) {
+          info.append(node("strong","原疑点 " + (index + 1) + (q.category ? " · " + q.category : "")));
+          if (q.reason) info.append(node("p",q.reason));
+          const quotes = [q.source,...(q.related || [])].map(a=>a?.quote).filter(Boolean);
+          if (quotes.length) info.append(node("p","待核引文 · " + quotes.join(" ↔ "),"coverage-source"));
+        }
+        if (questions.length) info.append(node("p","这些是复核前的疑点。请对照上方原文，正式意见以审查清单为准。","hint"));
+        const op = {sum:"求和",subtract:"相减",multiply:"相乘",divide:"相除",percent:"百分比",mean:"平均值"};
+        for (const c of row.calculations || []) {
+          const inputs = (c.operands || []).map(r=>r.value).join("、");
+          const result = c.status==="completed" ? c.value + (c.unit || "") : c.reason || "未完成";
+          info.append(node("p",[op[c.operation] || "复算", inputs && "输入 " + inputs, "结果 " + result].filter(Boolean).join(" · ")));
+        }
+        for (const m of row.modelReasons || []) info.append(node("p",m,"coverage-source"));
+      };
+      body.append(info);
+    }
+    if (view.editable && row.status === "pending" && row.group) {
+      const actions = node("div","","row");
+      for (const [key,label] of [["repair","只补查这一项"],["manual","转人工核实"]]) {
+        const button = node("button",label,key === "repair" ? "tinted" : "plain");
+        button.type = "button";
+        button.dataset.coverageAction = key;
+        button.onclick = () => prepare(key,row);
+        actions.append(button);
+      }
+      body.append(actions);
+    }
+    humanAction(row,body);
+    return body;
+  }
+
+  function page(index = 0) {
+    const rows = view.lists[el("kind").value] || [];
+    const q = el("query").value.trim().toLowerCase();
+    const found = q ? rows.filter(r => [r.id,r.path,r.location,r.reason,r.manualReview?.mainId,
+      r.verificationReason,r.originalQuestion?.reason,...(r.originalQuestions || []).map(i=>i.reason),...(r.modelReasons || []),
+      decisions[r.manualReview?.decision],trace(r),...(r.locations || [])].join(" ").toLowerCase().includes(q)) : rows;
+    view.index = index;
+    const start = size * index,end = Math.min(start + size,found.length);
+    el("items").replaceChildren(...found.slice(start,end).map(card));
+    if (!found.length) el("items").append(node("p","当前范围内没有匹配记录。","sub"));
+    el("items").scrollTop = 0;
+    el("range").textContent = found.length ? (start+1) + "–" + end + " / " + found.length + " 条" : "0 条";
+    el("prev").disabled = index === 0;
+    el("next").disabled = end >= found.length;
+  }
+
+  function open(area,first) {
+    const task = state.currentTask, data = task?.coverage?.fullReview;
+    if (!data || view || state.submitting || state.export.open || task.projectId !== state.projectId) return;
+    const items = data.items || [], pending = items.filter(i => i.status === "pending");
+    const lists = {missing:[...pending,...(data.gaps || []).map(i => ({...i,status:"gap"}))],
+      manual:items.filter(i => i.status === "manual" && !checked(i)), reviewed:items.filter(checked)};
+    const counts = el("counts");
+    const row = (name,cells) => {
+      const block = node("div");
+      block.append(node("strong",name),...cells.map(c => node("span",c ?? "—")));
+      counts.append(block);
+    };
+    row("核查范围",["应查","读取","发出","格式有效","逐项确认"]);
+    for (const [key,label] of Object.entries(groups)) {
+      const group = data.groups?.[key];
+      if (group?.total) row(label,[group.total,group.read,group.sent,group.returned,group.confirmed]);
+      lists[key] = items.filter(i => i.group === key);
+    }
+    const prior = data.priorReview;
+    if (prior?.total) row("已有意见（条）",[prior.total,"—",prior.sent,prior.returned,prior.confirmed]);
+    lists.excluded = (data.excluded || []).map(i => ({...i,status:"excluded"}));
+    lists.candidates = data.candidates || [];
+    lists.warnings = (data.warnings || []).map(i => ({...i,status:"发送范围提醒"}));
+    const kinds = {missing:"未完成",manual:"待人工",reviewed:"人工已核对",...groups,excluded:"本轮排除",warnings:"范围提醒",candidates:"候选核验"};
+    view = {task,version:task.documentVersion,resultId:task.resultId,lists,pending:pending.length,
+      editable:area === "results" && task.status === "partial" && task.resultId === state.currentResultId};
+    cancel();
+    el("file").textContent = [task.materials?.main || task.originalName,"版本 " + task.documentVersion,
+      knownCount(data.calls) ? "请求 " + data.calls + " 次" : ""].filter(Boolean).join(" · ");
+    el("kind").replaceChildren(...Object.entries(kinds).filter(([key]) => lists[key].length)
+      .map(([key,label]) => new Option(label + "（" + lists[key].length + "）",key)));
+    if (first && lists[first]?.length) el("kind").value = first;
+    el("repair").hidden = !pending.length || !view.editable;
+    page();
+    showModal("coverage-dialog");
+  }
+
+  function bind() {
+    el("dialog").oncancel = event => {
+      event.preventDefault();
+      if (!view?.busy) view?.action ? cancel() : close();
+    };
+    el("close").onclick = close;
+    el("kind").onchange = () => { el("query").value = ""; page(); };
+    el("query").oninput = () => page();
+    el("next").onclick = () => page(view.index + 1);
+    el("prev").onclick = () => page(view.index - 1);
+    el("repair").onclick = () => prepare("repair");
+    el("cancel-action").onclick = cancel;
+    el("do-action").onclick = submit;
+  }
+  return {bind,open,close,render};
+})();
 
 // 候选只在打开时按本轮身份读取。状态和导出均锁定反馈版本，与正式清单的档位及筛选分开。
 const TriageReview = (() => {
@@ -2545,6 +3725,7 @@ const TriageReview = (() => {
   }
 
   function clearItem() {
+    el("inspect").onclick = null;
     for (const key of ["heading","state","origin","reason","refs"]) el(key).replaceChildren();
     el("check").querySelector("p").textContent = "";
   }
@@ -2557,6 +3738,7 @@ const TriageReview = (() => {
 
   function close() {
     if (!current) return;
+    ReviewInspection.close();
     closeSource();
     current.controller?.abort();
     current = null;
@@ -2589,7 +3771,7 @@ const TriageReview = (() => {
   function controls(view) {
     const busy = !!view.controller;
     el("dialog").setAttribute("aria-busy",String(busy));
-    for (const button of [...filters(),el("refresh"),el("retry"),el("select")]) button.disabled = busy;
+    for (const button of [...filters(),el("refresh"),el("retry"),el("select"),el("inspect")]) button.disabled = busy;
     for (const fmt of ["xlsx","docx"]) el(fmt).disabled = busy || !view.rows.length;
     const decision = view.rows[view.index]?.decision;
     for (const button of choices()) {
@@ -2625,6 +3807,11 @@ const TriageReview = (() => {
       item.decision === "pending" ? "partial" : "resolved");
     el("check").querySelector("p").textContent = item.checkReason;
     el("reason").textContent = item.reason;
+    el("inspect").onclick = () => ReviewInspection.open(item,el("inspect"),{
+      candidate:true,
+      matches:() => live(view) && !view.controller && view.rows[view.index] === item,
+      locate:i => evidence(view,item,i),
+    });
     const sources = refs(item);
     el("evidence-title").textContent = "原文证据 · " + sources.length + " 处";
     el("refs").replaceChildren(...sources.map((ref,i) => {
@@ -2634,8 +3821,8 @@ const TriageReview = (() => {
       const quote = node("span","","triage-quote");
       putExcerpt(quote,ref,ref.excerpt);
       head.append(node("strong",i ? "对照 " + i : "主位置"),node("span",formatSource(ref)),node("small","查看原文"));
-      open.append(head,quote);
-      return open;
+      open.append(head);
+      return quoteWithContext(view.data,item,i,quote,open);
     }));
     el("scroll").scrollTop = 0;
     controls(view);
@@ -2847,7 +4034,8 @@ const OfficePreview = (() => {
       [{path:task?.materials?.main || task?.originalName || state.resultHeader?.originalName}];
     if (task?.documentVersion && task.resultId === state.currentResultId) {
       files.forEach(({path},index) => {
-        if (supported(path)) select.add(new Option((index ? "佐证 · " : "原稿 · ") + path,String(index)));
+        const role = index ? "佐证" : /\.doc（转换）\.docx$/iu.test(path) ? "DOC 转换副本" : "原稿";
+        if (supported(path)) select.add(new Option(role + " · " + path,String(index)));
       });
     }
     if (prior && [...select.options].some(o => o.value === prior)) select.value = prior;
@@ -2855,7 +4043,7 @@ const OfficePreview = (() => {
     select.onchange = () => {
       const fileIndex = Number(select.value), name = files[fileIndex].path;
       select.title = name;
-      link(button,null,name,"",fileIndex ? "佐证" : "原稿",task,fileIndex);
+      link(button,null,name,"",fileIndex ? "佐证" : /\.doc（转换）\.docx$/iu.test(name) ? "DOC 转换副本" : "原稿",task,fileIndex);
     };
     if (select.length) select.onchange();
     else {
@@ -3290,7 +4478,7 @@ const ComparisonReview = (() => {
     el("error").hidden = true;
     el("control").disabled = el("retry").disabled = true;
     try {
-      const response = action ? await Api.updateComparison(view,action,controller.signal) :
+      const response = action ? await Api.updateComparison({...view,modelConfigId:state.modelConfigId},action,controller.signal) :
         await Api.getComparison(view,controller.signal);
       if (!live(view) || view.read !== controller) return;
       if (controller.signal.aborted) throw new Error("读取超时，请重新读取互查进度。");
@@ -3334,7 +4522,14 @@ const ComparisonReview = (() => {
       "待成员单稿审查结束后自动开始。已暂停的单稿可在审查历史中恢复。" : "");
     const members = el("members");
     const counts = d.resultId ? " · " + (d.findings.length + d.agreements.length) + " 项已核对" : "";
-    members.querySelector("summary").textContent = d.members.length + " 份主报告" + counts + " · 仅本机核对 · 查看成员和版次";
+    const origin = d.reviewMode === "ai-only" ? "AI 互查" : "旧版本机互查";
+    members.querySelector("summary").textContent = d.members.length + " 份主报告" + counts + " · " + origin + " · 查看成员和版次";
+    if (d.reviewMode === "ai-only") {
+      el("message").textContent = [el("message").textContent,d.modelIdentity?.model,
+        d.thinkingMode ? thinkingLabel(d) : "", Number.isInteger(d.modelCalls) ? "互查调用 " + d.modelCalls + " 次" : "",
+        Number.isSafeInteger(d.usage?.total_tokens) ? "模型用量 " + d.usage.total_tokens.toLocaleString() + " Token" : "",
+        d.plannedSegments ? "确认 " + d.confirmedSegments + " / " + d.plannedSegments + " 组" : ""].filter(Boolean).join(" · ");
+    }
     const lines = d.members.map(m => {
       const path = m.path || m.reportPath;
       return node("p",[historyStatus(m),path,m.reportPath !== path ? m.reportPath : "",
@@ -3406,8 +4601,7 @@ const ComparisonReview = (() => {
           open.append(node("strong",ref.reportPath),node("small",position(ref) + " · 查看原文"));
           const quote = node("span","");
           putExcerpt(quote,ref,ref.excerpt);
-          open.append(quote);
-          sources.append(open);
+          sources.append(quoteWithContext(view.data,item,index,quote,open));
         }
         more.hidden = added === all.length;
         more.textContent = "查看更多出处（" + added + " / " + all.length + "）";
@@ -3516,7 +4710,7 @@ const RoundDiff = (() => {
   const node = reviewNode;
   const sides = ["before","after"];
   const labels = {before:"前轮",after:"后轮"};
-  const tones = {"新增":"failed","仍存在":"ongoing","已解决":"completed","证据变化":"changed","本次未核实":"partial"};
+  const tones = {"新增":"failed","两轮均有":"ongoing","仅前轮列出":"changed","记录变化":"changed","本次未核实":"partial"};
   const path = row => row.materials?.main || row.originalName;
   const sources = issue => issue ? [issue.source,...(issue.related || [])] : [];
   const file = ref => ref.reportPath || ref.materialPath;
@@ -3604,7 +4798,7 @@ const RoundDiff = (() => {
     while (!rounds[before].canStart) --before;
     el("title").textContent = kind === "report" ? "跨轮问题追踪" : "跨轮互查追踪";
     const scope = kind === "report" ? "同名主稿" : "同组主稿";
-    el("note").textContent = "按" + scope + "的提交顺序，在本机比较已存记录。只有相同范围复核通过的问题才会标为已解决。";
+    el("note").textContent = "按" + scope + "的提交顺序，在本机比较已存记录。新一轮清单未列出的问题仍需确认原稿是否已修正。";
     el("name").textContent = view.names.join("、");
     for (const side of sides) {
       const select = el(side);
@@ -3680,8 +4874,9 @@ const RoundDiff = (() => {
     const ids = new Set();
     return data.items.every(item => {
       if (!item?.id || ids.has(item.id) || !Object.hasOwn(tones,item.state) ||
-          (item.state === "已解决" && (data.after.status !== "completed" || !item.before?.source ||
-            !item.after?.source?.locationId))) return false;
+          (!item.before && !item.after) ||
+          (item.state==="仅前轮列出" && (item.after || !item.before?.source || data.after.status!=="completed")) ||
+          (["两轮均有","记录变化"].includes(item.state) && (!item.before?.source || !item.after?.source))) return false;
       ids.add(item.id);
       return sides.every(s => sources(item[s]).every(ref => !ref || view[s].members.some(m =>
         (!ref.taskId || m.taskId === ref.taskId) && (!ref.documentVersion || m.documentVersion === ref.documentVersion) &&
@@ -3787,8 +4982,7 @@ const RoundDiff = (() => {
     col.dataset.side = side;
     const round = view[side];
     const number = view.rounds.indexOf(round) + 1;
-    const matched = side === "after" && item.state === "已解决";
-    const reference = matched ? "复核通过" : issue?.id ? "意见 " + issue.id : "";
+    const reference = issue?.id ? "意见 " + issue.id : "";
     const header = node("h4",[labels[side],"第 " + number + " 轮",reference].filter(Boolean).join(" · "));
     const version = view.kind === "report" ? view.data[side].documentVersion : round.id;
     if (version) header.append(node("small","版本 " + version.slice(-8)));
@@ -3967,11 +5161,22 @@ function evidenceIds(finding) {
     taskId: state.currentTask.taskId, resultId: state.currentResultId, findingId: finding.id};
 }
 
+function inspectFinding(finding,trigger) {
+  if (!finding) return;
+  const sourceTrigger = trigger === $("btn-inspect-evidence") ? state.evidence.scrollRestore?.trigger : trigger;
+  ReviewInspection.open(finding,trigger,{
+    candidate:false,
+    matches:() => state.allFindings.includes(finding),
+    locate:i => openEvidence(finding.id,i ? "related" : "source",i ? i-1 : 0,sourceTrigger),
+  });
+}
+
 async function fetchEvidence(finding, view, relatedIndex) {
   const ids = evidenceIds(finding);
   const locId = view === "source" ? finding.source?.locationId : finding.related?.[relatedIndex]?.locationId;
   const res = await Api.getEvidence(ids, locId);
-  if (res.ok && res.data?.source && res.data.documentVersion === ids.documentVersion &&
+  if (res.ok && res.data?.source && Array.isArray(res.data.related) &&
+      (res.data.findingId == null || res.data.findingId === ids.findingId) && res.data.documentVersion === ids.documentVersion &&
       res.data.taskId === ids.taskId && res.data.resultId === ids.resultId && res.data.projectId === ids.projectId) {
     const located = {
       source: normalizeLocatedRef(res.data.source),
@@ -3992,6 +5197,7 @@ async function fetchEvidence(finding, view, relatedIndex) {
 
 function showEvidencePanel(trigger, records = false) {
   if (state.evidence.open) closeEvidence();
+  $("btn-inspect-evidence").hidden = records;
   const table = document.querySelector(".table-wrap");
   state.evidence.scrollRestore = {
     trigger, top:table.scrollTop, left:table.scrollLeft, workspace:$("workspace").scrollTop
@@ -4127,6 +5333,8 @@ function visionTable(block) {
 
 /* 关闭证据回看：恢复清单滚动位置与筛选（切换两端时不丢上下文） */
 function closeEvidence() {
+  ReviewInspection.close();
+  ReviewCoverage.close();
   OfficePreview.close();
   ++evidenceRequest;
   visionRequest?.abort();
@@ -4510,10 +5718,15 @@ function localDate(timestamp, short = false) {
 
 function canRunHistoryTask(item) {
   if (item.status !== "queued" || PapercheckActivity.observing(item)) return true;
-  if (hasModel() && state.modelConfigId === item.modelConfigId &&
+  if (item.reviewMode !== "ai-only") {
+    showMessage("warn","旧记录已保留。请从原稿另开 AI 审查以确认资料范围。");
+    return false;
+  }
+  if (hasModel() && (state.modelConfigId === item.modelConfigId ||
+      (item.modelIdentity?.host && item.modelIdentity.host===profile.host && item.modelIdentity.model===profile.model)) &&
       (item.pdfVision !== true || profile.imageSupported === true)) return true;
   showMessage("warn", item.modelConfigId === "rules-only" ?
-    "这份旧稿尚未开始。请配置 AI 后重新选择文件。" : "请先在模型设置中选用这轮任务的原模型配置。");
+    "这份旧稿尚未开始。请从原文件另开 AI 审查。" : "请先在模型设置中选用这轮任务的原模型配置。");
   return false;
 }
 
@@ -4522,7 +5735,10 @@ async function viewHistoryItem(item,event) {
   clearMessage();
   if (state.evidence.open) closeEvidence();
   if (state.export.open) closeExportPanel();
-  await enterTask({...item}, {start:item.status === "queued" && !PapercheckActivity.observing(item),event});
+  const start = item.status === "queued" && !PapercheckActivity.observing(item);
+  const selected = start && item.modelConfigId!==state.modelConfigId ?
+    {modelConfigId:state.modelConfigId,reselectedModelId:state.modelConfigId} : {};
+  await enterTask({...item,...selected}, {start,event});
 }
 
 function renderRecent() {
@@ -4621,7 +5837,7 @@ function buildHistoryItem(item) {
   const button = actionButton(item.resultId && ReviewTracker.isReady(item) ? "回看结果" : start ? "开始审查" : "查看状态",
     "plain", event => viewHistoryItem(item,event));
   const summary = visionSummary(item);
-  if (summary || (start && (item.pdfVision === true || item.materials))) {
+  if (summary || (start && item.modelConfigId !== "rules-only")) {
     const scope = document.createElement("span");
     scope.className = "hist-meta hist-vision";
     scope.id = "vision-" + item.taskId;
@@ -5219,6 +6435,7 @@ function bindEvents() {
     if (e.key === "Enter" && !state.export.busy) { e.preventDefault(); confirmExport(); }
   });
   $("btn-evidence-close").addEventListener("click", closeEvidence);
+  $("btn-inspect-evidence").addEventListener("click", event => inspectFinding(state.evidence.finding,event.currentTarget));
   $("btn-vision-records").addEventListener("click", openVisionRecords);
   $("btn-evidence-back-list").addEventListener("click", closeEvidence);
   document.addEventListener("keydown", e => {
@@ -5237,6 +6454,9 @@ function bindEvents() {
 }
 
 async function init() {
+  ModelDiagnostics.bind();
+  ReviewInspection.bind();
+  ReviewCoverage.bind();
   OfficePreview.bind();
   TriageReview.bind();
   ComparisonReview.bind();
@@ -5249,8 +6469,7 @@ async function init() {
   PapercheckActivity.init();
   let id;
   try {
-    const limit = Number(sessionStorage.getItem("papercheck.modelCallLimit"));
-    if ([24,96,240].includes(limit)) state.modelCallLimit = limit;
+    sessionStorage.removeItem("papercheck.modelCallLimit");
     if (sessionStorage.getItem("papercheck.compact") === "1") toggleSidebar();
     id = sessionStorage.getItem("papercheck.profile");
   } catch {}

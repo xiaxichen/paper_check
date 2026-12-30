@@ -121,6 +121,11 @@ class TextUnit:
     table_key: tuple[int, int] | None = None
     cell_positions: dict[str, tuple[int, int]] = field(default_factory=dict)
     table_caption_id: str = ""
+    material_header_id: str = ""
+    # Character offsets are local metadata. The original text and evidence IDs stay unchanged.
+    language_role: str = ""
+    code_ranges: tuple[tuple[int,int], ...] = ()
+    term_ranges: tuple[tuple[int,int], ...] = ()
 
     def to_source(self, excerpt: str | None = None, note: str = "") -> dict[str, Any]:
         from .findings import make_source
@@ -153,6 +158,8 @@ class DocumentText:
     units: list[TextUnit] = field(default_factory=list)
     page_count: int = 0
     source_name: str = ""
+    language_ready: bool = False
+    term_index: Any = field(default=None,repr=False,compare=False)
 
     def units_of_kind(self, *kinds: str) -> list[TextUnit]:
         ks = set(kinds)

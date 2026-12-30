@@ -69,6 +69,7 @@ try {
       step=stage+" review";
       const [started]=await Promise.all([ready("/reviews/materials"),click("btn-start-review")]);
       assert.equal(started.status(),201);
+      await click("scope-confirm");
       await visible("results-panel");
       await page.waitForFunction(n=>document.querySelectorAll("#findings-body tr").length===n,
           stage==="first"?4:3);
@@ -90,14 +91,14 @@ try {
   const data=await request.json();
   assert.equal(request.status(),200,data.error?.message);
   await visible("round-diff-results");
-  assert.deepEqual(data.counts,{"新增":1,"仍存在":1,"已解决":1,"证据变化":1,"本次未核实":1});
+  assert.deepEqual(data.counts,{"新增":1,"两轮均有":1,"仅前轮列出":2,"记录变化":1,"本次未核实":0});
   const articles = page.locator("#round-diff-list article");
   assert.equal(await articles.count(),5);
   await shot("01-五种状态-"+phase);
-  for(const key of ["本次未核实","证据变化","仍存在","新增","已解决"]){
+  for(const key of ["仅前轮列出","两轮均有","新增","记录变化"]){
     step="verify "+key;
     await page.locator('#round-diff-filters [data-state="'+key+'"]').click();
-    assert.equal(await articles.count(),1);
+    assert.equal(await articles.count(),data.counts[key]);
     assert.equal(await articles.first().getAttribute("data-state"),key);
     if(phase==="first")await shot("02-"+key);
   }
@@ -111,8 +112,8 @@ try {
       assert(ref.found);
       await visible("round-diff-evidence");
       const excerpt=await el("round-diff-original").innerText();
-      assert(excerpt.includes(side==="before"&&index===1?"108":"118"));
-      if(index===1) assert.equal(ref.detail.materialPosition,"入组统计!B2");
+      assert(excerpt.includes(index===0?"126":side==="before"?"128":"129"));
+      if(index===1) assert.equal(ref.detail.materialPosition,"入组统计!D2");
       visits.push(ref.displayText);
       if(phase==="first"&&index===1)await shot("03-单元格-"+side);
       await click("round-diff-evidence-close");

@@ -1,149 +1,138 @@
-# 文档科学性和严谨性的自查系统
+# Papercheck · 文档自查
 
-## Mac 1026 · 有据可查的疑点交给专家
+Papercheck 是一款用大语言模型审查中文科研报告和技术报告的桌面工具。作者导入 PDF 或 Word 主稿，按需附上 Excel、PDF 或 Word 佐证。模型核对正文、图表、附件与结论，生成带原文位置和判断依据的问题清单。审稿人可以回看证据、连续追问、登记人工判断，或导出 Word 和 Excel。
 
-本版为 1.0.0-rc.24。安装包和试用资料为本机交付文件。
+**模型负责审稿，本机负责提供和核验原文证据。** 模型判断哪些地方有问题、如何定级、在哪个档位显示，以及哪些意见应保留、合并或撤回。本机程序负责解析文档、管理送审范围、提供查阅与计算工具、核验引文位置和保存结果。模型漏答时，系统针对缺项补查。整轮未取得有效模型判断时，任务标记为失败。
 
-**专家安装**　[Apple 芯片 DMG](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-RC24-DMG/文档自查-1026-Apple芯片-arm64.dmg)　[Intel DMG](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-RC24-DMG/文档自查-1026-Intel-x86_64.dmg)　[试用指南](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-RC24/快速试用.html)　[19 章人工核实练习](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-RC24/试用材料/D-人工核实.zip)
+例如，在[完成率复算测试](tests/test_3033_ai_engine.py)中，报告写着完成率为 90%。模型请求调取「完成访视共 7 人」和「可供评价共 8 人」两处原文，再请求本机计算百分比。本机返回 `7 ÷ 8 × 100 = 87.5%`，模型据此提出差异。审稿人从这条意见可以查到原文、分子、分母和算式。
 
-**带练习的完整套件**　[Apple 芯片 ZIP](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-RC24/文档自查-1026-Apple芯片-arm64-试用套件.zip)　[Intel ZIP](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-RC24/文档自查-1026-Intel-x86_64-试用套件.zip)　[研发台账](docs/v1/1026候选复核与审查状态台账.md)　[验收与复验](验收记录/V1-RC24/README.md)
+[代码与版本](#代码与版本) · [目录结构](#目录结构) · [审查流程](#审查流程) · [模块索引](#模块索引) · [本地运行](#本地运行) · [本地测试](#本地测试) · [数据存储](#数据存储)
 
-保存任务、备份旧版与数据，按 ⌘Q 退出。按「关于本机」选择一份镜像，拖入「应用程序」，推出后打开，核对 1.0.0-rc.24 和构建号 1026。目标为 macOS 13.0 及以上，内部试用临时签名，尚未公证。首次审查请使用获准的模型服务和脱敏材料。
+## 代码与版本
 
-- 「正文复核」显示实际发起范围和有效返回。「AI 候选」显示初核通过、转交人工和过滤的数量。「清单来源」按显示档位统计正式意见，含共同命中。
-- 有可靠引文、专业判断仍存疑的意见进入「人工核实清单」。单独核对和导出。采纳、忽略、标记误判都能恢复为待核实。正式清单和原稿保持原样。
-- 查看旧结果沿用原清单。旧版缺少的候选明细可通过另开新一轮按新规则获取。生成新结果可能产生模型费用。
+仓库根目录直接运行 **Papercheck 3034**。构建号见 [Info.plist](scripts/macos/Info.plist)，本机服务版本为 [`1.0.0-rc.30`](papercheck/server/__init__.py)，配套 [DSH 插件](plugins/dsh-plugin-papercheck/README.md)为 `0.3.1`。开发、测试和构建都从本仓库的当前源码开始。
 
-## 开发与交付
+从[启动脚本](启动文档自查.command)或 macOS 工作区窗口进入同一套工作台。[使用手册](papercheck/README.md)介绍选稿、送审和查证，[安装与验收说明](docs/v1/3034送审前定位与原文上下文.md)提供双架构安装包及验证记录。
 
-- [工作台与本机服务](papercheck/README.md) · [需求与开发台账](docs/v1/README.md) · [Mac 构建与验收](scripts/release/README.md) · [专家安装镜像](scripts/release/expert_disk/README.md)
-- 本机发布区按平台保留最新版。Mac 的 `V1-RC24` 存放程序、试用套件和源码包，`V1-RC24-DMG` 存放同一构建的两种安装镜像。Windows 使用独立的试装目录。
-- 本页的安装包、验收记录、研究报告等交付链接供本机使用。Git 保存源码、部署脚本、测试、设计资料与[合成测试样本](tests/fixtures/README.md)。构建缓存、安装介质、用户数据、密钥与生成的报告由 [.gitignore](.gitignore) 隔离。
-- 旧版测试记录已在本机按原目录结构归档到 `验收记录/历史验收资料-截至1025.zip`。如需复现跨版本升级，先单独准备对应的旧版应用，向 `tests/macos/verify_triage_upgrade.py` 传入新旧两个路径。
+## 目录结构
 
-## Windows 11 x64 · 内部试装版 1020
+开发时可以从 [Orchestrator](papercheck/server/orchestrator.py) 跟进任务调度，从 [FullReview](papercheck/server/ai/full_review.py) 跟进模型审稿。
 
-[下载试装套件](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-Win-1020/Papercheck-1020-Windows-x64.zip)　·　[独立自检工具](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-Win-1020/PapercheckCheck.exe)　·　[试装与反馈](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-Win-1020/试装与反馈.html)　·　[验收记录](验收记录/V1-Win-1020/README.md)　·　[Windows 实施台账](docs/v1/Windows试装实施台账.md)
+```text
+paper_check/
+├── papercheck/
+│   ├── frontend/                     工作台页面、送审确认、进度、清单与查证对话
+│   ├── server/                       Python 本机服务、解析、授权、任务和存储
+│   │   └── ai/                       模型审稿、分批计划、回执校验和查阅工具
+│   └── requirements.txt              PyMuPDF、NumPy、python-docx、openpyxl
+├── scripts/
+│   ├── macos/                        Swift、AppKit 和 WebKit 桌面窗口
+│   ├── ocr/                          macOS Vision 文字识别助手
+│   ├── release/                      macOS 打包与校验，试用版入口为 coverage_trial.py
+│   └── coverage_demo.py              合成材料演练用的本机模拟服务
+├── plugins/
+│   └── dsh-plugin-papercheck/        DeepSeek Harness 工作台入口与审稿工具
+├── skills/
+│   └── papercheck-integrity-review/  可独立使用的单稿审查指引
+├── desktop/windows/                  Windows 桌面适配代码
+├── tests/                            模型协议、审查、查证、导出及界面回归
+│   └── fixtures/                     合成报告、修订稿和固定响应
+├── docs/v1/                          技术说明、需求和历史交付记录
+└── 启动文档自查.command              从当前源码启动浏览器工作台
+```
 
-完整解压后打开「试装与反馈」。推荐 Offline，含 WebView2 安装器。已有可用 WebView2 的电脑可选 [Lite](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-Win-1020/Papercheck-1.0.0-rc.18-1020-win-x64-Lite.exe)。两款都需要 VC++ x64 运行库。安装器和自检器采用内部测试签名。Windows 原生验收由试装人员执行，系统安全设置保持原样。发布资料中提供 [SHA-256 清单](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1-Win-1020/SHA256SUMS) 及 [构建与源码说明](scripts/windows/README.md)。
+## 审查流程
 
-## 通用审查与历史功能
+浏览器和桌面窗口共用原生 HTML、CSS 和 JavaScript 工作台。[`frontend/app.js`](papercheck/frontend/app.js) 管理页面状态，[`frontend/api.js`](papercheck/frontend/api.js) 通过同源 HTTP 请求访问 [`server/app.py`](papercheck/server/app.py)。Python 服务使用 `ThreadingHTTPServer` 在本机提供静态页面和 API。
 
-首次进入空闲首页可按提示认识模型、项目、选稿、审稿技能与历史。点左侧「新手引导」可随时查看当前页介绍。进入模型设置或证据回看后，使用面板右上角的「使用引导」。[新手引导说明](docs/v1/新手引导实施台账.md)
+| 阶段 | 关键入口 | 处理过程 |
+| --- | --- | --- |
+| 1. 导入 | `POST /api/reviews/upload` 或 `POST /api/materials/preview` → `POST /api/reviews/materials` | 单稿直接上传。多份文件、文件夹或 ZIP 先预检，再确认每份主稿对应的佐证。每份主稿创建独立任务和只读快照。 |
+| 2. 确认范围 | `POST /api/reviews/scope` → `POST /api/reviews/authorize` | 本机清点可读内容、排除项和读取缺口。用户确认服务、模型、主稿、附件、隐藏内容及页图范围，后端将授权绑定到本轮快照。 |
+| 3. 解析与定位 | `POST /api/reviews/start` → `Orchestrator` → `ReviewPipeline` | 解析正文、图表及附件，在向模型提交正文前保存原文编号和位置。PDF 保留页码和坐标，Word 保留章节、段落和表格位置，Excel 保留工作表与格址。 |
+| 4. 模型审稿 | `Orchestrator._execute_model()` → `FullReview.run()` | 图文模式先让模型转录选定页图。模型分批核对主稿、佐证及两者关系，按需调取上下文和请求复算，再做综合复核。 |
+| 5. 核验与补查 | [`ai/receipt_contract.py`](papercheck/server/ai/receipt_contract.py)、[`ai/semantic.py`](papercheck/server/ai/semantic.py) | 逐项核对模型答复是否包含有效判断，引文能否匹配本轮原文。遗漏的判断或定位有误的引文交给模型补查。覆盖明细分别列出读取缺口、待补查和待人工项。 |
+| 6. 保存与查证 | [`ai/review_decisions.py`](papercheck/server/ai/review_decisions.py)、[`ai/ai07_review.py`](papercheck/server/ai/ai07_review.py)、[`results.py`](papercheck/server/results.py) | 执行模型明确给出的保留、合并或撤回决定，核对证据位置后保存。宽松、标准和严格三档读取同一份结果。 |
+| 7. 展示上下文 | [`evidence_anchor.py`](papercheck/server/evidence_anchor.py)、[`finding_context.py`](papercheck/server/finding_context.py)、[`context_view.py`](papercheck/server/context_view.py) | 按稿件版本、原文编号和逐字引文核对落点。界面显示相邻段落、表头和同行信息。查看已存上下文在本机完成。 |
 
-点击「开始审查」后，任务页分别显示读取文档、本机检查、AI 复核和生成清单的用时。点「收起进度」可以继续选稿或查看历史，顶部保留在审任务。离开工作台后，已授权的 Mac 可接收无声状态提醒。未读入口保留在「审查历史」。清单有未核实内容时，点击「查看未核实范围」核对缺口。
+任务状态依次为 `queued` → `indexing` → `reviewing` → `aggregating` → `completed`。部分完成时返回 `partial`，清单保留未核实范围。任务暂停或中断后进入 `interrupted`，恢复时核对快照和模型配置，复用本轮有效回执。执行失败时进入 `failed`。
 
-打开「模型设置」，选择 DeepSeek 官方服务（`https://api.deepseek.com/v1`）和模型 `deepseek-flash`，验证后选择 PDF。工作台显示「PDF 图文复核」及本次发送范围，点击「开始审查」后提交本稿文字和必要的整页或局部图。选自动时本轮图文请求上限为 96 次。结果页「查看读图结果」可回看流程图、扫描页、分组表格和续页转录。DOCX、其他兼容服务与旧任务保留原有审稿范围。
+## 模块索引
 
-支持工作目录、材料补交、主稿互查、两轮对照、Word 与 Excel 离线只读预览和回收站恢复。按版本在[研发资料](docs/v1/README.md)中查看变更记录。
+下表的 Python 路径相对于 `papercheck/server/`。前端文件位于 `papercheck/frontend/`。
 
-首页点「查看审稿技能」可了解 8 类能力。点「模型设置」配置个人 API，选择模型并验证。每轮审查一份 PDF 或 DOCX，默认严格档。结果里的「本轮技能」可按检查方向筛选，并从单条意见回看正文、表格和同稿附录。切换档位、翻看历史及导出所选档位的完整清单均沿用本轮结果。
+| 功能 | 核心模块 | 职责 |
+| --- | --- | --- |
+| 材料与版本 | [`materials.py`](papercheck/server/materials.py)、[`legacy_word.py`](papercheck/server/legacy_word.py)、[`material_batches.py`](papercheck/server/material_batches.py)、[`snapshot.py`](papercheck/server/snapshot.py) | 预检文件和压缩包，转换旧 DOC，保存主稿、佐证和版本关系，按批次调度任务。 |
+| 材料识别 | [`ai/material_suggestions.py`](papercheck/server/ai/material_suggestions.py) | 用户单独授权后，模型根据文件名和摘录建议主稿与附件关系，用户确认最终分配。 |
+| 送审范围 | [`review_scope.py`](papercheck/server/review_scope.py)、[`source_coverage.py`](papercheck/server/source_coverage.py) | 清点原始位置，记录读取缺口，核验本轮授权。 |
+| 解析和证据 | [`pdfparse.py`](papercheck/server/pdfparse.py)、[`docxparse.py`](papercheck/server/docxparse.py)、[`material_read.py`](papercheck/server/material_read.py)、[`locator.py`](papercheck/server/locator.py) | 建立解析与定位索引。意见的 `source` 指向主位置，`related` 保存对照位置。 |
+| 模型与词表 | [`model_settings.py`](papercheck/server/model_settings.py)、[`adapters.py`](papercheck/server/adapters.py)、[`review_terms.py`](papercheck/server/review_terms.py)、[`term_import.py`](papercheck/server/term_import.py) | 配置模型、验证连接、管理思考选项，导入个人和项目词表，向模型提供本轮术语。 |
+| 长稿与图文审查 | [`ai/review_plan.py`](papercheck/server/ai/review_plan.py)、[`ai/full_review.py`](papercheck/server/ai/full_review.py)、[`ai/pdf_review.py`](papercheck/server/ai/pdf_review.py) | 组织核查目标和分批请求，处理页图、重试、补查、已有意见及综合复核。 |
+| 专业审稿与工具 | [`ai/guidance.py`](papercheck/server/ai/guidance.py)、[`ai/review_skills.py`](papercheck/server/ai/review_skills.py)、[`ai/review_tools.py`](papercheck/server/ai/review_tools.py) | 提供临床试验、群体药代动力学和生理药代动力学等参考资料。模型判断适用性，可请求查找原文、求和或计算比例等。 |
+| 多稿互查与两轮对照 | [`ai/cross_reports.py`](papercheck/server/ai/cross_reports.py)、[`comparisons.py`](papercheck/server/comparisons.py)、[`round_diff.py`](papercheck/server/round_diff.py) | 多稿互查由模型判断可比性和差异。两轮对照读取已存记录，展示新增、两轮均有、仅前轮列出、记录变化或本次未核实。 |
+| 查证与人工复核 | [`review_chat.py`](papercheck/server/review_chat.py)、[`chat_agent.py`](papercheck/server/chat_agent.py)、[`chat_evidence.py`](papercheck/server/chat_evidence.py)、[`triage.py`](papercheck/server/triage.py) | 绑定本轮意见和引文。查看已存依据在本机完成，发送追问时调用模型。查证对话和人工决定单独保存。 |
+| 工作台交互 | [`models.js`](papercheck/frontend/models.js)、[`review-tracker.js`](papercheck/frontend/review-tracker.js)、[`inspection.js`](papercheck/frontend/inspection.js)、[`review-chat.js`](papercheck/frontend/review-chat.js) | 选择模型、跟踪进度、查看已有证据和连续追问。 |
+| 清单与导出 | [`results.py`](papercheck/server/results.py)、[`exporter.py`](papercheck/server/exporter.py)、[`context_export.py`](papercheck/server/context_export.py)、[`project_outputs.py`](papercheck/server/project_outputs.py) | 导出所选档位的七列清单，在 Excel 工作表和 Word 附录中附上原文上下文。绑定工作目录后自动归档严格档。 |
 
-[调研与采用](docs/v1/审稿方法/调研与采用.md)　·　[实施台账](docs/v1/审稿技能实施台账.md)　·　[独立使用的审稿 Skill](skills/papercheck-integrity-review/SKILL.md)　·　[工作区操作和开发指南](papercheck/README.md)
+## 本地运行
 
-[原主台账](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/V1研发计划与项目台账.xlsx)
+macOS 开发环境使用 Python 3.12。首次运行时，在仓库根目录创建虚拟环境并安装依赖。
 
-**产品 V1 研发交接**　[从会话分发清单开始](docs/v1/会话分发清单.md)　[研发计划](docs/v1/README.md)　[需求基线](docs/v1/需求基线.md)　[独立验收方案](docs/v1/独立验收方案.md)
+```sh
+python3.12 -m venv papercheck/.venv
+papercheck/.venv/bin/python -m pip install -r papercheck/requirements.txt pytest
+```
 
-当前交接按计划修订 V1.1 和契约 0.2 执行。下文为前期调研与历史样稿试验，首版范围见上方文档。
+**浏览器工作台**可双击 `启动文档自查.command` 或在终端执行以下命令。工作台会自动打开，在原终端按 `Ctrl+C` 退出。
 
-**同类系统、开源选型与中文样稿试验**　|　2026 年 12 月 24 日
+```sh
+./启动文档自查.command
+```
 
-[打开交互示例](output/审查示例.html)　·　[试验方法与逐项结果](output/verification/试验记录.md)　·　[含错稿 A](tests/fixtures/lighting/园区照明跟踪报告-A.pdf)　·　[修订稿 B](tests/fixtures/lighting/园区照明跟踪报告-B.pdf)　·　[候选系统评分表](outputs/01a2a6a5-f9b8-7003-b960-976a4a2843d9/试测评分表.xlsx)
+在另一终端执行 `curl -fsS http://127.0.0.1:8765/api/health`，正常时返回 `{"status": "ok", "version": "1.0.0-rc.30"}`。
 
-## 一、选型建议
+**macOS 工作区窗口**使用同一套代码、端口和数据目录。先退出浏览器工作台的服务，再双击根目录的 `文档自查.app`。在新工作区，安装 Xcode Command Line Tools 后运行 `scripts/macos/build.sh` 即可生成启动器。独立试用包使用[单独的打包流程](scripts/release/README.md)。
 
-**建议按“自有服务器运行、问题能回到证据、作者逐条复核”立项。** 先用一批中文报告对比现成审校服务和自建方案。自研优先投入三个地方，分别是关联散落在不同章节的事实、将图题与图内信息及正文配对、让作者一键查看冲突两端。账号、分组、文件版本和通用解析优先复用。
+在「模型设置」验证并选用兼容 Chat Completions 的模型。选稿后点击「开始审查」，核对送审范围，再点击「确认范围并开始」。使用外部服务时，授权范围内的文字、数值及图文模式所需的页图会发送给该服务。材料识别、审稿、补查和追问均可能产生费用。
 
-| 决策条件 | 优先试哪条路 | 决定是否采用的验证 |
-|---|---|---|
-| 已有服务器，想尽快用上中文校对 | 蜜度校对通的客户服务器部署版 | 用自己的机器断网跑样稿，观察第 9 项的回升和第 12 项的因果问题。核对本地版与在线版功能差异 |
-| 专业报告图表多，希望直接采购审校能力 | QKCLAW 本地算力版，同时对照 WPS 黑马 | 让厂商演示通用项目报告，确认可安装到现有服务器、模型本地运行、可导出两处原文坐标。QKCLAW 的常规配置仍会调用托管模型 |
-| 需自主掌控数据流、检查规则与版本复审 | 自建审查服务，接入本地解析、规则和视觉语言模型 | 先验证图表识别、结论核对、复核耗时与权限，再决定算力投入。对外采购的模块也走相同测试 |
+## 本地测试
 
-在本次核对的公开资料中，尚未找到一套有充分证据同时覆盖中文长报告、图形趋势、推理核查、项目级权限和自有服务器离线运行的成熟开源整包。下文区分**本次实测、源码核查、厂商说明和设计建议**。商业版交付范围、授权费及真实报告的处理速度仍待同条件测试。
+在仓库根目录执行。以下用例使用合成稿和模拟模型答复，无需真实密钥或预先启动工作台。
 
-### 最能拉开差距的一条检查
+```sh
+# 送审前定位、原文上下文和模型审稿
+papercheck/.venv/bin/python -IB -m pytest -q tests/test_3034_preindex.py tests/test_context_anchor34.py tests/test_3033_ai_engine.py
 
-> **请复核第 3 页的“逐月下降”。** 图 1 的 3 月至 4 月线段向上，约从 9,600 回升至 10,200 kWh。建议改为“总体下降，3 月至 4 月出现回升”。读图值为估计数，确切值以原表为准。
+# 全量 Python 回归，pytest.ini 将默认收集范围设为 tests/
+papercheck/.venv/bin/python -IB -m pytest -q -rs
 
-图题写错“水量”时，识别图中文字和单位就能提供线索。上面这条还需要理解折线形状。首轮演示要分别计分。另一个有区分度的场景是总量下降、某一分组上升，结论却写“各组均下降”。原文、反例、页码和计算过程都应出现在同一条提示里。
+# macOS 窗口、模型调用、查证和导出
+scripts/macos/smoke.sh
+```
 
-## 二、一次中文小样试验
+- [定位测试](tests/test_3034_preindex.py)在模拟模型收到请求时检查段落、切片和单元格地址是否已保存。
+- [原文上下文测试](tests/test_context_anchor34.py)核对同值多列、同名工作表、旧引文和单个位置损坏时的展示。
+- [审稿测试](tests/test_full_review.py)检查逐项回执、补查与中断恢复。主稿和附件数值不同，模型确认后给出零条意见时，清单仍为空。
 
-使用两份自制的三页照明改造报告，包含两张表和一幅嵌入位图。A 稿预设 12 项问题，B 稿修正这 12 项。两个输入都保留了登记 120 台、剔除 12 台、有效 108 台的合理口径差异。两个 AI 会话互相独立，各自只阅读一份报告的页面图像，事前均未获得答案或问题数量。
+## 数据存储
 
-| 实际运行方式 | A 稿检出 | B 稿问题提示 | 怎样解读 |
-|---|---:|---:|---|
-| [paper-fact-check 1.0.1](https://github.com/Biajin-PKU/paper-fact-check/tree/5a92fbefd502105e40ebab27adc01ba8247f6f9d) 本地命令行，PDF 输入、离线规则 | 0 / 12 | 0 | 工具提示 PDF 表格结构受限。脚本提取的正文中能读到错误数字。仅测命令行，未启用配套的模型审阅 |
-| 当前 Codex 两个独立会话，逐页看图，各跑一次 | 12 / 12 | 0 | 每项都给出位置或计算依据。这个结果来自合成短稿和当前会话，拟部署的本地模型还需另测 |
+[Store](papercheck/server/store.py) 按项目管理原稿快照、索引和结果。浏览器工作台和 macOS 工作区窗口使用 `papercheck/data-user/`。3034 独立试用包使用 `~/Library/Application Support/PapercheckCoverageGuideTrial/`。
 
-**写法会改变规则命中。** 把同一处比例错误单独写成“合格率为 80%（18/24）”，脚本返回 0 项。换成“合格率为 18/24 (80%)”，脚本报出应为 75%。因此自研时应先识别分子、分母和数值含义，再进行复算。[原始试验输出](output/verification/controls.json)
+```text
+<root>/
+├── projects.json                     项目注册表
+├── projects/<projectId>/
+│   ├── tasks.json                    任务状态、进度和结果编号
+│   ├── doc-history.json              稿件历史
+│   ├── snapshots/<documentVersion>/  本轮主稿副本
+│   ├── snapshots/<groupId>/          同批主稿共享的佐证副本
+│   ├── cache/<documentVersion>/      解析索引、位置索引、预览和回执
+│   ├── results/<resultId>.json       问题清单、证据和覆盖情况
+│   └── results/.chat-<taskId>.json   查证对话
+└── diagnostics/events.jsonl          本机诊断日志
+```
 
-受测方法的输入和能力范围不同。短稿结果用于决定下一轮怎么测。ICLR 2026 的 [PRISMM-Bench](https://proceedings.iclr.cc/paper_files/paper/2026/hash/d6c01b025cad37d5c8bab4ba18846c02-Abstract-Conference.html) 从 353 篇论文整理了 384 个真实跨模态矛盾，21 个模型在该基准的识别、修正和配对任务上表现仍有较大提升空间。这也解释了为什么产品要保留证据和人工复核。
+macOS 桌面端还可绑定项目工作目录。材料保存在 `项目资料/`，版本索引保存在 `.papercheck/`，自动导出的清单保存在 `审查结果/`。
 
-## 三、同类商业产品
-
-下表依据厂商页面。不同版本的部署方式和功能需要写进试用范围，比较时优先看拟采购的具体版本。
-
-| 系统 | 与需求最接近的功能 | 数据处理与管理 | 试用时重点追问 |
-|---|---|---|---|
-| [QKCLAW 整期校对](https://qkclaw.com/issue-proof/) | 中文错字、百分比和分项复算、摘要数字、图例及坐标轴与正文核对、PDF 高亮。识图问题标为疑似 | [定制版说明](https://qkclaw.com/custom-edition/)列出多刊独立配置与建单。常规配置本地存稿、调用厂商托管模型，选配本地算力一体机后权重在内网运行 | 现有服务器安装方式、通用报告模板、离线收发稿、引文外查、项目权限和接口 |
-| [蜜度校对通](https://www.midu.com/jdt/) | 中文错漏字、术语、人名、跨章节数据扫描和勘误报告。[文修能力说明](https://www.midu.com/capability)也涉及学科逻辑和因果判断 | [部署方案](https://www.midu.com/news/details/161)明确支持客户指定服务器部署模型与服务，另有内网设备 | 验证实际交付版能否读取折线走势、给出两端证据，是否支持项目组独立词表 |
-| [WPS 黑马可研报告方案](https://365.wps.cn/content/a611983409e1457696f87437f45498b7.html) | 文字、术语、单位、表文数字、投资估算、版本比对、审校导出，适合已有 WPS 流程的团队 | 方案列出私有云、单机版和分级管理。该页 FAQ 明确图表检查覆盖图题、注释及内嵌文字，暂未解析图形本身 | 让对应版本单独演示只在曲线中出现的反例。若能提供新版识图模块，单列报价与测试 |
-| [DeskReady](https://deskready.eu/) | 展示图注与图内标签不同、声称全部领先却有一项落后等真实可理解的对照案例。修订后区分已解决、遗留、新增和忽略 | 官网公开流程在欧盟处理 PDF，同项目可复查新版本 | 借鉴证据展示与版本交互。自有服务器交付和中文质量待确认 |
-| [科研哨兵](https://rigorsentry.cn/features/chart) | 将一张图或单页 PDF 与 Excel、CSV 配对，核对图形与原始数值，另列无法判断的项 | [机构采购页](https://rigorsentry.cn/pricing)列出检测、报告和清理均在机构内网完成的方案 | 适合能提供数据底表的项目。自动从长报告提取图、匹配底表及项目隔离需另验 |
-
-## 四、开源方案与实际缺口
-
-| 项目 | 许可标识 | 推荐用途 | 接入前检查 |
-|---|---|---|---|
-| [sciwrite-lint](https://github.com/authentic-research-partners/sciwrite-lint) | [MIT，项目标为 Alpha](https://raw.githubusercontent.com/authentic-research-partners/sciwrite-lint/main/pyproject.toml) | 检查清单最贴近，涵盖摘要与结果、跨章节数字、因果措辞、图注与图像、坐标及图表 | 中文章节映射、PDF 图片提取、视觉阶段与引文外联详见下方源码核查 |
-| [Loupe](https://github.com/AIScientists-Dev/loupe) | Apache-2.0 | PDF 框选、逐条确认、忽略、追问。支持自托管解析和本地模型接口 | README 的本地视觉说明与路线图有差异。断网测高亮定位，记录视觉服务失效时跳过了哪些项 |
-| [paper-fact-check](https://github.com/Biajin-PKU/paper-fact-check) | MIT | 可离线运行的数字规则、可机器读取的结果，支持 Word、PDF、Markdown 等 | 本次样稿漏检明显。建议作为规则参考。默认引文查询会访问外部服务 |
-| [DocQuality](https://github.com/jitOffice/DocQuality) | GPL-3.0 | 中文 Word 审查、规则管理、审查进度和导出 | 文档描述了本地存储，同时注明 DOCX 解析、预览依赖 JitWord 在线服务。封闭网络需先替换或本地化该环节 |
-| [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) / [Docling](https://github.com/docling-project/docling) | Apache-2.0 / MIT | 前者优先测试中文页面、表格和图题定位，后者作为 DOCX 等多格式候选 | 保留原始页码、段落框、单元格和图像坐标。模型权重分开核查许可。使用 [PP-StructureV3](https://www.paddleocr.ai/latest/version3.x/pipeline_usage/PP-StructureV3.html) 时显式开启图表解析并预置模型 |
-| [pycorrector](https://github.com/shibing624/pycorrector) / [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) | 两个链接对应项目或模型均标 Apache-2.0 | 前者提出中文笔误候选，后者作为本地看图与语义复核的起测模型 | 先用项目术语白名单降低误报。小字号、双轴、整页多图和长报告单独测，推理显存按实际输入评估 |
-| [Nextcloud](https://nextcloud.com/faq/) + [Group folders](https://github.com/nextcloud/groupfolders) | AGPL 系列 | 可复用[用户和组](https://docs.nextcloud.com/server/stable/admin_manual/configuration_user/user_configuration.html)、项目目录、文件权限和版本历史 | 新成员可能看到旧版和回收站，同一人多组授权冲突时允许优先。按项目复核历史可见范围 |
-| [RAGFlow](https://github.com/infiniflow/ragflow) | Apache-2.0 | 以后增加跨报告、历史标准和附件检索时再评估，可用[本地模型](https://ragflow.io/docs/deploy_local_llm) | [共享权限表](https://ragflow.io/docs/guides/team/resource_sharing/resource_sharing_and_permissions)列出成员可删文件，作者退组后保留部分自建文档权限。服务端另做项目授权 |
-
-许可标识按链接对应的公开版本记录。准备分发、改造或提供网络服务时，还应按锁定版本复核代码、模型、依赖和插件各自的条款。
-
-### 为什么建议先读 sciwrite-lint 的代码再接入
-
-源码核查版本为 [6537ede](https://github.com/authentic-research-partners/sciwrite-lint/tree/6537edeef1a42fe13249ac299629f388ae798405)。以下来自静态阅读，尚未运行它的 GPU 流程。
-
-1. [直接检查 PDF 的入口](https://github.com/authentic-research-partners/sciwrite-lint/blob/6537edeef1a42fe13249ac299629f388ae798405/sciwrite_lint/cli/check.py)走正文解析、文字和模型检查。[完整项目流程](https://github.com/authentic-research-partners/sciwrite-lint/blob/6537edeef1a42fe13249ac299629f388ae798405/sciwrite_lint/pipeline/orchestration.py)另有视觉阶段，试用时需核对实际处理的图数。
-2. [PDF 图片提取器](https://github.com/authentic-research-partners/sciwrite-lint/blob/6537edeef1a42fe13249ac299629f388ae798405/sciwrite_lint/vision/image_extraction.py)提取内嵌位图，纯矢量曲线容易遗漏，图片的题注字段初始为空。需增加整页渲染、按版面裁图、连接相邻题注和正文引用。
-3. [跨章节专用规则](https://github.com/authentic-research-partners/sciwrite-lint/blob/6537edeef1a42fe13249ac299629f388ae798405/sciwrite_lint/checks/cross_section_consistency.py)使用英文标题关键词，每侧截取前 3,000 个字符。中文“摘要、主要发现、结果分析、结论与建议”需要映射，还要检查章节后半段覆盖率。
-4. [GROBID 客户端](https://github.com/authentic-research-partners/sciwrite-lint/blob/6537edeef1a42fe13249ac299629f388ae798405/sciwrite_lint/pdf/grobid.py)传入 `consolidateCitations=1`。[GROBID 默认补全服务](https://grobid.readthedocs.io/en/latest/Consolidation/)为 Crossref，可能产生引文元数据外联。内网部署建议关闭补全、外部检索和全文下载，预置模型后再做断网验收。
-
-## 五、建议的自建首版
-
-**先覆盖中文 PDF 和 DOCX，围绕单份报告的内部一致性做完整复核。** Word 原件保留段落和表格结构，另存固定版式预览用于页码定位。对扫描件记录识别质量。等团队可提供外部标准或 Excel 底表时，再扩展到来源核查。文内自洽的错误数值仍可能需要原始数据才能发现。
-
-| 阶段 | 建议实现 | 作者看到的结果 |
-|---|---|---|
-| 账号与项目 | 有现成身份系统时沿用单点登录。缺少文档库时用 Nextcloud 管用户组与文件。项目内设负责人、编辑、复核人和只读成员。审查服务独立记录角色、任务、版本、处理意见和操作时间 | 按项目上传、查看文档历史、分派复核任务和查看状态 |
-| 解析与定位 | PDF 文字层优先，缺失处 OCR。保留页图、标题层级、图题、表格结构和框坐标。整页渲染覆盖矢量图 | 显示已解析页、图表数、低置信度区域与跳过原因 |
-| 快速检查 | 重复符号、错别字、专业词表、单位、图表编号和交叉引用用规则处理。合计、比率和变化率按确定的基数复算 | 上传后分批出现问题，长任务可取消、重试，已完成结果可查看 |
-| 跨章节比对 | 给事实保留对象、指标、时间、分组、单位、分母、限定词和来源。先对齐统计口径，再比较数值或互斥陈述。为“所有、逐月、唯一、显著”等词主动查找反例 | “登记 120 台，有效 108 台”允许并存。相同口径的有效样本 118 与 108 则并列提示 |
-| 图文与结论 | 给本地视觉模型同时提供图像裁片、图题、引用段落和相关表格。图形读数标注估计性质。证据不足时提示补证，证据冲突时指明两端 | 每条给出原话、反例、定位和建议。低清图标记待人工读图 |
-| 修订复查 | 文档版本固定关联检查结果。对修改的页、关联图表和受影响的结论重新核查，保留原意见。按算法和模型版本区分缓存 | 新增、遗留、已解决、已忽略，支持导出复核记录 |
-
-### 自有服务器如何验收
-
-- **网络与数据流**　先把解析、OCR、模型、字体、存储和日志都放入内网。封闭公网出口后冷启动，完整执行上传、解析、审查、复核、导出和删除。审阅 DNS 与出站日志，覆盖版本检查、遥测、远程支持、引文补全、模型拉取和临时链接。vLLM 可依[官方说明](https://docs.vllm.ai/en/latest/usage/usage_stats/)设置 `VLLM_NO_USAGE_STATS=1`。
-- **权限**　以两个项目、不同角色及一次退组操作检查列表、原件直链、旧版、页图、缓存、搜索和导出。每次读取都重新验证项目、文档、版本授权，审查任务继承提交者范围。参考 [OWASP 授权指南](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html)。
-- **文件和模型**　用隔离进程处理上传件，验证格式和大小，限制资源及临时文件寿命。把文内文字和图片作为待查材料，禁止其触发外部操作。只允许模型返回经过校验的结构化结果。参考 [OWASP 文件上传指南](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html)与[多模态提示注入说明](https://genai.owasp.org/llmrisk/llm01-prompt-injection/)。
-- **留存与恢复**　传输、存储与备份加密，日志默认只记任务和状态。项目删除时跟踪原件、页图、文本、索引、结果和缓存的清理，按保留期处理备份并做一次恢复演练。
-- **交互速度**　文字规则和视觉审查分队列。按项目、文档版本、页面内容和模型版本缓存。用代表性的短稿、长稿、扫描件，分别测单人和多人并发的排队、首条提示、全稿完成、跳页响应及峰值显存。样本充足时记录中位数和第 95 百分位。根据实测选择服务器配置。
-
-## 六、选型时怎样用这套材料
-
-1. 先将 A 与 B 作为两个独立任务录入，保持相同配置，暂时隐藏答案。记录原始结果后用评分表逐项核对。再把 B 作为 A 的新版本提交，检查系统是否正确关闭已修正的问题。
-2. 在同样内容下补测 Office 导出的矢量图、扫描件、跨页表格、双轴图、舍入差和不同统计口径。给厂商的演示材料只含虚构或经授权脱敏的报告。
-3. 进入下一轮时，建议准备约 20 份本单位脱敏历史报告，由两人独立标注并合并分歧。重点检查明细推翻结论、图表趋势和跨章矛盾，每类单独统计命中和误报。同时记录每份报告复核净用时。将一部分样本保留到版本冻结后再测试。
-4. 将断网运行、权限隔离和数据清理单列为交付条件。报价拆分为软件授权、模型与推理、服务器、并发、离线升级、接口或二次开发、年度维护。比较相同负载下的三年总成本。
-
-**推荐的下一项投入**　先打通一份真实长报告从上传到双处定位和复核导出的过程，再决定采购哪一块。若商业版通过内网验收且可导出证据，接入它的校对接口有机会节省开发。若图形、跨节或结论核查覆盖不足，就将这些部分留在自有审查服务内。
+[工作台操作](papercheck/README.md) · [安装与复验](docs/v1/3034送审前定位与原文上下文.md) · [研发索引](docs/v1/README.md) · [版本与试用记录](docs/v1/版本与试用记录.md) · [早期选型与样稿试验](docs/v1/早期选型与样稿试验.md)

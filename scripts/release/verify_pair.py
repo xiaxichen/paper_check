@@ -142,6 +142,8 @@ def verify(folder,proof,*,reuse=False,base=False):
         phases=["materials","abc","office"] + ([] if base else ["trash"])
         if int(data["build"]) >= 1026:
             phases.append("triage")
+        if int(data["build"]) >= 1028:
+            phases.append("workbench")
         for name in phases:
             dest=out/name
             if not reuse:
@@ -156,6 +158,13 @@ def verify(folder,proof,*,reuse=False,base=False):
                 require(row["nativeRightClicks"]>=5 and row["unchangedFiles"]>0
                         and row["archiveIndexResultsUnchanged"] and row["privateProjectRemoved"]
                         and row["modelRequests"]==0,"回收站验收未通过")
+            if name=="workbench":
+                shots = row["screenshots"]
+                require(row["isolatedHome"] and row["hiddenWKWebView"] and not row["persistedModel"]
+                        and not row["permissionPrompts"] and row["tourLayoutChecks"]>0
+                        and row["opaqueCardsWithDimmedMask"]==row["tourLayoutChecks"]
+                        and all(f"tour-{mode}-{n}.png" in shots for mode in ("inspect","inspect-small")
+                                for n in range(1,9)), "引导、查证详情或运行隔离验证未通过")
             if name=="triage":
                 counts=row["reviewSummary"]
                 require([counts[k] for k in ("submittedUnits","reviewedUnits","planned","returnedBatches",

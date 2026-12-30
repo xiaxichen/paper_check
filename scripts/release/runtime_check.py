@@ -17,8 +17,10 @@ import openpyxl
 import pymupdf
 import server
 import server.app
-from server.ai import ai12_guideline
-from server.ai.pipeline import DIRECTIONS
+from server.ai.guidance import REFERENCES
+from server.ai.full_review import FullReview
+from server.ai.cross_reports import compare
+from server.review_chat import ChatService
 from server.ai.review_skills import catalog
 
 base = Path(sys.executable).resolve().parents[1]
@@ -39,11 +41,12 @@ with pymupdf.open() as pdf:
     page.insert_text((40, 80), "Packaging check")
     assert "Packaging check" in page.get_text()
     assert page.get_pixmap().width > 0
-    from server.ai.pdf_review import PDFReview, _pack
+    from server.ai.pdf_review import PDFReview
     from server.ai.vision_records import decode_pages
     from server.pdf_png import validate_pdf_png
     from server.pdfvision import plan_pages
-    assert _pack({1:{"regions":[]}},24,1)==[(1,)]
+    assert callable(PDFReview.review)
+    assert callable(plan_pages)
     validate_pdf_png(page.get_pixmap(dpi=90).tobytes("png"))
     assert decode_pages('{"pages":[{"id":"U1","status":"empty","blocks":[]}]}',[1])[1]["status"]=="empty"
     # A horizontal-rule table must remain usable without a developer's
@@ -72,10 +75,13 @@ book = openpyxl.Workbook()
 book.active["A1"] = "OK"
 book.save(excel)
 assert openpyxl.load_workbook(excel).active["A1"].value == "OK"
-guidelines = {item.entry_id: item for item in ai12_guideline.GUIDELINE_TABLE}
-for item in vars(ai12_guideline).values():
-    if isinstance(item, ai12_guideline.GuidelineEntry):
-        guidelines[item.entry_id] = item
+assert all(callable(obj) for obj in (FullReview, compare, ChatService))
+ai_path = Path(server.__file__).parent / "ai"
+assert not any(ai_path.glob("*_audit.py"))
+assert not any((ai_path / f"{name}.py").exists() for name in (
+    "ai02_text", "ai03_structure", "ai04_numeric", "ai05_figure", "ai06_logic", "ai10_ppk",
+    "ai11_pbpk", "ai12_guideline", "table_reuse", "figure_reuse", "material_gaps",
+    "comparison_facts", "material_facts", "model_hook", "round_clinical", "rules", "scope_match"))
 print(json.dumps({
     "architecture": os.uname().machine,
     "service": server.__version__,
@@ -85,9 +91,9 @@ print(json.dumps({
     "libxml2": ".".join(map(str, lxml.etree.LIBXML_VERSION)),
     "libxslt": ".".join(map(str, lxml.etree.LIBXSLT_VERSION)),
     "tls": ssl.OPENSSL_VERSION,
-    "reviewDirections": DIRECTIONS,
+    "reviewDirections": ["semantic"],
     "reviewSkills": catalog(),
     "horizontalRuleTableChecked": True,
-    "guidelines": [{"id": item.entry_id, **item.to_reference()} for item in guidelines.values()],
-    "gapChecks": [item.gap_id for item in ai12_guideline.GAP_DEFINITIONS],
+    "guidelines": [{"id": key, **data} for key, data in REFERENCES.items()],
+    "reviewMode": "ai-only",
 }, ensure_ascii=False))

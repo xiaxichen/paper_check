@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createKernelClient } from '../src/kernel/client.ts'
-import { defineReviewTool } from '../src/tools/review.ts'
+import { defineReviewTool, defineResumeTool } from '../src/tools/review.ts'
 import { defineProgressTool } from '../src/tools/progress.ts'
 
 // Exercise the actual handler functions without starting an external DSH host.
@@ -15,7 +15,7 @@ const kernel = createKernelClient({ baseUrl: 'http://127.0.0.1:8765', timeoutMs:
 const knobs = { pollIntervalMs: 10, pollTimeoutMs: 2000 }
 const secret = 'confidential-text-123'
 const identity = { projectId: 'p1', taskId: 't1', documentVersion: 'v1' }
-const input = { projectId: 'p1', requestId: 'r1', file: '/tmp/' + secret + '.pdf' }
+const input = { modelConfigId: 'server-env', projectId: 'p1', requestId: 'r1', file: '/tmp/' + secret + '.pdf' }
 const created = {
   ...identity, ...input, status: 'queued', format: 'pdf', originalName: secret, sourceSha256: secret,
 }
@@ -43,7 +43,13 @@ describe('DSH tool disclosure and model opt-in', () => {
     },
   )
 
-  it.each([[undefined, ''], ['rules-only', ''], ['server-env', 'server-env']])(
+  it.each([undefined, '', 'rules-only'])('refuses an unselected or retired route (%s) before fetching',async mode=>{
+    const calls=mockKernel()
+    const tool=defineReviewTool(kernel,undefined,knobs) as unknown as Tool
+    await expect(tool.execute({...input,modelConfigId:mode})).rejects.toThrow()
+    expect(calls).not.toHaveBeenCalled()
+  })
+  it.each([['server-env','server-env']])(
     'selects %s, keeps source and internal events private', async (mode, expected) => {
       const preflight = mode === 'server-env'
       const fetchMock = mockKernel(...preflight ? [{ok: true}] : [], {...created, modelConfigId:expected}, done, done)
@@ -75,6 +81,23 @@ describe('DSH tool disclosure and model opt-in', () => {
     expect(response.findingsCount).toBe(3)
   })
 
+  it('shows 3 of 4 targets, never the 1/1 worker count or evidence',async()=>{
+    const fullReview={groups:{main:{total:4,confirmed:3,data:secret},synthesis:{total:1,confirmed:0},
+      material:{total:0,confirmed:0},other:{total:99,confirmed:99}},
+      gaps:[{excerpt:secret}],items:[{status:'pending'},{status:'manual'},{status:'confirmed'}],
+      priorReview:{total:10,confirmed:1,pendingIds:[secret]}}
+    mockKernel({...done,status:'partial',coverage:{fullReview}})
+    const def=defineProgressTool(kernel)
+    const result=await (def as unknown as Tool).execute({projectId:'p1',taskId:'t1'})
+    expect(result.itemCoverage).toEqual({groups:{main:{total:4,confirmed:3},synthesis:{total:1,confirmed:0},
+      priorReview:{total:10,confirmed:1}},readingGaps:1,pending:1,manual:1})
+    const display=JSON.stringify((def as any).output.render({},result))
+    expect(display).toContain('主稿 3/4')
+    expect(display).toContain('已有意见 1/10')
+    expect(display).not.toContain('1/1 completed')
+    expect(JSON.stringify(result)+display).not.toContain(secret)
+  })
+
   it('admits null exactly once and skips the result request for a progress-only call', async () => {
     const fetchMock = mockKernel({ ...done, status: 'reviewing', resultId: null })
     const def = defineProgressTool(kernel)
@@ -92,7 +115,7 @@ describe('DSH tool disclosure and model opt-in', () => {
 
   it('omits unresolved result IDs when review startup responds before completion', async () => {
     const running = { ...done, status: 'reviewing', resultId: null }
-    mockKernel(created, running, running)
+    mockKernel({ok:true},created, running, running)
     const tool = defineReviewTool(kernel, undefined, knobs) as unknown as Tool
     const output = await tool.execute(input)
     expect(output).not.toHaveProperty('resultId')
@@ -100,7 +123,7 @@ describe('DSH tool disclosure and model opt-in', () => {
   })
 
   it('omits event data and excerpts from background job output', async () => {
-    mockKernel(created, done, done)
+    mockKernel({ok:true},created, done, done)
     const append = vi.fn()
     const updateProgress = vi.fn()
     const start = vi.fn(() => 'job-id')
@@ -135,7 +158,7 @@ describe('long-running kernel review', () => {
   }
 
   it('returns the saved task and latest progress after a synchronous start timeout', async () => {
-    const fetchMock = mockKernel(created)
+    const fetchMock = mockKernel({ok:true},created)
       .mockImplementationOnce(untilTimeout)
       .mockResolvedValueOnce(Response.json(reviewing))
     const tool = defineReviewTool(short, undefined, knobs) as unknown as Tool
@@ -143,12 +166,12 @@ describe('long-running kernel review', () => {
     expect(response).toMatchObject({ ...identity, status: 'reviewing', progress: { findingsCount: 0 } })
     expect(response).not.toHaveProperty('resultId')
     expect(fetchMock.mock.calls.map(([url]) => url.pathname)).toEqual([
-      '/api/reviews', '/api/reviews/start', '/api/reviews/t1/progress',
+      '/api/model/test', '/api/reviews', '/api/reviews/start', '/api/reviews/t1/progress',
     ])
   })
 
   it('continues polling after start times out in a background job, without resubmission', async () => {
-    const fetchMock = mockKernel(created)
+    const fetchMock = mockKernel({ok:true},created)
       .mockImplementationOnce(untilTimeout)
       .mockResolvedValueOnce(Response.json(reviewing))
       .mockResolvedValueOnce(Response.json(done))
@@ -161,17 +184,73 @@ describe('long-running kernel review', () => {
     const outcome = await spec.run({ id: 'job-id', append: vi.fn(), updateProgress: vi.fn() }).done
     expect(outcome).toMatchObject({ status: 'completed', result: expect.stringContaining('resultId=z1') })
     expect(fetchMock.mock.calls.map(([url]) => url.pathname)).toEqual([
-      '/api/reviews', '/api/reviews/start', '/api/reviews/t1/progress', '/api/reviews/t1/progress',
+      '/api/model/test', '/api/reviews', '/api/reviews/start', '/api/reviews/t1/progress', '/api/reviews/t1/progress',
     ])
   })
 
   it('retains the progress request deadline and propagates actual start rejections', async () => {
     const fetchMock = mockKernel().mockImplementationOnce(untilTimeout)
     await expect(short.getProgress('p1', 't1')).rejects.toMatchObject({ code: 'TIMEOUT' })
-    fetchMock.mockResolvedValueOnce(Response.json(created))
+    fetchMock.mockResolvedValueOnce(Response.json({ok:true})).mockResolvedValueOnce(Response.json(created))
       .mockResolvedValueOnce(Response.json({ error: { code: 'invalid_request' } }, { status: 400 }))
     const tool = defineReviewTool(short, undefined, knobs) as unknown as Tool
     await expect(tool.execute(input)).rejects.toMatchObject({ code: 'invalid_request', httpStatus: 400 })
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+  })
+})
+
+describe('Rechecking a partial delegated review',()=>{
+  const user = (text:string,owner='parent')=>({
+    agent:{id:owner,session:{snapshotEvents:()=>[{type:'user/message',data:{
+      source:{kind:'user'},content:[{type:'text',text}]
+    }}]}},signal:new AbortController().signal,toolStep:{}
+  })
+  const request={...identity,action:'repair',resultId:'z1',modelConfigId:'dsh-agent'}
+  const text='补查 t1 z1\nmode=dsh-agent'
+  function example(){
+    const grant={...identity,mode:'dsh-agent',partialResult:'z1',origin:'mock',owner:'parent',
+      binding:{port:19121,signature:'fake'}}
+    const paused = new Map([['t1',grant]])
+    const next={...done,taskId:'t2',documentVersion:'v2',resultId:'z2'}
+    const partial={...done,status:'partial',coverage:{fullReview:{groups:{main:{total:4,confirmed:3}},
+      items:[{status:'pending'}],gaps:[]}}}
+    const lease={modelConfigId:'session-pinned',close:vi.fn(async()=>{})}
+    const open=vi.fn(async()=>lease)
+    const api={origin:'mock',getProgress:vi.fn(async(_:string,id:string)=>id==='t1'?partial:next),
+      startReview:vi.fn(async()=>({})),resumeReview:vi.fn(),repairReview:vi.fn(async()=>({
+        projectId:'p1',taskId:'t2',documentVersion:'v2',status:'queued',modelConfigId:lease.modelConfigId,repairOf:'t1'
+      }))}
+    const tool=defineResumeTool(()=>api as never,{...knobs,paused,delegation:{enabled:true,open}} as never) as unknown as Tool
+    return {paused,tool,api,lease,partial,open}
+  }
+  it.each(['恢复 t1 z1\nmode=dsh-agent','补查 t1 z1\nmode=server-env','补查 t1 z100\nmode=dsh-agent',
+    '补查 t1 z1','先别补查 t1 z1\nmode=dsh-agent','补查 other z1\nmode=dsh-agent'])('refuses an unbound request %#',async prompt=>{
+    const {tool,api,paused,open}=example()
+    await expect(tool.execute(request,user(prompt))).rejects.toThrow()
+    expect(paused.has('t1')).toBe(true)
+    expect(api.getProgress).not.toHaveBeenCalled()
+    expect(open).not.toHaveBeenCalled()
+  })
+  it('preserves the route and uses a new task and version once only',async()=>{
+    const {tool,api,paused,open,lease}=example()
+    await expect(tool.execute(request,user(text,'another'))).rejects.toThrow()
+    await expect(tool.execute({...request,documentVersion:'v0'},user(text))).rejects.toThrow()
+    const result=await tool.execute(request,user(text))
+    expect(result).toMatchObject({taskId:'t2',documentVersion:'v2',resultId:'z2',status:'completed'})
+    expect(api.repairReview).toHaveBeenCalledWith('p1','t1','v1','z1','session-pinned')
+    expect(api.startReview).toHaveBeenCalledTimes(1)
+    expect(api.resumeReview).not.toHaveBeenCalled()
+    expect(lease.close).toHaveBeenCalled()
+    await expect(tool.execute(request,user(text))).rejects.toThrow()
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(paused.size).toBe(0)
+    expect(JSON.stringify(result)).not.toContain(secret)
+  })
+  it('does not send anything when a person has already taken the remaining item',async()=>{
+    const {partial,tool,open,api}=example()
+    partial.coverage.fullReview.items[0].status='manual'
+    await expect(tool.execute(request,user(text))).rejects.toThrow()
+    expect(open).not.toHaveBeenCalled()
+    expect(api.repairReview).not.toHaveBeenCalled()
   })
 })

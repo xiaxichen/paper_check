@@ -3,4 +3,4 @@
 import sys
 
 # Windows is initially shipped on a separate trial channel from the signed Mac release.
-__version__ = "1.0.0-rc.18" if sys.platform == "win32" else "1.0.0-rc.24"
+__version__ = "1.0.0-rc.18" if sys.platform == "win32" else "1.0.0-rc.30"

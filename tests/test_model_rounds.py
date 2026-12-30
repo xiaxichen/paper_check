@@ -1,7 +1,6 @@
 """One immutable snapshot per selected AI round. Synthetic drafts and local fixtures only."""
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
-import json
 from pathlib import Path
 import sys
 from xml.etree import ElementTree
@@ -14,10 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "papercheck"))
 from server import adapters, model_settings, snapshot
 from server.models import ApiError
 from server.orchestrator import Orchestrator
-from server.results import ResultService
+from server.results import ResultService, finalize_results
 from server.snapshot import SnapshotService
 from server.store import Store, atomic_write_json, read_json
 from test_http_review_flow import PROJECT, SECRET, request_local, review
+import chat_review_fixture as fixed
 
 
 @pytest.fixture(autouse=True)
@@ -31,11 +31,15 @@ def isolated(monkeypatch):
 
     def complete(gateway, config, payload):
         profile = adapters._resolve(config)
-        calls.append((config, profile.model))
-        units = json.loads(payload["messages"][1]["content"])["units"]
-        finding = {"category": "词语误用", "source": {"id": units[0]["id"], "quote": "代谢样本"},
-                   "related": [], "reason": f"{profile.model} 建议核对样本类型。"}
-        return {"content": json.dumps({"findings": [finding]})}
+        packet = fixed.read_packet(payload)
+        stage = packet["targets"][0]["kind"]
+        calls.append((config, profile.model, stage))
+        if stage == "main":
+            return fixed.scripted(packet, [fixed.issue("词语误用", "代谢样本",
+                reason=f"{profile.model} 建议核对样本类型。")])
+        assert stage == "synthesis"
+        assert len(packet["priorFindings"]) == 1
+        return fixed.reply(packet)
 
     monkeypatch.setattr(adapters.LocalModelGateway, "complete", complete)
     return calls
@@ -73,7 +77,7 @@ def test_http_two_models_replay_delete_and_offline_exports(request_local, isolat
     assert send(route, request)["taskId"] == b["taskId"]
     for bad in ({"requestId": "first"}, {"modelConfigId": first}, {"modelCallLimit": 24}):
         send(route, {**request, **bad}, expect=409)
-    assert isolated == [(first, "model-alpha")]
+    assert isolated == [(first, "model-alpha", stage) for stage in ("main","synthesis")]
     b = send("/api/reviews/start", {"projectId": PROJECT, "taskId": b["taskId"]})
     assert b["resultId"] and b["resultId"] != a["resultId"]
     assert send(route, request)["resultId"] == b["resultId"]
@@ -92,8 +96,13 @@ def test_http_two_models_replay_delete_and_offline_exports(request_local, isolat
         for observed in (item, record, progress, result, result["header"]):
             assert observed["modelIdentity"] == {"model": model, "host": host, "remote": False}
             assert observed["modelConfigId"] == identifier
+            assert observed["thinkingMode"] == "service"
             assert "/private-route" not in repr(observed)
-        assert any(model in f["reason"] for f in result["findings"])
+        finding, = result["findings"]
+        assert finding["reason"] == f"{model} 建议核对样本类型。"
+        assert finding["source"]["excerpt"] == "代谢样本"
+        assert progress["coverage"]["modelReview"]["calls"] == 2
+        assert item["coverage"]["modelReview"]["calls"] == 2
         for fmt in ("docx", "xlsx"):
             _, data = send(prefix + "/download", {"projectId": PROJECT, "resultId": item["resultId"],
                            "tier": "strict", "format": fmt}, download=True)
@@ -101,8 +110,10 @@ def test_http_two_models_replay_delete_and_offline_exports(request_local, isolat
                 text = " ".join("".join(ElementTree.fromstring(archive.read(n)).itertext())
                                 for n in archive.namelist() if n.endswith(".xml"))
             assert f"模型 {model}" in text and item["documentVersion"] in text
+            assert "跟随服务设置" in text and finding["reason"] in text
             assert all(value not in text for value in ("127.0.0.1", ":48123", "/private-route", identifier, SECRET))
-    assert isolated == [(first, "model-alpha"), (second, "model-beta")]
+    assert isolated == [(key, model, stage) for key,model in ((first,"model-alpha"),(second,"model-beta"))
+                        for stage in ("main","synthesis")]
     assert SECRET not in str(capsys.readouterr())
     assert all(SECRET.encode() not in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
 
@@ -154,14 +165,45 @@ def round_source(tmp_path):
     doc.add_paragraph("代谢样本。")
     src = tmp_path / "draft.docx"
     doc.save(src)
-    old, _ = service.create_review("local", "old", str(src), "rules-only")
+    # Simulate a previously issued legacy record. No execution of a removed
+    # reviewer and no model request is needed to reopen this immutable snapshot.
+    with pytest.raises(ApiError):
+        service.create_review("local","blocked",str(src),"rules-only")
+    profile = fixed.profile()
+    old, _ = service.create_review("local", "old", str(src), profile)
+    adapters._forget_profile(profile)
+    for field in ("fullReview","reviewMode","scopeConfirmedAt","includeHidden","scopeGrant",
+                  "modelCallLimit","modelBinding","modelIdentity","thinkingMode"):
+        old.pop(field,None)
+    old.update(status="completed",modelConfigId="rules-only",coverage={"modelReview":{"status":"disabled","calls":0}})
+    store.replace_task("local",old)
+    finalize_results(store,"local",old["documentVersion"],old["taskId"],"legacy-result",[])
+    old = service.get_task("local",old["taskId"])
     service.record_doc_history(old)
-    old = Orchestrator(store, ResultService(store)).start_review("local", old["taskId"])
     assert old["status"] == "completed" and "modelIdentity" not in old
     config = model_settings.SavedModels(store).configure({"model": "test", "endpoint": "http://localhost:4321/v1"})
     params = dict(project_id="local", task_id=old["taskId"], result_id=old["resultId"],
                   document_version=old["documentVersion"], request_id="again", model_config_id=config["modelConfigId"])
     return service, old, params
+
+
+def test_recheck_from_old_snapshot_keeps_offline_history_and_submits_only_the_new_round(round_source, isolated):
+    service, old, params = round_source
+    store = service.store
+    prior = store.results_dir("local") / "legacy-result.json"
+    original = prior.read_bytes()
+    record, created = service.recheck_review(**params)
+    assert created and not isolated
+    assert record["recheckOf"] == {key:old[key] for key in ("taskId","documentVersion","resultId")}
+    assert record["sourceSha256"] == old["sourceSha256"]
+    task = Orchestrator(store).start_review("local", record["taskId"])
+    assert task["status"] == "completed" and task["reviewMode"] == "ai-only"
+    assert [f["direction"] for f in task["findings"]] == ["semantic"]
+    assert isolated == [(params["model_config_id"],"test",s) for s in ("main","synthesis")]
+    assert prior.read_bytes() == original and service.get_task("local",old["taskId"]) == old
+    reopened = ResultService(Store(store.root)).reload("local",old["resultId"])
+    assert reopened["modelConfigId"] == "rules-only" and "thinkingMode" not in reopened
+    assert not reopened["findings"] and len(isolated) == 2
 
 
 def test_partial_same_host_and_name_different_configuration(round_source, isolated):

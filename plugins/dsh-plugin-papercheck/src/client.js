@@ -20,8 +20,9 @@ window.__ModuleLoader__.load({
         && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[1-9]\d{0,4})?\//.test(location.href)
     }
 
-    function workbenchHref(base) {
-      if (typeof base !== 'string' || !loopback.test(base)) return null
+    function workbenchHref(base, visible) {
+      if (visible !== true || !supportedPage(window.location)
+        || typeof base !== 'string' || !loopback.test(base)) return null
       try {
         return new URL(base).origin + '/'
       } catch {
@@ -32,8 +33,8 @@ window.__ModuleLoader__.load({
     function PaperCheckLink({ wide, useWorkbenchEndpoint, useWorkbenchVisible }) {
       const endpoint = useWorkbenchEndpoint(value => value)
       const visible = useWorkbenchVisible(value => value)
-      const href = workbenchHref(endpoint)
-      if (!visible || !href) return null
+      const href = workbenchHref(endpoint, visible)
+      if (!href) return null
       return h('a', {
         href, target: '_blank', rel: 'noopener noreferrer', referrerPolicy: 'no-referrer',
         title: label, 'aria-label': label, 'data-papercheck-workbench': '',
@@ -66,6 +67,33 @@ window.__ModuleLoader__.load({
             },
           }),
         }, PaperCheckLink))
+
+        // Older profiles keep the sidebar alone. Read live settings again on
+        // invocation: a menu pick may outlive the address or the registration.
+        ctx.inject?.(['commandUi'], scope => {
+          scope.effect(() => {
+            let active = true
+            const target = () => active ? workbenchHref(
+              config.kernelBaseUrl?.getSnapshot(), config.showWorkbench?.getSnapshot(),
+            ) : null
+            const unregister = scope.commandUi.register({
+              name: 'papercheck',
+              description: () => label,
+              available: () => target() !== null,
+              ui: {
+                kind: 'action',
+                run() {
+                  const href = target()
+                  if (href) window.open(href, '_blank', 'noopener,noreferrer')
+                },
+              },
+            })
+            return () => {
+              active = false
+              unregister()
+            }
+          }, 'papercheck: /papercheck')
+        })
       },
     }
   },

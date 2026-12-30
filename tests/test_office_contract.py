@@ -12,13 +12,39 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_archive_integration import (
-    PDF, REPORT, SHARED, SHEET, api, fake_profile, portable, review, wire, word, workbook,
+    PDF, REPORT, SHARED, SHEET, api, portable, review, wire, word, workbook,
 )
+from chat_review_fixture import profile
+from read_3033_config_fixture import claim, completion
+from server import adapters
 from server.locator import load_locator_index
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="同名归档使用 POSIX 工作目录")
 ROUTE = "/api/office/preview"
 IDS = ("projectId", "taskId", "documentVersion", "resultId")
+
+
+def fake_profile(api, monkeypatch):
+    """A fixed excerpt pair for each fixture. Preview itself must never call the model."""
+    calls = []
+
+    def answers(packet):
+        api.check_public(packet)
+        if packet["targets"][0]["kind"] != "relation":
+            return
+        units = {u["id"]: u for u in packet["units"]}
+        for target in packet["targets"]:
+            ref = units[target["refs"][0]]
+            if "CL-101" not in ref["text"]:
+                continue
+            claim_row = next(u for u in packet["context"] if u["text"].startswith("本研究共纳入"))
+            value = next(number for number in ("108","109") if number in ref["text"])
+            yield claim(target["id"], {"id":claim_row["id"],"quote":claim_row["text"]},
+                        category="入组人数", reason="请核对本轮表格与报告中的入组人数。",
+                        related=[{"id":ref["id"],"column":2,"quote":value}])
+
+    monkeypatch.setattr(adapters.LocalModelGateway, "complete", completion(answers,calls))
+    return profile(), calls
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +110,7 @@ def history(api, monkeypatch):
             rows.append(["PK-202", 221])
         sheet = workbook([*rows, ["CL-101", 108+n]])
         identity = archive(api, {REPORT: main, SHEET: sheet}, f"round-{n}", model)
-        finding, = [f for f in api.result(identity)["findings"] if f["ruleId"] == "MATERIAL-VALUE"]
+        finding, = [f for f in api.result(identity)["findings"] if f["ruleId"] == "MODEL-MATERIAL"]
         ref, = finding["related"]
         rounds.append((identity, finding["source"], ref))
     api.restart()

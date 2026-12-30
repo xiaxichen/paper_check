@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from .store import atomic_write_json
 
 _STEPS = {
-    "queued": ("preparing",), "reading": ("indexing",), "local": ("checking",),
+    "queued": ("preparing",), "reading": ("indexing",), "local": ("locating","checking"),
     "ai": ("vision", "semantic"), "saving": ("aggregating",), "finished": ("done",),
 }
 _PHASE = {"queued": "queued", "indexing": "reading", "reviewing": "local",

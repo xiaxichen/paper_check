@@ -271,7 +271,7 @@ def render(page: pymupdf.Page, area: pymupdf.Rect, dpi: int) -> pymupdf.Pixmap:
     """Cap work for posters and accidentally huge page boxes."""
     scale = min(dpi / 72, math.sqrt(MAX_PIXELS / max(1, area.get_area())),
                 5000 / max(1, area.width, area.height))
-    return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=area,
+    return page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=area, annots=False,
                            colorspace=pymupdf.csRGB, alpha=False)
 
 

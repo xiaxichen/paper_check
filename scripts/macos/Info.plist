@@ -8,7 +8,7 @@
     <key>CFBundleExecutable</key><string>Papercheck</string>
     <key>CFBundleIconFile</key><string>Papercheck.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>1026</string>
+    <key>CFBundleVersion</key><string>3034</string>
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>

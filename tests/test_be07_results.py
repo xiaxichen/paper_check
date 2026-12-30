@@ -5,7 +5,7 @@
 2. 锚点校验拒绝（locator validate_anchors，problems 非空拒绝）
 3. 四标识归属校验（projectId、documentVersion、taskId、resultId）
 4. 原子保存与重开读取（写临时文件再改名、重开可读、编号不变）
-5. minTier 校验（Error 最低 relaxed；I01/I02/仅国际依据 Warning 最低 standard）
+5. 显示档位与等级枚举分别校验，保留模型给出的有效组合
 6. 查询端点（GET /api/reviews/<taskId>/results/<resultId>）
 
 运行：papercheck/.venv/bin/python -m pytest tests/test_be07_results.py -v
@@ -29,6 +29,10 @@ sys.path.insert(0, str(REPO_ROOT / "papercheck"))
 
 import pymupdf  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
+from unittest.mock import patch
+from server import adapters
 from server.app import make_handler  # noqa: E402
 from server.models import (  # noqa: E402
     STATUS_COMPLETED,
@@ -168,38 +172,14 @@ class NumberingTestCase(unittest.TestCase):
 class MinTierValidationTestCase(unittest.TestCase):
     """5. minTier 校验。"""
 
-    def test_error_must_be_relaxed(self):
-        """Error 的 minTier 必须为 relaxed。"""
-        self.assertIsNone(_validate_min_tier("Error", "G01", "relaxed", []))
-        err = _validate_min_tier("Error", "G01", "standard", [])
-        self.assertIsNotNone(err)
-        self.assertIn("relaxed", err)
-        err = _validate_min_tier("Error", "G01", "strict", [])
-        self.assertIsNotNone(err)
-
-    def test_i01_must_be_standard(self):
-        """I01 疑似图形复用：Warning，最低 standard。"""
-        self.assertIsNone(_validate_min_tier("Warning", "I01", "standard", []))
-        self.assertIsNone(_validate_min_tier("Warning", "I01", "strict", []))
-        err = _validate_min_tier("Warning", "I01", "relaxed", [])
-        self.assertIsNotNone(err)
-        self.assertIn("standard", err)
-
-    def test_i02_must_be_standard(self):
-        """I02 疑似表内数据重复：Warning，最低 standard。"""
-        self.assertIsNone(_validate_min_tier("Warning", "I02", "standard", []))
-        self.assertIsNone(_validate_min_tier("Warning", "I02", "strict", []))
-        err = _validate_min_tier("Warning", "I02", "relaxed", [])
-        self.assertIsNotNone(err)
-
-    def test_international_only_must_be_standard(self):
-        """仅有国际补充依据的 Warning：最低 standard。"""
-        intl_refs = [{"kind": "international", "title": "ICH E6(R2)"}]
-        self.assertIsNone(_validate_min_tier("Warning", "G01", "standard", intl_refs))
-        self.assertIsNone(_validate_min_tier("Warning", "G01", "strict", intl_refs))
-        err = _validate_min_tier("Warning", "G01", "relaxed", intl_refs)
-        self.assertIsNotNone(err)
-        self.assertIn("standard", err)
+    def test_model_grades_and_tiers_remain_independent(self):
+        """领域、依据来源和问题等级均由模型给出，服务校验枚举值。"""
+        for severity in ("Error", "Warning"):
+            for tier in ("relaxed","standard","strict"):
+                for category,refs in (("G01",[]),("I01",[]),("I02",[]),
+                                      ("G01",[{"kind":"international","title":"ICH E6(R2)"}])):
+                    with self.subTest(severity=severity,tier=tier,category=category,refs=refs):
+                        self.assertIsNone(_validate_min_tier(severity,category,tier,refs))
 
     def test_warning_with_domestic_can_be_relaxed(self):
         """有国内依据的 Warning 可以为 relaxed。"""
@@ -214,15 +194,15 @@ class MinTierValidationTestCase(unittest.TestCase):
 
     def test_invalid_severity(self):
         """无效 severity 报错。"""
-        err = _validate_min_tier("Critical", "G01", "relaxed", [])
-        self.assertIsNotNone(err)
-        self.assertIn("severity", err)
+        errors = validate_findings([make_finding(severity="Critical")])
+        self.assertEqual([e["field"] for e in errors],["severity"])
 
     def test_invalid_min_tier(self):
         """无效 minTier 报错。"""
         err = _validate_min_tier("Error", "G01", "ultra", [])
         self.assertIsNotNone(err)
-        self.assertIn("minTier", err)
+        self.assertIn("档位",err)
+        self.assertEqual(validate_findings([make_finding(min_tier="ultra")])[0]["field"],"minTier")
 
 
 class TierFilteringTestCase(unittest.TestCase):
@@ -263,6 +243,7 @@ class FourIdentityValidationTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -330,6 +311,7 @@ class AnchorValidationTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -413,6 +395,7 @@ class AtomicSaveAndReloadTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -525,6 +508,7 @@ class QueryResultsTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -643,6 +627,7 @@ class ResultServiceTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -698,6 +683,7 @@ class OrchestratorIntegrationTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -706,24 +692,25 @@ class OrchestratorIntegrationTestCase(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_orchestrator_finalize_results_delegates_to_service(self):
-        """Orchestrator.finalize_results 委托给 ResultService。"""
-        findings = [make_finding()]
-        result = self.orchestrator.finalize_results(
-            "proj-a", self.task_id, "result-orch", findings
-        )
-        self.assertEqual(result["resultId"], "result-orch")
-        # 验证结果文件已写入
-        result_path = self.store.results_dir("proj-a") / "result-orch.json"
-        self.assertTrue(result_path.exists())
+        """编排器在真实汇总阶段仅调用一次注入的固化服务。"""
+        with patch.object(adapters.LocalModelGateway,"complete",fixed.clear), patch.object(
+                self.result_service,"finalize",wraps=self.result_service.finalize) as finalize:
+            done = self.orchestrator.start_review("proj-a",self.task_id)
+        finalize.assert_called_once()
+        self.assertEqual(finalize.call_args.kwargs["result_id"],done["resultId"])
+        self.assertEqual(finalize.call_args.kwargs["task_id"],self.task_id)
+        result = self.result_service.reload("proj-a",done["resultId"])
+        self.assertEqual(result["findingsCount"],0)
+        self.assertEqual(result["reviewMode"],"ai-only")
 
     def test_orchestrator_without_service_still_works(self):
-        """无 ResultService 时 Orchestrator.finalize_results 回退到简单保存。"""
-        orch = Orchestrator(self.store)  # 无 result_service
-        findings = [make_finding()]
-        result = orch.finalize_results("proj-a", self.task_id, "result-fallback", findings)
-        self.assertEqual(result["resultId"], "result-fallback")
-        result_path = self.store.results_dir("proj-a") / "result-fallback.json"
+        """未注入自定义服务时也执行完整的正式清单校验与固化。"""
+        with patch.object(adapters.LocalModelGateway,"complete",fixed.clear):
+            done = Orchestrator(self.store).start_review("proj-a",self.task_id)
+        result_path = self.store.results_dir("proj-a") / (done["resultId"] + ".json")
         self.assertTrue(result_path.exists())
+        self.assertEqual(read_json(result_path)["taskId"], self.task_id)
+        self.assertEqual(read_json(result_path)["findings"], [])
 
 
 class HTTPResultQueryTestCase(unittest.TestCase):
@@ -741,6 +728,7 @@ class HTTPResultQueryTestCase(unittest.TestCase):
         # 创建任务并固化结果
         src = make_pdf(self.tmp / "http-test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-http", request_id="req-http", file_path=str(src)
         )
         self.task_id = self.record["taskId"]

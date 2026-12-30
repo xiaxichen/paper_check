@@ -9,7 +9,7 @@
 
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { KernelClient } from '../kernel/client.ts'
-import { progressSummary, resultSummary } from './summary.ts'
+import { coverageText, progressSummary, resultSummary } from './summary.ts'
 import { exactKeys } from './delivery.ts'
 
 /**
@@ -22,7 +22,7 @@ export function defineProgressTool(source: KernelClient | (() => KernelClient)) 
     name: 'papercheck_progress',
     description:
       'Query papercheck review progress: current status, incremental events (sequence-ordered), '
-      + 'unit execution summary, findings count, and resultId. When a resultId is given, also returns '
+      + 'itemCoverage (verified document targets and outstanding work), findings count, and resultId. When a resultId is given, also returns '
       + 'the result-list summary for that result (findings count per tier). Read-only; no model calls.',
     parameters: {
       projectId: { type: 'string', required: true, description: 'Owning project identifier.' },
@@ -49,6 +49,7 @@ export function defineProgressTool(source: KernelClient | (() => KernelClient)) 
           documentVersion: { type: 'string', required: true },
           status: { type: 'string', required: true },
           sequence: { type: 'number', required: true },
+          itemCoverage: {type: 'json'},
           executionSummary: {
             type: 'object',
             required: true,
@@ -71,7 +72,7 @@ export function defineProgressTool(source: KernelClient | (() => KernelClient)) 
         const v = value
         const lines = [
           `task ${v.taskId} status=${v.status} sequence=${v.sequence}`,
-          `units: ${v.executionSummary.completed}/${v.executionSummary.total} completed, ${v.executionSummary.failed} failed, ${v.executionSummary.pending} pending`,
+          coverageText(v.itemCoverage),
           `findings=${v.findingsCount}${v.resultId !== undefined && v.resultId !== null ? ` resultId=${v.resultId}` : ''}`,
           `events returned: ${v.events?.length ?? 0}`,
         ]

@@ -5,12 +5,14 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import random
+import os
 import sys
 
 import pymupdf
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+PUBLIC = Path(os.environ.get("PAPERCHECK_PUBLIC_FIXTURES", ROOT))
 sys.path.insert(0, str(ROOT / "papercheck"))
 
 from server import ocr
@@ -203,8 +205,8 @@ def test_large_pages_and_uncompressible_pixels_stay_within_gateway_limits(tmp_pa
     ],
 )
 def test_public_column_tables_against_independent_transcription(tmp_path, filename, number, key, count):
-    source = ROOT / "output/pdf/解析调研样本" / filename
-    ref = ROOT / "验收记录/PDF解析调研-20261227/单元格核对.json"
+    source = PUBLIC / "output/pdf/解析调研样本" / filename
+    ref = PUBLIC / "验收记录/PDF解析调研-20261227/单元格核对.json"
     if not source.exists() or not ref.exists():
         pytest.skip("公开样本与独立转录记录未随代码分发")
     engine = PDFParseEngine(Store(tmp_path / "scratch"))
@@ -256,7 +258,7 @@ def test_flow_with_one_hidden_label_still_reads_the_other_branches(tmp_path, mon
 
 
 def test_public_ema_plan_without_local_ocr_service(tmp_path, monkeypatch):
-    source = ROOT / "output/pdf/解析调研样本/EMA-Isturisa-EPAR.pdf"
+    source = PUBLIC / "output/pdf/解析调研样本/EMA-Isturisa-EPAR.pdf"
     if not source.exists():
         pytest.skip("公开 EMA 样本未随代码分发")
     engine = PDFParseEngine(Store(tmp_path / "scratch"))
@@ -381,10 +383,43 @@ def test_vector_trend_preserves_external_native_ticks_and_title(tmp_path, monkey
     store = Store(tmp_path / "scratch")
     snapshots = SnapshotService(store)
     snapshots.create_project("demo")
-    task, _ = snapshots.create_review("demo", "vector", str(path))
+    from server import adapters
+    from test_full_review import answer
+    profile = adapters._Profile("https://api.deepseek.com/v1/chat/completions", "deepseek-flash",
+                                "synthetic", remote=True, verified=True)
+    monkeypatch.setattr(adapters, "_profiles", {"session-plot": profile})
+    calls = []
+    def simulated(_profile, request, timeout, *, pdf_vision=False):
+        content = request["messages"][1]["content"]
+        body = json.loads(content[0]["text"] if pdf_vision else content)
+        calls.append(body)
+        if "targets" not in body:
+            assert pdf_vision
+            result = {"pages": [{"id": "U1", "status": "ok", "pageRole": "figure",
+                                 "blocks": [{"kind": "figure", "label": "图 1 三栋楼合计月用电量变化",
+                                             "columns": ["横轴", "纵轴"], "rows": [["3月", "9600"], ["4月", "10200"]]}]}]}
+        else:
+            result = answer(body)
+            if pdf_vision and conflict:
+                main = next(u for u in body["units"] if claim in u["text"])
+                data = [u for u in body["units"] if u.get("source") == "vision" and " ｜ " in u["text"]]
+                next(r for r in result["receipts"] if r["id"] == main["id"])["verdict"] = "issue"
+                result["findings"] = [{"targetId": main["id"], "category": "图文差异",
+                                       "severity": "Error", "minTier": "standard",
+                                       "source": {"id": main["id"], "quote": claim},
+                                       "related": [{"id": r["id"], "quote": r["text"]} for r in data],
+                                       "reason": "3月到4月图中曲线回升。纵轴刻度范围为 8000 至 11000。"}]
+        return {"content": json.dumps(result)}
+    monkeypatch.setattr(adapters.LocalModelGateway, "_post", staticmethod(simulated))
+    task, _ = snapshots.create_review("demo", "vector", str(path), "session-plot", pdf_vision=True)
     result = Orchestrator(store, ResultService(store)).start_review("demo", task["taskId"])
     assert result["status"] == "completed" and not result.get("restrictedNote")
-    assert result["coverage"]["modelReview"]["calls"] == 0
+    assert result["coverage"]["modelReview"]["calls"] == len(calls)
+    assert sum("targets" not in body for body in calls) == 1
+    reviewed = [u for body in calls if body.get("imagePages") == [1] for u in body["units"]]
+    assert any(u.get("axis") == "y" and "kWh" in u["text"] for u in reviewed), [(u["text"], u.get("axis")) for u in reviewed]
+    assert any(u["text"] == "8000" for u in reviewed)
+    assert {t["kind"] for body in calls for t in body.get("targets", [])} == {"main", "synthesis"}
     index = PDFParseEngine(store).load_index("demo", result["documentVersion"])
     page, = index.pages
     figure, = page.figures
@@ -400,7 +435,7 @@ def test_vector_trend_preserves_external_native_ticks_and_title(tmp_path, monkey
     assert candidate["kinds"] == ["figure"] and candidate["regions"][0]["bbox"] == visual["bbox"]
     if conflict:
         hit, = result["findings"]
-        assert hit["ruleId"] == "AI05-VISUAL-TREND" and hit["severity"] == "Error"
+        assert hit["ruleId"] == "MODEL-PDF-VISION" and hit["severity"] == "Error"
         compact = hit["reason"].replace(" ", "").replace(",", "")
         assert all(k in compact for k in ("3月", "4月", "回升", "纵轴刻度", "8000", "11000"))
     else:

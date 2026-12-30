@@ -15,7 +15,7 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { JobRegistry, JobSpec } from '@deepseek-ai/dsh-jobs'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { KernelError, type KernelClient, type ProgressReport, type ReviewRecord } from '../kernel/client.ts'
-import { progressSummary } from './summary.ts'
+import { coverageText, progressSummary } from './summary.ts'
 import { checkSelection, exactKeys, latestRequest, selectedMode } from './delivery.ts'
 import type { Delegations, ReviewLease, RelayBinding } from '../kernel/delegation.ts'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -49,8 +49,8 @@ export interface ReviewToolConfig {
 }
 
 type Identity = Pick<ReviewRecord,'projectId'|'taskId'|'documentVersion'>
-type Mode = 'dsh-agent' | 'server-env' | 'rules-only'
-type Checkpoint = Identity & {mode: Mode, origin: string, owner?: string, binding?: RelayBinding}
+type Mode = 'dsh-agent' | 'server-env'
+type Checkpoint = Identity & {partialResult?:string, mode: Mode, origin: string, owner?: string, binding?: RelayBinding}
 type RunOptions = {mode: Mode, owner?: string, lease?: ReviewLease, resumeSequence?: number}
 
 const TERMINAL_STATUSES = new Set(['completed', 'partial', 'failed', 'interrupted'])
@@ -99,8 +99,8 @@ export function defineReviewTool(
       },
       modelConfigId: {
         type: 'string',
-        enum: ['rules-only', 'server-env', 'dsh-agent'],
-        description: 'Default rules-only. Require a separate user-authored mode=server-env or mode=dsh-agent line for this file. DSH child sessions retain excerpts. Never pass credentials.',
+        required:true, enum: ['server-env', 'dsh-agent'],
+        description: 'Require a separate user-authored mode=server-env or mode=dsh-agent line for this file. DSH child sessions retain excerpts. Never pass credentials.',
       },
       start: { type: 'boolean', description: 'Start the review immediately after creation (default true).' },
       run_in_background: {
@@ -132,10 +132,9 @@ export function defineReviewTool(
           `status=${v.status} format=${v.format}`,
         ]
         if (v.kind === 'background') lines.push(`background job started: jobId=${v.jobId} (check with papercheck_progress)`)
-        const progress = v.progress as { status?: string; executionSummary?: { completed?: number; total?: number; failed?: number }; findingsCount?: number } | null | undefined
+        const progress = v.progress as ReturnType<typeof progressSummary>|null|undefined
         if (progress != null) {
-          const summary = progress.executionSummary
-          lines.push(`progress: status=${progress.status} units ${summary?.completed ?? 0}/${summary?.total ?? 0} completed, ${summary?.failed ?? 0} failed, findings=${progress.findingsCount}`)
+          lines.push('status='+progress.status+' · '+coverageText(progress.itemCoverage)+' · findings='+progress.findingsCount)
           if (!TERMINAL_STATUSES.has(v.status)) lines.push('Check this task with papercheck_progress. Do not submit it again.')
         }
         if (v.resultId !== undefined && v.resultId !== null) lines.push(`resultId=${v.resultId} (query with papercheck_progress)`)
@@ -153,7 +152,10 @@ export function defineReviewTool(
       if (args.requestId.trim().length === 0) {
         throw new ToolArgsError(['requestId must be a non-empty string'])
       }
-      const mode = args.modelConfigId ?? 'rules-only'
+      const mode = args.modelConfigId
+      if (mode !== 'server-env' && mode !== 'dsh-agent') {
+        throw new ToolArgsError(['Select and authorize mode=server-env or mode=dsh-agent for this review.'])
+      }
       checkSelection(exec, args.file, mode)
       exec?.signal.throwIfAborted()
       if (args.run_in_background && !jobs) {
@@ -167,7 +169,8 @@ export function defineReviewTool(
       const lease = mode === 'dsh-agent' ? await config.delegation!.open(kernel, exec.agent, exec.signal) : undefined
       let ownedByJob = false
       try {
-        const modelConfigId = lease?.modelConfigId ?? (mode === 'server-env' ? 'server-env' : '')
+        const modelConfigId = mode === 'server-env' ? mode : lease?.modelConfigId
+        if (!modelConfigId) throw new ToolArgsError(['The selected model session is unavailable.'])
         const record = await kernel.createReview({
           projectId: args.projectId,
           requestId: args.requestId,
@@ -227,12 +230,14 @@ export function defineResumeTool(source: () => KernelClient, config: ReviewToolC
   const running = new Set<string>()
   return defineTool({
     name:'papercheck_resume',
-    description:'Resume an interrupted papercheck job owned by this session. Use the original identifiers and mode, only at user request.',
+    description:'Resume an interrupted papercheck job owned by this session. With action=repair create a new round for missing targets of a partial result only. Requires user lines "补查 <taskId> <resultId>" and "mode=<original mode>".',
     parameters:{
       projectId:{type:'string',required:true},
       taskId:{type:'string',required:true},
       documentVersion:{type:'string',required:true},
-      modelConfigId:{type:'string',required:true,enum:['rules-only','server-env','dsh-agent']},
+      modelConfigId:{type:'string',required:true,enum:['server-env','dsh-agent']},
+      action:{type:'string',enum:['resume','repair']},
+      resultId:{type:'string',description:'Required only for repair of the selected partial result.'},
     },
     output:{
       schema:{type:'object',additionalProperties:false,properties:{
@@ -241,21 +246,31 @@ export function defineResumeTool(source: () => KernelClient, config: ReviewToolC
         documentVersion:{type:'string',required:true},
         status:{type:'string',required:true},
         sequence:{type:'number',required:true},
+        itemCoverage:{type:'json'},
         resultId:{oneOf:[{type:'string'},{type:'null'}]},
       }},
       render:(_, receipt) => [{type:'text',text:JSON.stringify(receipt)}],
     },
     async execute(args,exec) {
-      exactKeys(args,['projectId','taskId','documentVersion','modelConfigId'])
+      exactKeys(args,['projectId','taskId','documentVersion','modelConfigId','action','resultId'])
       const kernel=source()
       const {projectId,taskId,documentVersion,modelConfigId:mode}=args
       const saved=config.paused?.get(taskId)
-      if (!saved || saved.projectId !== projectId || saved.documentVersion !== documentVersion || saved.mode !== mode
+      const repair=args.action==='repair'
+      if ((args.action!==undefined && !['resume','repair'].includes(args.action)) ||
+          (repair ? !args.resultId || args.resultId!==saved?.partialResult : args.resultId!==undefined || !!saved?.partialResult))
+        throw new ToolArgsError(['Select an interrupted task or the exact partial result to repair.'])
+      if ((mode !== 'server-env' && mode !== 'dsh-agent') || !saved || saved.projectId !== projectId || saved.documentVersion !== documentVersion || saved.mode !== mode
         || saved.owner !== exec.agent?.id || saved.origin !== kernel.origin || running.has(taskId)
         || (mode==='dsh-agent' && (!saved.binding || !config.delegation?.enabled))) {
         throw new ToolArgsError(['No matching paused review in this session. The previous version is preserved.'])
       }
-      if (exec.toolStep && !latestRequest(exec.agent)?.content.some(block => block.type==='text'
+      if (repair && (!saved.owner || !latestRequest(exec.agent)?.content.some(block => block.type==='text'
+          && selectedMode(block.text,mode) && block.text.split(/\r?\n/).some(line=>{
+            const [intent,tid,rid,...extra]=line.trim().split(/\s+/)
+            return /^(?:补查|repair)$/i.test(intent) && tid===taskId && rid===args.resultId && !extra.length
+          })))) throw new ToolArgsError(['Confirm the exact task, partial result and original mode to recheck missing targets.'])
+      if (!repair && exec.toolStep && !latestRequest(exec.agent)?.content.some(block => block.type==='text'
         && /恢复|继续|resume/i.test(block.text) && block.text.includes(taskId) && selectedMode(block.text,mode))) {
         throw new ToolArgsError(['The user must confirm the task and original mode to resume'])
       }
@@ -264,20 +279,38 @@ export function defineResumeTool(source: () => KernelClient, config: ReviewToolC
       try {
         const state = await kernel.getProgress(projectId,taskId,0,exec.signal)
         checkIdentity(saved, state)
-        if (state.status !== 'interrupted') throw new ToolArgsError(['This review is not paused'])
+        if (repair) {
+          if (state.status!=='partial' || state.resultId!==args.resultId || !progressSummary(state).itemCoverage?.pending)
+            throw new ToolArgsError(['The selected partial result has no matching pending targets.'])
+        } else if (state.status !== 'interrupted') throw new ToolArgsError(['This review is not paused'])
         if (mode === 'dsh-agent') lease=await config.delegation!.open(kernel,exec.agent,exec.signal,saved.binding)
         if (mode === 'server-env') await kernel.preflightServer()
         exec.signal.throwIfAborted()
-        const job=runReviewToTerminal(kernel, config, saved, {append:()=>{},updateProgress:()=>{}},
-          {mode,owner:saved.owner,lease,resumeSequence:state.sequence})
+        let identity:Identity = saved
+        if (repair) {
+          const configId = mode==='server-env' ? mode : lease?.modelConfigId
+          if (!configId || !args.resultId) throw new ToolArgsError(['The original model route is unavailable.'])
+          // A supplemental round allocates an immutable child. Consume the
+          // checkpoint exactly once even if the HTTP response is lost.
+          config.paused?.delete(taskId)
+          const record = await kernel.repairReview(projectId,taskId,documentVersion,args.resultId,configId)
+          if (record.projectId!==projectId || record.repairOf!==taskId || record.modelConfigId!==configId ||
+              record.status!=='queued' || !record.taskId || record.taskId===taskId || !record.documentVersion)
+            throw new ToolArgsError(['Repair acknowledgement mismatch. Check the local history.'])
+          identity={projectId,taskId:record.taskId,documentVersion:record.documentVersion}
+        }
+        const job=runReviewToTerminal(kernel, config, identity, {append:()=>{},updateProgress:()=>{}},
+          {mode,owner:saved.owner,lease,resumeSequence:repair?undefined:state.sequence})
         exec.signal.addEventListener('abort',job.cancel,{once:true})
+        if (exec.signal.aborted) job.cancel()
         try { await job.done } finally { exec.signal.removeEventListener('abort',job.cancel) }
-        const progress=await kernel.getProgress(projectId,taskId)
-        checkIdentity(saved, progress)
-        if (progress.status==='interrupted' && progress.sequence<=state.sequence) {
+        const progress=await kernel.getProgress(projectId,identity.taskId)
+        checkIdentity(identity,progress)
+        if (!repair && progress.status==='interrupted' && progress.sequence<=state.sequence) {
           throw new ToolArgsError(['Resume rejected. Verify the original version and model route.'])
         }
-        return {projectId,taskId,documentVersion,status:progress.status,sequence:progress.sequence,resultId:progress.resultId ?? null}
+        return {projectId,taskId:identity.taskId,documentVersion:identity.documentVersion,status:progress.status,
+                sequence:progress.sequence,itemCoverage:progressSummary(progress).itemCoverage,resultId:progress.resultId ?? null}
       } finally {
         running.delete(taskId)
         await lease?.close()
@@ -324,16 +357,20 @@ function runReviewToTerminal(
       }
       if (startFailed && report.status === 'queued') return {status:'failed', detail:'start rejected'}
       afterSequence = report.sequence
-      for (const event of progressSummary(report).events) job.append('['+event.type+'] sequence='+event.sequence)
-      job.updateProgress('status='+report.status+' units '+report.executionSummary.completed+'/'+report.executionSummary.total)
+      const current = progressSummary(report)
+      const coverage = coverageText(current.itemCoverage)
+      for (const event of current.events) job.append('['+event.type+'] sequence='+event.sequence)
+      job.updateProgress('status='+report.status+' · '+coverage)
       if (TERMINAL_STATUSES.has(report.status)) {
-        if (config.paused && report.status === 'interrupted') {
+        const selectedPartial = report.status==='partial' && current.itemCoverage?.pending && owner && report.resultId
+        if (config.paused && (report.status === 'interrupted' || selectedPartial)) {
           // Hold only an address fingerprint and ownership. A resume gets a new token.
           config.paused.set(taskId,{projectId,taskId,documentVersion:record.documentVersion,
+            ...(selectedPartial ? {partialResult:selectedPartial} : {}),
             mode,owner,origin:kernel.origin,binding:lease?.binding})
         } else config.paused?.delete(taskId)
-        const summary = 'task ' + taskId + ' reached ' + report.status + ': units ' + report.executionSummary.completed
-          + '/' + report.executionSummary.total + ' completed, findings=' + report.findingsCount
+        if (selectedPartial) job.append('仅补缺项会另建一轮，请明确确认任务和结果。')
+        const summary = 'task ' + taskId + ' reached ' + report.status + ' · ' + coverage + ' · findings=' + report.findingsCount
           + (report.resultId ? ', resultId=' + report.resultId : '')
         job.append(summary)
         const status = report.status === 'interrupted' ? 'killed' : report.status === 'failed' ? 'failed' : 'completed'

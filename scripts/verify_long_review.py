@@ -10,6 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -27,6 +28,7 @@ IN_APP = Path(sys.executable).resolve().parents[1].parts[-3:]==("Contents","Reso
 if not IN_APP:
     sys.path.insert(0, str(ROOT/"papercheck"))
 from server import adapters
+from server.ai.review_plan import size as payload_size
 from server.exporter import export_to_docx, export_to_xlsx
 from server.orchestrator import Orchestrator
 from server.snapshot import SnapshotService
@@ -56,6 +58,39 @@ def generate(path, paragraphs):
     return sum(len(p.text) for p in doc.paragraphs)
 
 
+def answer(packet):
+    """Script the two known issues in the synthetic document, with bound receipts."""
+    units = {u["id"]: u["text"] for u in packet["units"]}
+    response = {"batch": packet["batch"], "receipts": [], "findings": []}
+    final = packet.get("finalSynthesis")
+    if final:
+        response["keepIds"] = [f["id"] for f in packet.get("priorFindings", [])]
+        abstract = next(u for u in packet["context"] if "578 台" in u["text"])
+    for target in packet["targets"]:
+        refs = {key: units[key] for key in target["refs"]}
+        # Quote the marker sentence, keeping the six-digit paragraph number intact.
+        receipt = {"id": target["id"], "verdict": "clear",
+                   "quotes": {k: text.split("。", 1)[0] for k, text in refs.items()}}
+        response["receipts"].append(receipt)
+        for key, text in refs.items():
+            if target["kind"] == "main" and "578 台" in text:
+                response["assessment"] = {"focus": [key]}
+            if target["kind"] == "main" and "采集频律" in text:
+                finding = {"category": "用词", "severity": "Warning", "minTier": "standard",
+                           "source": {"id": key, "quote": "本区域采集频律按试验计划执行。"},
+                           "reason": "请核对巡检记录中的“采集频律”。"}
+            elif final and "568 台" in text:
+                finding = {"category": "前后矛盾", "severity": "Error", "minTier": "relaxed",
+                           "source": {"id": key, "quote": text},
+                           "related": [{"id": abstract["id"], "quote": abstract["text"]}],
+                           "reason": "附录列出 568 台，摘要列出 578 台，请核对有效样本数。"}
+            else:
+                continue
+            receipt["verdict"] = "issue"
+            response["findings"].append({"targetId": target["id"], **finding})
+    return response
+
+
 def check(out,quantum,limit):
     out.mkdir(parents=True,exist_ok=False)
     calls=[]
@@ -67,22 +102,27 @@ def check(out,quantum,limit):
     def blocked(*args,**kwargs):
         raise AssertionError("unexpected network call")
 
-    def completion(self,model_config_id,payload):
+    def completion(profile, payload, timeout):
         nonlocal active,peak,context_hit
+        assert profile.model == "in-memory-only" and not profile.key and not profile.remote
+        # Match the gateway's send checkpoint, with all inference kept in memory.
+        adapters._FULL_REQUEST.get()[2]()
         content=json.loads(payload["messages"][1]["content"])
         main="\n".join(u["text"] for u in content["units"])
         context="\n".join(u["text"] for u in content.get("context",[]))
-        assert len(main)<=12100 and len(context)<=1810
+        assert all(u["position"] for u in content["units"] + content["context"])
         with lock:
             active+=1
             peak=max(peak,active)
-            if "568 台" in main and "578 台" in context:
+            if content.get("finalSynthesis") and "568 台" in main and "578 台" in context:
                 context_hit=True
-            seen.update(re.findall(r"检查段落(\d{6})",main))
-            calls.append([len(content["units"]),len(main),len(context)])
+            # Synthesis deliberately revisits the paragraphs already read.
+            if content["targets"][0]["kind"] == "main":
+                seen.update(re.findall(r"检查段落(\d{6})",main))
+            calls.append(payload_size({"messages": payload["messages"]}))
         try:
             time.sleep(.012)
-            return {"content":'{"findings":[]}'}
+            return {"content": json.dumps(answer(content), ensure_ascii=False)}
         finally:
             with lock:
                 active-=1
@@ -93,27 +133,40 @@ def check(out,quantum,limit):
         svc.create_project("volume")
         path=out/"长稿-合成巡检.docx"
         size=generate(path,quantum)
-        profile=adapters.register_session_model("http://127.0.0.1:1","in-memory-only","")
-        t,_=svc.create_review("volume","one",str(path.resolve()),profile,model_call_limit=limit)
-        svc.record_doc_history(t)
-        started=time.monotonic()
-        with patch.object(socket.socket,"connect",blocked), patch.object(adapters.LocalModelGateway,"complete",completion):
+        env = {"PAPERCHECK_BASE_URL": "http://127.0.0.1:1", "PAPERCHECK_MODEL": "in-memory-only",
+               "PAPERCHECK_API_KEY": "", "PAPERCHECK_CONTEXT_TOKENS": "65536", "PAPERCHECK_OUTPUT_TOKENS": "8192"}
+        with (patch.dict(os.environ, env), patch.object(socket.socket, "connect", blocked),
+              patch.object(adapters.LocalModelGateway, "_post", staticmethod(completion))):
+            t,_=svc.create_review("volume","one",str(path.resolve()),"server-env",model_call_limit=limit)
+            svc.record_doc_history(t)
+            started=time.monotonic()
             result=Orchestrator(store).start_review("volume",t["taskId"])
             elapsed=time.monotonic()-started
             assert len(calls)<=limit
-            assert result["status"] in ("completed","partial")
+            assert result["status"] in ("completed","partial"), result.get("failureReason")
+            assert result["reviewMode"] == "ai-only"
+            full = result["coverage"]["fullReview"]
+            assert max(calls) + full["replyBudget"] <= full["contextBudget"]
             assert all(v==1 for v in seen.values())
             assert set(seen)=={f"{n:06d}" for n in range(len(seen))}
             assert result["coverage"]["modelReview"]["calls"]==len(calls)
             assert result["coverage"]["modelCallLimit"]==limit
             assert len(list(store.results_dir("volume").glob("*.json")))==1
             assert sum(x["eventType"]=="results_finalized" for x in result["events"])==1
-            assert sum(f["ruleId"]=="AI04-CROSS-VALUE" and len(f["related"])>=1 for f in result["findings"])==1
-            assert sum(f["ruleId"]=="AI02-SUSPICIOUS-WORD" for f in result["findings"])==1
-            if len(seen)==quantum:
-                assert result["status"]=="completed" and context_hit
+            findings = result["findings"]
+            assert all(f["direction"] == "semantic" and f["source"]["locationId"] for f in findings)
+            expected = ["用词"] if f"{quantum//2:06d}" in seen else []
+            if context_hit:
+                expected.append("前后矛盾")
+                pair, = [f for f in findings if f["category"] == "前后矛盾"]
+                assert "568 台" in pair["source"]["excerpt"]
+                other, = pair["related"]
+                assert "578 台" in other["excerpt"] and other["locationId"] != pair["source"]["locationId"]
+            assert Counter(f["category"] for f in findings) == Counter(expected)
+            if result["status"] == "completed":
+                assert len(seen) == quantum and context_hit and full["status"] == "complete"
             else:
-                assert result["status"]=="partial" and len(calls)==limit and "上限" in result["restrictedNote"]
+                assert full["status"] == "partial" and len(calls)==limit and "上限" in result["restrictedNote"]
             count=len(calls)
             for fmt,export in (("xlsx",export_to_xlsx),("docx",export_to_docx)):
                 export(store,"volume",t["taskId"],result["resultId"],"standard",str((out/("审查清单."+fmt)).resolve()))
@@ -124,7 +177,7 @@ def check(out,quantum,limit):
                            submittedMarkers=len(seen),backendSeconds=round(elapsed,3),callingMode="in-memory synthetic",
                            networkCalls=0,attemptLimit=limit,requests=count,maxConcurrent=peak,embeddedRuntime=IN_APP,
                            lastGroupRecallsAbstract=context_hit,additionalCallsForExports=len(calls)-count,
-                           chapters=result["coverage"]["chapterReview"],findings=result["findings"])
+                           groups=full["groups"], chapters=result["coverage"]["chapterReview"],findings=result["findings"])
             (out/"verification.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2))
             print(json.dumps({k:v for k,v in summary.items() if k not in ("chapters","findings")},ensure_ascii=False))
 

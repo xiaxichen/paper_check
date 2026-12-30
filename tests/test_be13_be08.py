@@ -33,6 +33,8 @@ sys.path.insert(0, str(REPO_ROOT / "papercheck"))
 import pymupdf  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_review_fixture as fixed
 from server.app import make_handler  # noqa: E402
 from server.exporter import (  # noqa: E402
     SEVEN_COLUMNS,
@@ -168,6 +170,7 @@ class TierCountTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -259,6 +262,7 @@ class ExportCountTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -334,6 +338,7 @@ class ZeroFindingsExportTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -475,6 +480,7 @@ class TextSafetyTestCase(unittest.TestCase):
             service.create_project(project_id="proj-a", name="项目A")
             src = make_pdf(tmp / "test.pdf")
             record, _ = service.create_review(
+            model_config_id=fixed.case_profile(self),
                 project_id="proj-a", request_id="req-001", file_path=str(src)
             )
             task_id = record["taskId"]
@@ -540,6 +546,7 @@ class ZeroIncrementTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -628,6 +635,7 @@ class ExportContentTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -796,6 +804,7 @@ class HTTPExportTestCase(unittest.TestCase):
 
         src = make_pdf(self.tmp / "http-test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-http", request_id="req-http", file_path=str(src)
         )
         self.task_id = self.record["taskId"]
@@ -983,6 +992,7 @@ class TCRPartialRestrictedTestCase(unittest.TestCase):
         self.service.create_project(project_id="proj-a", name="项目A")
         src = make_pdf(self.tmp / "test.pdf")
         self.record, _ = self.service.create_review(
+            model_config_id=fixed.case_profile(self),
             project_id="proj-a", request_id="req-001", file_path=str(src)
         )
         self.task_id = self.record["taskId"]

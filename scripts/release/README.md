@@ -1,5 +1,18 @@
 # 文档自查　Mac 双架构发布
 
+## 3034 独立试用
+
+本工程使用 `coverage_trial.py` 构建「文档自查·覆盖引导试用」，沿用 3033 的独立应用标识、试用资料库与钥匙串服务。请准备 Python 3.12 及锁定的离线依赖。以下命令分别在全新输出路径生成两种应用，并校验实际随包脚本。
+
+```sh
+python3.12 -EB scripts/release/coverage_trial.py --arch arm64 --cache "$CACHE" --output "$OUT/arm64"
+python3.12 -EB scripts/release/coverage_trial.py --arch x86_64 --cache "$CACHE" --output "$OUT/x86_64"
+```
+
+本机在请求前标记原文位置，AI 负责审查判断与合并。问题清单与两种导出附带短上下文。旧结果按原来源回看。操作与迁移请看[安装说明](安装与回退.txt)。下文记录常用版独立发布通道及历史专属脚本，涉及历史版的断言按其对应工程执行。
+
+## 常用版渠道参考
+
 从 1025 开始，默认发布入口固定生成 `arm64` 与 `x86_64` 两份独立应用和安装 ZIP。每份都有自己的构建清单和 SHA-256。只有两份的版本号、构建号、审查能力、源码与依赖校验一致，才会出现正式输出目录。发布区仅保留当前版本。进行跨版本复验时，按需临时准备旧安装包。
 
 ## 1. 在构建机准备缓存
@@ -99,6 +112,12 @@ papercheck/.venv/bin/python -EsB tests/mac_archive_flow.py --app "$app"
 ## 1021 材料导入和工作目录
 
 按[工作目录与多报告实施台账](../../docs/v1/工作目录与多报告实施台账.md)核对 4 种入口。执行 `papercheck/.venv/bin/python -IB tests/macos/verify_materials.py` 可在隐藏的原生 WebKit 进行测试。加 `--proof` 时写入本轮 QA 目录。双报告端到端脚本 `tests/materials_flow.py` 接收新的输出目录、Playwright 模块、Chromium 路径和可选的 `--app` 独立应用路径，会在临时 HOME 连接合成回环服务并核对两份清单和四个导出。脚本使用临时模拟模型，支持重启复核和调用数检查。
+
+## 1028 引导与查证回归
+
+配对验收从 1028 起在每个独立包执行 [verify_workbench.py](../../tests/macos/verify_workbench.py)。可用 `--app <独立应用路径> --proof-dir <新目录>` 单独验证。两套尺寸均需走完查证四页和查询区，核对前端源码、隔离目录、焦点、遮罩和所有截图的校验值。浏览器分支还需运行 [guide_paths.mjs](../../tests/guide_paths.mjs) 和 [guide_settings.mjs](../../tests/guide_settings.mjs)。[本轮验收](../../验收记录/V1-RC26/README.md)记录复跑方式。
+
+3029 全量审查新增送审确认和逐项回执。合入该分支时，须同时核对 [3030 引导衔接](../../docs/v1/3030全量审查引导衔接.md) 中的用量、授权和补查差别。
 
 ## 1019 新手引导回归
 

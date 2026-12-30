@@ -10,9 +10,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "papercheck"))
 
-from server.ai import CheckResult
-from server.ai.pipeline import DIRECTIONS, ReviewPipeline
-from server.ai import semantic
+sys.path.insert(0, str(ROOT / "tests"))
+import chat_review_fixture as fixed
+from server import adapters
 from server.locator import LocatorQuery, load_locator_index, validate_anchors
 from server.models import ApiError
 from server.orchestrator import Orchestrator
@@ -22,19 +22,54 @@ from server.store import Store
 
 
 @pytest.fixture
-def project(tmp_path):
+def model(monkeypatch):
+    """Only explicit scripted findings can be emitted, including on the old rule fixtures."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(adapters, "_profiles", {})
+    for name in ("PAPERCHECK_BASE_URL", "PAPERCHECK_MODEL", "PAPERCHECK_API_KEY"):
+        monkeypatch.delenv(name,raising=False)
+    model = SimpleNamespace(id=fixed.profile(), calls=[], proposals=[])
+    def respond(gateway, identifier, payload):
+        assert identifier == model.id
+        packet = fixed.read_packet(payload)
+        model.calls.append(packet)
+        if packet["targets"][0]["kind"] != "main":
+            return fixed.reply(packet)
+        def ref(spec):
+            text, quote, column = spec if isinstance(spec,tuple) else (spec,spec,None)
+            matches = [r["id"] for r in packet["units"] if text in r["text"]]
+            assert len(matches)==1, (spec, matches)
+            return {"id":matches[0], "quote":quote, **({"column":column} if column else {})}
+        rows = []
+        for row in model.proposals:
+            source = ref(row["source"])
+            rows.append({**row,"targetId":source["id"],"source":source,
+                         "related":[ref(r) for r in row.get("related",[])]})
+        return fixed.reply(packet,findings=rows,issues=[row["targetId"] for row in rows])
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",respond)
+    return model
+
+
+def opinion(category, source, *related, reason="请核对这处合成记录。",severity="Error",tier="standard",**extra):
+    return dict(category=category, source=source, related=related, reason=reason,
+                severity=severity,minTier=tier,**extra)
+
+
+@pytest.fixture
+def project(tmp_path,model):
     store = Store(tmp_path / "project")
     snapshots = SnapshotService(store)
     snapshots.create_project(project_id="local", name="本地合成稿")
     result_service = ResultService(store)
+    snapshots.synthetic_model_id = model.id
     return store, snapshots, Orchestrator(store, result_service), result_service
 
 
-def submit(project, path, model=""):
+def submit(project, path, model=None):
     _, snapshots, orch, _ = project
     task, _ = snapshots.create_review(
         "local", "req-" + str(len(snapshots.load_tasks("local"))),
-        str(path), model_config_id=model)
+        str(path), model_config_id=snapshots.synthetic_model_id if model is None else model)
     return orch.start_review("local", task["taskId"])
 
 
@@ -49,6 +84,9 @@ def saved(project, task):
     assert stored["coverage"] == result["coverage"]
     idx = load_locator_index(store, "local", result["documentVersion"])
     assert idx is not None
+    assert result["reviewMode"]=="ai-only"
+    assert [e["unitId"] for e in stored["executions"]]==["semantic"]
+    assert all(f["directions"]==["semantic"] for f in result["findings"])
     assert not any(a["problems"] for a in validate_anchors(result["findings"], LocatorQuery(idx)))
     return result
 
@@ -60,23 +98,27 @@ def make_word(path, text="测试内容。。"):
     return path
 
 
-def test_original_and_corrected_report(project):
-    def sample(letter):
-        path = ROOT / "tests/fixtures/lighting" / f"园区照明跟踪报告-{letter}.pdf"
-        if not path.exists():
-            pytest.skip("可选 QA02 样稿未随代码分发")
-        return saved(project, submit(project, path))
-    a, b = sample("A"), sample("B")
-    by_rule = {f["ruleId"]: f for f in a["findings"]}
-    assert {"AI02-PUNCT-DUP", "AI04-CALC-SUM", "AI04-CROSS-VALUE", "AI05-CAPTION-OBJECT",
-            "AI06-MUTUALLY-EXCLUSIVE", "AI06-UNIVERSAL-COUNTEREXAMPLE"} <= by_rule.keys()
-    pair = by_rule["AI04-CROSS-VALUE"]
-    assert {ref["pageNo"] for ref in [pair["source"], *pair["related"]]} == {1, 2}
-    assert all(f["category"] != "计算错误" for f in b["findings"])
-    assert len(b["findings"]) < len(a["findings"])
+def test_original_and_corrected_report(project, tmp_path,model):
+    # Generate a deterministic pair rather than depend on optional archived files.
+    def sample(count):
+        path = tmp_path/"园区照明跟踪报告.pdf"
+        with pymupdf.open() as pdf:
+            for line in ("摘要记录巡检灯具 105 盏。",f"正文记录巡检灯具 {count} 盏。"):
+                page = pdf.new_page()
+                page.insert_text((72,100),line,fontname="china-s")
+            path.write_bytes(pdf.tobytes())
+        return saved(project,submit(project,path))
+    model.proposals=[opinion("前后矛盾","摘要记录巡检灯具","正文记录巡检灯具",reason="两处灯具计数不同。")]
+    a=sample(104)
+    model.proposals=[]
+    b=sample(105)
+    pair,=a["findings"]
+    assert {ref["pageNo"] for ref in [pair["source"],*pair["related"]]}=={1,2}
+    assert a["documentVersion"]!=b["documentVersion"] and b["findings"]==[]
+    assert project[3].reload("local",a["resultId"])["findings"]==[pair]
 
 
-def test_docx_first_paragraph_and_table(project, tmp_path):
+def test_docx_first_paragraph_and_table(project, tmp_path,model):
     path = tmp_path / "word.docx"
     doc = Document()
     doc.add_paragraph("这是无标题报告的第一段。。")
@@ -86,15 +128,17 @@ def test_docx_first_paragraph_and_table(project, tmp_path):
         for i, value in enumerate(row):
             table.cell(n, i).text = value
     doc.save(path)
-    result = saved(project, submit(project, path))
-    findings = {f["ruleId"]: f for f in result["findings"]}
-    assert findings["AI02-PUNCT-DUP"]["source"]["paragraphNo"] == 1
-    assert "12" in findings["AI04-CALC-SUM"]["reason"]
-    assert findings["AI04-CALC-SUM"]["source"]["locationId"] == "loc-docx-cell-1-3-1"
-    assert result["coverage"]["modelReview"]["calls"] == 0
+    model.proposals=[opinion("标点","这是无标题报告的第一段。。"),
+                     opinion("计算错误",("合计","12",2),reason="合计为 12，请核对分组数值。")]
+    result=saved(project,submit(project,path))
+    findings={f["category"]:f for f in result["findings"]}
+    assert findings["标点"]["source"]["paragraphNo"]==1
+    assert "12" in findings["计算错误"]["reason"]
+    assert findings["计算错误"]["source"]["locationId"]=="loc-docx-cell-1-3-1"
+    assert result["coverage"]["modelReview"]["calls"] == len(model.calls) == 2
 
 
-def test_pdf_multi_page_only_runs_each_check_once(project, tmp_path, monkeypatch):
+def test_pdf_multi_page_only_runs_each_check_once(project, tmp_path,model):
     path = tmp_path / "pages.pdf"
     with pymupdf.open() as pdf:
         for n in range(3):
@@ -102,14 +146,9 @@ def test_pdf_multi_page_only_runs_each_check_once(project, tmp_path, monkeypatch
             if n != 1:
                 page.insert_text((72, 100), f"第{n+1}份记录。。", fontname="china-s")
         pdf.save(path)
-    calls = []
-    original = ReviewPipeline.run
-    def traced(self, direction, previous):
-        calls.append(direction)
-        return original(self, direction, previous)
-    monkeypatch.setattr(ReviewPipeline, "run", traced)
-    result = saved(project, submit(project, path))
-    assert calls == list(DIRECTIONS)
+    model.proposals=[opinion("标点","第1份记录"),opinion("标点","第3份记录")]
+    result=saved(project,submit(project,path))
+    assert [p["targets"][0]["kind"] for p in model.calls]==["main","synthesis"]
     assert result["status"] == "partial"
     assert "第 2 页" in result["restrictedNote"]
     assert result["coverage"]["totalPageCount"] == 3
@@ -138,42 +177,37 @@ def test_save_failure_is_terminal_without_completed_event(project, tmp_path, mon
     assert all(e["data"].get("to") != "completed" for e in stored["events"])
 
 
-@pytest.mark.parametrize("config", ["", "old-config", "server-env", "session-mock"])
-def test_semantic_opt_in_and_unavailability(project, tmp_path, monkeypatch, config):
-    calls = []
-    def mock_model(doc, model_config_id):
-        calls.append(model_config_id)
-        return None, {"status": "failed", "calls": 1, "reason": "模型连接中断"}
-    monkeypatch.setattr(semantic, "review_semantic", mock_model)
-    result = saved(project, submit(project, make_word(tmp_path / "f.docx"), config))
-    assert any(f["ruleId"] == "AI02-PUNCT-DUP" for f in result["findings"])
-    if config in ("server-env", "session-mock"):
-        assert calls == [config]
-        assert result["status"] == "partial" and "模型连接中断" in result["restrictedNote"]
-        assert result["coverage"]["modelReview"]["calls"] == 1
-    else:
-        assert not calls
-        assert result["coverage"]["modelReview"]["status"] == "disabled"
+@pytest.mark.parametrize("config", ["", "old-config", "rules-only", "server-env", "session-mock"])
+def test_missing_model_refuses_to_queue_a_manuscript(project, tmp_path,model,config):
+    with pytest.raises(ApiError):
+        submit(project,make_word(tmp_path/"f.docx"),config)
+    assert not model.calls and not project[1].load_tasks("local")
 
 
-def test_semantic_finding_joins_rule_findings(project, tmp_path, monkeypatch):
-    def mock_model(doc, model_config_id):
-        finding = {
-            "direction": "semantic", "ruleId": "semantic-synthetic", "localId": "s1",
-            "source": doc.units[0].to_source(), "related": [], "severity": "Warning",
-            "category": "疑似遗漏", "minTier": "standard", "reason": "合成模型意见",
-            "references": [], "checkedScope": [],
-        }
-        return CheckResult("semantic", [finding]), {"status": "completed", "calls": 1, "reason": ""}
-    monkeypatch.setattr(semantic, "review_semantic", mock_model)
-    result = saved(project, submit(project, make_word(tmp_path / "f.docx"), "session-mock"))
-    assert result["status"] == "completed"
-    assert {f["ruleId"] for f in result["findings"]} == {"semantic-synthetic", "AI02-PUNCT-DUP"}
-    assert {f["source"]["locationId"] for f in result["findings"]} == {"loc-docx-para-1"}
+def test_gateway_unavailability_has_no_fallback_opinion(project,tmp_path,monkeypatch):
+    def failure(gateway, config, payload):
+        fixed.read_packet(payload)
+        raise adapters.ModelRequestError("模型服务返回 HTTP 401。")
+    monkeypatch.setattr(adapters.LocalModelGateway,"complete",failure)
+    result=submit(project,make_word(tmp_path/"f.docx"))
+    assert result["status"]=="failed" and not result.get("resultId") and not result.get("findings")
+    assert result["coverage"]["modelReview"]["calls"]==1
+
+
+def test_semantic_decision_exclusively_controls_formal_list(project,tmp_path,model):
+    path=make_word(tmp_path/"f.docx")
+    model.proposals=[opinion("疑似遗漏","测试内容",severity="Warning",tier="relaxed")]
+    result=saved(project,submit(project,path))
+    hit,=result["findings"]
+    assert hit["source"]["locationId"]=="loc-docx-para-1" and hit["category"]=="疑似遗漏"
+    assert hit["minTier"]=="relaxed" and hit["ruleId"]=="MODEL-REVIEW"
+    model.proposals=[]
+    assert saved(project,submit(project,path))["findings"]==[]
 
 
 @pytest.mark.parametrize("stage", ["reviewing", "aggregating"])
-def test_reopen_orphan_checkpoint_skips_completed_directions(project, tmp_path, monkeypatch, stage):
+def test_reopen_orphan_checkpoint_skips_completed_directions(project, tmp_path, monkeypatch, stage,model):
+    model.proposals=[opinion("标点","测试内容")]
     store, snapshots, orch, result = project
     real_save = store.save_tasks
 
@@ -184,7 +218,7 @@ def test_reopen_orphan_checkpoint_skips_completed_directions(project, tmp_path, 
         real_save(project_id, tasks)
         task = tasks[-1]
         if task["status"] == stage and (
-                stage == "aggregating" or task["coverage"]["completedUnits"] == 2):
+                stage == "aggregating" or task["coverage"].get("completedUnits") == 1):
             # A second kernel opened during review must not mark an active task stale.
             Orchestrator(Store(store.root))
             assert snapshots.load_tasks("local")[-1]["status"] == stage
@@ -199,38 +233,42 @@ def test_reopen_orphan_checkpoint_skips_completed_directions(project, tmp_path, 
     assert stale["interruptedAtPhase"] == stage
     resumed = fresh.resume_review("local", stale["taskId"])
     assert [e["data"]["unitId"] for e in resumed["events"]
-            if e["eventType"] == "unit_complete"] == list(DIRECTIONS)
+            if e["eventType"] == "unit_complete"] == ["semantic"]
+    assert len(model.calls)==2
     assert sum(e["eventType"] == "results_finalized" for e in resumed["events"]) == 1
     assert saved(project, resumed)["findingsCount"] == 1
 
 
-@pytest.mark.parametrize("text,rule,count", [
-    ("第一项记录。。第二项记录。。", "AI02-PUNCT-DUP", 2),
-    ("甲组通过率为 75%（18/24），乙组通过率为 50%（2/4）。", "AI04-CALC-PCT", 0),
-    ("甲组通过率为 80%（18/24），乙组通过率为 40%（2/4）。", "AI04-CALC-PCT", 2),
-    ("入组 120 人，排除 12 人，最终分析集 108 人。", "AI04-CROSS-VALUE", 0),
+@pytest.mark.parametrize("text,category,count", [
+    ("第一项记录。。第二项记录。。", "标点", 2),
+    ("甲组通过率为 75%（18/24），乙组通过率为 50%（2/4）。", "百分比", 0),
+    ("甲组通过率为 80%（18/24），乙组通过率为 40%（2/4）。", "百分比", 2),
+    ("入组 120 人，排除 12 人，最终分析集 108 人。", "人数", 0),
 ])
-def test_same_paragraph_keeps_distinct_issues(project, tmp_path, text, rule, count):
+def test_same_paragraph_keeps_distinct_issues(project, tmp_path, text, category, count,model):
+    model.proposals=[opinion(category,text,reason=f"请核对第 {n} 处。") for n in range(1,count+1)]
     result = saved(project, submit(project, make_word(tmp_path / "local.docx", text)))
-    assert sum(f["ruleId"] == rule for f in result["findings"]) == count
+    assert len(result["findings"]) == len({f["reason"] for f in result["findings"]}) == count
 
 
 @pytest.mark.parametrize("prefix,expected", [("入组", 0), ("最终分析集纳入", 1)])
-def test_distinguish_clinical_populations(project, tmp_path, prefix, expected):
+def test_distinguish_clinical_populations(project, tmp_path, prefix, expected,model):
+    model.proposals=[opinion("人数","118 名受试者","108 名受试者")]*expected
     path = tmp_path / "case.docx"
     doc = Document()
     doc.add_paragraph(f"{prefix} 118 名受试者。")
     doc.add_paragraph("最终分析集纳入 108 名受试者。")
     doc.save(path)
     findings = saved(project, submit(project, path))["findings"]
-    assert sum(f["ruleId"] == "AI04-CROSS-VALUE" for f in findings) == expected
+    assert len(findings)==expected and all(len(f["related"])==1 for f in findings)
 
 
 @pytest.mark.parametrize("explanation,expected", [
     ("BLQ 处理方法未说明。", 1),
     ("这些 BLOQ 记录以 LLOQ/2 替代。", 0),
 ])
-def test_blq_count_needs_actual_explanation(project, tmp_path, explanation, expected):
+def test_blq_explanation_and_model_decision(project, tmp_path, explanation, expected,model):
+    model.proposals=[opinion("专业缺项","BLQ 86 条",explanation)]*expected
     path = tmp_path / "blq.docx"
     doc = Document()
     doc.add_heading("群体药代动力学分析", 1)
@@ -239,7 +277,8 @@ def test_blq_count_needs_actual_explanation(project, tmp_path, explanation, expe
     doc.add_paragraph(explanation)
     doc.save(path)
     result = saved(project, submit(project, path))
-    assert sum("GAP-BLQ" in f["ruleId"] for f in result["findings"]) == expected
+    assert len(result["findings"]) == expected
+    assert any(explanation in row["text"] for row in model.calls[0]["units"])
 
 
 def test_bibliography_does_not_trigger_guideline_gap(project, tmp_path):
@@ -253,7 +292,9 @@ def test_bibliography_does_not_trigger_guideline_gap(project, tmp_path):
 
 
 @pytest.mark.parametrize("day,applicable", [(7, False), (8, True)])
-def test_study_start_date_and_caption_reference(project, tmp_path, day, applicable):
+def test_study_start_date_and_caption_reference(project, tmp_path, day, applicable,model):
+    refs = [{"kind":"international","title":"合成依据 M15"}] if applicable else []
+    model.proposals=[opinion("专业缺项","关键参数拟合得到最终值",references=refs)]
     path = tmp_path / "date.docx"
     doc = Document()
     doc.add_heading("PBPK 完整分析报告", 1)
@@ -263,12 +304,12 @@ def test_study_start_date_and_caption_reference(project, tmp_path, day, applicab
     doc.add_paragraph("表 1 关键参数")
     doc.save(path)
     findings = saved(project, submit(project, path))["findings"]
-    assert not any(f["ruleId"].startswith("AI03-CAPTION") for f in findings)
-    gap = next(f for f in findings if "GAP-PARAM" in f["ruleId"])
+    gap, = findings
     assert any("M15" in ref["title"] for ref in gap["references"]) == applicable
 
 
-def test_recover_after_result_pointer_written(project, tmp_path, monkeypatch):
+def test_recover_after_result_pointer_written(project, tmp_path, monkeypatch,model):
+    model.proposals=[opinion("标点","测试内容")]
     store, snapshots, _, result = project
     real_save = store.save_tasks
 
@@ -285,7 +326,7 @@ def test_recover_after_result_pointer_written(project, tmp_path, monkeypatch):
         submit(project, make_word(tmp_path / "saved.docx"))
     previous = snapshots.load_tasks("local")[-1]
     resumed = Orchestrator(Store(store.root)).resume_review("local", previous["taskId"])
-    assert resumed["resultId"] == previous["resultId"]
+    assert resumed["resultId"] == previous["resultId"] and len(model.calls)==2
     assert len(list(store.results_dir("local").glob("*.json"))) == 1
     assert saved(project, resumed)["findingsCount"] == 1
 
@@ -311,11 +352,11 @@ def docx_table(path, sentence, caption, rows):
     ("北区 17 月用电量为 240 kWh。", False),
     ("南区 7 月用电量为 240 kWh。", False),
 ])
-def test_measurement_conversion_matches_dimensions(project, tmp_path, sentence, conflict):
+def test_measurement_conversion_matches_dimensions(project, tmp_path, sentence, conflict,model):
+    model.proposals=[opinion("量纲",sentence,("2.4 MWh","2.4 MWh",3),reason="换算为 2400 kWh。")] if conflict else []
     path = docx_table(tmp_path / "energy.docx", sentence, "表 1 用电量",
                       [["区域", "月份", "用电量"], ["北区", "7月", "2.4 MWh"]])
-    hits = [f for f in saved(project, submit(project, path))["findings"]
-            if f["ruleId"] == "AI04-UNIT-MISMATCH"]
+    hits = saved(project,submit(project,path))["findings"]
     assert len(hits) == int(conflict)
     if hits:
         assert "2400 kWh" in hits[0]["reason"]
@@ -327,11 +368,11 @@ def test_measurement_conversion_matches_dimensions(project, tmp_path, sentence, 
     ("全部组的合计指标下降。", False),
     ("并非所有组的指标均下降。", False),
 ])
-def test_universal_counterexample_compares_members_not_aggregate(project, tmp_path, sentence, conflict):
+def test_universal_counterexample_compares_members_not_aggregate(project, tmp_path, sentence, conflict,model):
+    model.proposals=[opinion("组别趋势",sentence,("乙组","2",2),("乙组","3",3))] if conflict else []
     path = docx_table(tmp_path / "trend.docx", sentence, "表 1 各组指标",
                       [["组别", "2 月", "10 月"], ["甲组", "8", "5"], ["乙组", "2", "3"]])
-    hits = [f for f in saved(project, submit(project, path))["findings"]
-            if f["ruleId"] == "AI06-UNIVERSAL-COUNTEREXAMPLE"]
+    hits = saved(project,submit(project,path))["findings"]
     assert len(hits) == int(conflict)
     if hits:
         assert hits[0]["severity"] == "Error"

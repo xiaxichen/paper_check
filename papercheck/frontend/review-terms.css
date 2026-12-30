@@ -1,0 +1,223 @@
+/* 保留保存和关闭按钮，词条列表独立滚动。 */
+#review-terms-dialog {
+  --pad:clamp(15px,2.4vw,26px);
+  --gutter:12px;
+  top:var(--window-inset);
+  padding:0;
+  width:min(700px,calc(100vw - 28px));
+  height:min(650px,calc(100vh - 32px - var(--window-inset)));
+  overflow:hidden;
+  font-variant-numeric:tabular-nums;
+}
+#review-terms-dialog[open],#terms-panel,#terms-editor {
+  display:flex; flex-direction:column; gap:var(--gutter)
+}
+#review-terms-dialog .dialog-head { padding:19px var(--pad) 0; gap:6px }
+#terms-about { margin:-5px var(--pad) 0; line-height:1.55 }
+#terms-tools { display:flex; align-items:center; gap:5px 10px; padding-inline:var(--pad);
+  flex-wrap:wrap; justify-content:space-between; border-bottom:1px solid var(--line) }
+#terms-tabs { display:flex; gap:6px }
+#terms-files { gap:3px }
+#terms-files button { min-height:30px; font-size:12px; padding:4px 7px }
+#terms-import { margin-left:5px }
+#terms-tabs button {
+  position:relative; min-height:39px; padding-inline:12px; font-size:14px;
+  color:var(--dim); background:transparent; border:0; border-radius:5px 5px 0 0
+}
+#terms-tabs button[aria-selected=true] { color:var(--accent); font-weight:600 }
+#terms-tabs button[aria-selected=true]::after {
+  content:""; position:absolute; bottom:-1px; inset-inline:0; height:2px; background:currentColor
+}
+#terms-tabs button:hover:enabled { background:var(--soft); color:var(--accent) }
+#terms-panel { flex:1; min-height:0; padding:0 var(--pad) 4px; overflow:auto; overscroll-behavior:contain }
+#terms-scope { flex:none; color:#475776; max-height:3.1em; overflow:auto }
+#terms-editor { flex:1; min-height:200px }
+#terms-entry {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center;
+  gap:6px 10px; flex:none
+}
+#terms-label { font-weight:550; font-size:13px; grid-column:1; grid-row:1; width:max-content }
+#terms-rules { grid-column:1/-1; grid-row:1; margin-left:70px }
+#terms-input {
+  grid-column:1; grid-row:2/4; height:78px; width:100%; padding:8px 12px;
+  border:1px solid var(--line-deep); border-radius:8px; resize:none;
+  font:inherit; font-size:14px; line-height:1.45; color:var(--ink); background:#fff;
+}
+#terms-input::placeholder { color:#7b879b }
+#terms-input:focus-visible { outline:2px solid #4a78f0; outline-offset:1px }
+#terms-add { grid-column:2; grid-row:2/4; align-self:end }
+#terms-entry:has(#terms-cancel-edit:not([hidden])) #terms-add { grid-row:2 }
+#terms-cancel-edit { grid-column:2; grid-row:3; align-self:start }
+#terms-toolbar,#terms-pager,#review-terms-dialog > footer {
+  display:flex; gap:9px; align-items:center; flex:none
+}
+#terms-count { font-size:13px; font-weight:550; margin-right:auto; white-space:nowrap }
+#terms-search { width:min(214px,45%); min-height:32px; font-size:13px; flex-shrink:1 }
+#terms-clear { color:var(--danger) }
+#terms-clear:hover:enabled,#terms-list button:last-child:hover:enabled { background:var(--danger-bg); color:var(--danger) }
+#terms-list {
+  flex:1; min-height:76px; border:1px solid var(--line); border-radius:10px;
+  overflow:auto; overscroll-behavior:contain; scroll-padding-block:6px
+}
+#terms-list [role=listitem] {
+  display:flex; align-items:center; gap:4px; padding:5px 9px 5px 14px;
+  border-bottom:1px solid var(--line)
+}
+#terms-list [role=listitem]:last-child { border-bottom:none }
+#terms-list [role=listitem]:hover { background:var(--soft) }
+#terms-list button,#terms-pager button { min-height:29px; padding:4px 6px; flex:none }
+#terms-list button:last-child { color:var(--dim) }
+#terms-list bdi {
+  min-width:0; flex:1; overflow-wrap:anywhere; white-space:pre-wrap; font-variant-ligatures:none
+}
+#terms-list > p {
+  height:100%; display:grid; place-items:center; text-align:center; padding:13px;
+  color:var(--dim); font-size:13px; background:var(--soft)
+}
+#terms-page { margin-right:auto }
+#review-terms-dialog > footer {
+  padding:12px var(--pad) 17px;
+  border-top:1px solid var(--line); background:var(--soft)
+}
+#terms-status { flex:1; min-width:0; max-height:4.65em; overflow:auto; overflow-wrap:anywhere }
+#terms-status[data-tone=error] { color:var(--danger) }
+#terms-status[data-tone=saved] { color:var(--good) }
+#terms-confirm { top:var(--window-inset); width:min(425px,calc(100vw - 28px)) }
+#terms-confirm-description { margin:12px 0 22px }
+#terms-accept { color:#fff; background:var(--danger); border-color:transparent }
+#terms-accept:hover { background:#972c2f }
+@media (max-height:625px), (max-width:500px) {
+  #review-terms-dialog { --gutter:8px; --pad:15px; max-height:calc(100vh - 18px - var(--window-inset)); height:calc(100vh - 18px - var(--window-inset)) }
+  #review-terms-dialog .dialog-head { padding-top:10px }
+  #terms-about,#terms-scope,#terms-status { font-size:12px }
+  #terms-tabs button { min-height:32px }
+  #terms-input { height:60px }
+  #terms-entry:has(#terms-cancel-edit:not([hidden])) #terms-input { height:74px }
+  #review-terms-dialog > footer { padding-block:9px }
+  #terms-toolbar { gap:6px }
+  #terms-toolbar button { padding-inline:4px }
+  #terms-panel { padding-bottom:3px }
+  #terms-list [role=listitem] { padding:4px 6px 4px 10px }
+}
+@media (max-width:430px) {
+  #review-terms-dialog { --pad:12px }
+  #terms-count,#terms-rules { font-size:12px }
+  #terms-entry { gap:5px 7px }
+  #terms-add,#terms-save,#terms-reload { padding-inline:9px }
+  #terms-search { padding:6px }
+  #terms-rules { text-align:right; line-height:1.4 }
+  #review-terms-dialog > footer:has(#terms-reload:not([hidden])) { flex-wrap:wrap; justify-content:flex-end }
+  #review-terms-dialog > footer:has(#terms-reload:not([hidden])) #terms-status { flex-basis:100% }
+}
+@media (max-height:535px) {
+  #review-terms-dialog { --gutter:6px }
+  #terms-input { height:55px }
+  #terms-list { min-height:66px }
+  #terms-panel { padding-bottom:5px }
+}
+@media (max-height:400px) {
+  #review-terms-dialog[open] { overflow:auto }
+  #terms-panel { overflow:visible; flex:none }
+  #terms-editor { min-height:315px }
+}
+
+/* Keep import actions separate from the underlying draft and its save button. */
+#terms-import-dialog {
+  --pad:clamp(14px,2.4vw,24px);
+  top:var(--window-inset); padding:0; width:min(710px,calc(100vw - 24px));
+  max-height:calc(100vh - 24px - var(--window-inset)); overflow:hidden;
+  font-variant-numeric:tabular-nums;
+}
+#terms-import-dialog[open] { display:flex; flex-direction:column }
+#terms-import-dialog .dialog-head { flex:none; padding:17px var(--pad) 0 }
+#terms-import-target { flex:none; margin:5px var(--pad) 12px; font-size:13px; color:#40557c;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+#terms-import-body { display:flex; flex-direction:column; gap:12px; padding:0 var(--pad) 14px; min-height:0; overflow:auto }
+#terms-source,#terms-options,#terms-summary,#terms-import-pager,#terms-import-dialog > footer {
+  display:flex; gap:10px; align-items:center; flex:none
+}
+#terms-source { border:1px dashed #bacbee; border-radius:10px; padding:12px; background:var(--soft) }
+#terms-source span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:#445675 }
+#terms-import-help { margin-bottom:12px; line-height:1.8 }
+#terms-options { flex-wrap:wrap; gap:8px 14px }
+#terms-options label { display:flex; gap:7px; align-items:center; min-width:0; white-space:nowrap;
+  flex:1; font-weight:500; font-size:13px }
+#terms-options select { flex:1; width:0; min-height:31px; padding-block:4px; font-size:13px }
+#terms-options #terms-header-label { flex:none; cursor:pointer }
+#terms-summary { gap:7px; flex-wrap:wrap }
+#terms-summary button { font-size:12px; color:#53627a; border-radius:7px; min-height:29px; padding:3px 9px; gap:5px }
+#terms-summary button[aria-pressed=true] { color:var(--accent); background:var(--tint); border-color:#bdd0f9 }
+#terms-summary b { font-weight:600 }
+#terms-table { height:min(320px,39vh); min-height:104px; overflow:auto; border:1px solid var(--line);
+  border-radius:10px; overscroll-behavior:contain }
+#terms-table table { width:100%; border-spacing:0; table-layout:fixed; text-align:left; font-size:13px }
+#terms-table th,#terms-table td { text-align:left; border-bottom:1px solid var(--line);
+  padding:7px 12px; overflow-wrap:anywhere; white-space:pre-wrap }
+#terms-table th { position:sticky; top:0; z-index:1; background:#f3f6fb; font-weight:550; color:#485971 }
+#terms-table th:first-child { width:74px }
+#terms-table th:last-child { width:45% }
+#terms-table td:first-child,#terms-table td:last-child { color:var(--dim) }
+#terms-table tr:last-child td { border-bottom:0 }
+#terms-table tr[data-kind=new] td:last-child { color:var(--good) }
+#terms-table tr[data-kind=invalid] td:last-child,#terms-import-status[data-tone=error] { color:var(--danger) }
+#terms-empty { padding:15px; text-align:center }
+#terms-import-pager { margin-top:-6px }
+#terms-import-page { margin-right:auto }
+#terms-import-pager button { min-height:25px; padding:2px 6px }
+#terms-import-dialog > footer { padding:12px var(--pad) 15px; border-top:1px solid var(--line); background:var(--soft) }
+#terms-import-status { flex:1; min-width:0; max-height:4.65em; overflow:auto }
+@media (max-height:625px), (max-width:600px) {
+  #terms-import-dialog .dialog-head { padding-top:10px }
+  #terms-import-target { margin-block:2px 8px }
+  #terms-import-body { gap:8px; padding-bottom:9px }
+  #terms-source { padding:7px 9px }
+  #terms-source button { min-height:29px; padding-block:4px }
+  #terms-table th,#terms-table td { padding:5px 9px }
+  #terms-import-dialog > footer { padding-block:9px }
+  #terms-import-status { font-size:12px }
+}
+@media (max-width:590px) {
+  #terms-files { width:100%; justify-content:space-between; padding-bottom:5px }
+  #terms-tabs { border-bottom:1px solid var(--line); width:100% }
+  #terms-options label { flex-basis:42%; gap:4px; font-size:12px }
+  #terms-options #terms-header-label { margin-left:auto }
+  #terms-summary { gap:5px }
+  #terms-summary button { padding-inline:5px; gap:3px }
+  #terms-table th,#terms-table td { padding:5px 6px; font-size:12px }
+  #terms-table th:first-child { width:53px }
+  #terms-import-dialog > footer { flex-wrap:wrap; gap:6px; justify-content:flex-end }
+  #terms-import-status { flex-basis:100% }
+}
+
+/* The model mode belongs to a profile and is shown directly below the model name. */
+#cfg-thinking-row { display:grid; grid-template-columns:auto 1fr auto; align-items:center; gap:1px 10px;
+  margin-top:13px; border:1px solid #d9e4fb; padding:10px 12px; border-radius:10px; background:#f5f8ff }
+#cfg-thinking-row.service { border-color:var(--line); background:var(--soft) }
+#settings-form #cfg-thinking-label { font-weight:550; margin:0; cursor:pointer }
+#cfg-thinking-value { font-size:12px; justify-self:end; color:var(--accent) }
+#cfg-thinking-row.service #cfg-thinking-value { color:var(--dim); grid-column:2/-1 }
+#settings-form #cfg-thinking { appearance:none; -webkit-appearance:none; width:35px; height:20px; border-radius:20px;
+  padding:2px; border:0; background:#7d899b; cursor:pointer; display:grid; align-items:center }
+#settings-form #cfg-thinking:checked { background:var(--accent) }
+#cfg-thinking::before { content:""; display:block; width:16px; height:16px; border-radius:50%; background:#fff;
+  box-shadow:0 1px 3px #16284440 }
+#cfg-thinking:checked::before { justify-self:end }
+#settings-form #cfg-thinking-help { grid-column:1/-1; margin:1px 0 0; line-height:1.45 }
+#settings-form #btn-same-api { margin:14px 0 0 }
+#saved-state { margin-bottom:2px }
+@media (max-height:640px) and (min-width:681px) {
+  #settings-overlay { max-height:calc(100vh - 14px - var(--window-inset)); padding:9px 16px }
+  #settings-dialog > .dialog-head { gap:9px }
+  #settings-selection { margin-block:1px 7px; font-size:12px }
+  #cfg-thinking-row { margin-top:6px; padding:5px 10px }
+  #settings-form .profile-choice { margin-top:7px; font-size:12px }
+  #settings-form #review-budget { margin:6px 0 3px; padding-top:5px }
+  #settings-form #model-notice { margin-top:2px; line-height:1.4 }
+  #settings-form > .row { position:sticky; bottom:-9px; margin-top:5px; background:white; padding-block:4px }
+  #settings-form:has(#cfg-profile:not([hidden])):has(#cfg-connection:not([hidden])) .field-action {
+    display:inline-flex; width:100%; height:30px; align-items:center
+  }
+  #settings-form .field-action #cfg-model-label { margin:0 }
+  #settings-form #cfg-connection { gap:4px }
+  #settings-form #cfg-connection p.hint { line-height:1.3 }
+}
